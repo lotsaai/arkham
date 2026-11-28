@@ -1,15 +1,14 @@
 use secrecy::{ExposeSecret as _, SecretString};
 
-use crate::config::{AppConfig, RuleCfg, fake_for};
+use crate::config::{AppConfig, ProxyCfg, RuleCfg, fake_for};
 use crate::error::Error;
-use crate::plugins::resolve_plugins;
+use crate::plugins::{ResolvedPlugin, resolve_plugins};
 
 use super::amqp::AmqpScope;
 use super::ldap::LdapScope;
 use super::nats::NatsScope;
 use super::postgres::PostgresScope;
-use super::redis::RedisScope;
-use super::scope::{Credential, EndpointScope, GuestTlsMode, HostPat, Scheme, SshScope};
+use super::scope::{Credential, EndpointScope, GuestTlsMode, HostPat, Scheme, SshScope, connection_entry};
 use super::smtp::SmtpScope;
 
 /// One secret and the endpoints it may be presented at. A rule is one kind,
@@ -34,14 +33,6 @@ pub enum Grant {
     credential: Credential,
     /// The one scope this rule maps, carrying both legs' facts.
     scope: Box<PostgresScope>,
-  },
-  /// One redis connection-string mapping: fake string to real, 1:1. Each
-  /// string states its own leg's transport in its scheme.
-  Redis {
-    /// The wire needles: the fake password and the real password.
-    credential: Credential,
-    /// The one scope this rule maps, carrying both legs' facts.
-    scope: Box<RedisScope>,
   },
   /// One SMTP connection-string mapping: fake string to real, 1:1. Each
   /// string states its own leg's transport in its scheme. `starttls=required`
@@ -92,7 +83,6 @@ impl Grant {
     match self {
       Grant::Token { credential, .. }
       | Grant::Postgres { credential, .. }
-      | Grant::Redis { credential, .. }
       | Grant::Smtp { credential, .. }
       | Grant::Ldap { credential, .. }
       | Grant::Nats { credential, .. }
@@ -107,7 +97,6 @@ impl Grant {
     match self {
       Grant::Token { allow, .. } => allow.iter().any(|entry| endpoint_match(entry, scheme, host, port)),
       Grant::Postgres { scope, .. } => PostgresScope::matches(scope, scheme, host, port),
-      Grant::Redis { scope, .. } => RedisScope::matches(scope, scheme, host, port),
       Grant::Smtp { scope, .. } => SmtpScope::matches(scope, scheme, host, port),
       Grant::Ldap { scope, .. } => LdapScope::matches(scope, scheme, host, port),
       Grant::Nats { scope, .. } => NatsScope::matches(scope, scheme, host, port),
@@ -133,13 +122,6 @@ impl Grant {
   #[must_use]
   pub fn postgres(&self, host: Option<&str>, port: u16) -> Option<&PostgresScope> {
     let Grant::Postgres { scope, .. } = self else { return None };
-    downstream_covers(&scope.downstream.host, scope.downstream.port, host, port).then(|| scope.as_ref())
-  }
-
-  /// Redis scope covering this downstream destination.
-  #[must_use]
-  pub fn redis(&self, host: Option<&str>, port: u16) -> Option<&RedisScope> {
-    let Grant::Redis { scope, .. } = self else { return None };
     downstream_covers(&scope.downstream.host, scope.downstream.port, host, port).then(|| scope.as_ref())
   }
 
@@ -186,14 +168,20 @@ impl Grant {
 
 /// Downstream `(host, port)` cover. `host` none matches any host on the port.
 #[must_use]
-pub(crate) fn downstream_covers(downstream_host: &str, downstream_port: u16, host: Option<&str>, port: u16) -> bool {
+pub fn downstream_covers(downstream_host: &str, downstream_port: u16, host: Option<&str>, port: u16) -> bool {
   downstream_port == port && host.is_none_or(|host| downstream_host.eq_ignore_ascii_case(host))
 }
 
 /// Why a rule `tls` row cannot state the guest leg.
-pub(crate) enum TlsRow {
+#[derive(Debug)]
+pub enum TlsRow {
   /// The row key is not the rule's env name.
-  Mismatch { key: String, env: String },
+  Mismatch {
+    /// The row key.
+    key: String,
+    /// The rule's env name.
+    env: String,
+  },
   /// The row names a client certificate or key.
   Identity,
   /// The row names a root certificate.
@@ -205,7 +193,7 @@ pub(crate) enum TlsRow {
 /// # Errors
 ///
 /// Returns a row that names the wrong env, a client identity, or a root.
-pub(crate) fn apply_guest_tls(rule: &RuleCfg) -> Result<GuestTlsMode, TlsRow> {
+pub fn apply_guest_tls(rule: &RuleCfg) -> Result<GuestTlsMode, TlsRow> {
   let mut mode = GuestTlsMode::default();
   for (key, tls) in &rule.tls {
     if key != &rule.env {
@@ -268,29 +256,81 @@ fn host_port_match(pat: &HostPat, entry_port: u16, host: &str, port: u16) -> boo
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
   /// Proxy listener settings.
-  pub proxy: crate::config::ProxyCfg,
+  pub proxy: ProxyCfg,
   /// Parsed per-secret grants.
   pub grants: Vec<Grant>,
+  /// Connection-string rules protocol crates claim, unparsed.
+  pub connections: Vec<ConnectionRule>,
   /// Parsed plugin grants.
-  pub plugins: Vec<crate::plugins::ResolvedPlugin>,
+  pub plugins: Vec<ResolvedPlugin>,
 }
 
-/// Parse every rule's `allow` entries into grants. A rule's entries must all
-/// be one kind; the kind comes from their schemes, and the grant carries only
-/// that kind's fields.
+/// A connection-string rule whose scheme a protocol crate claims. It passes
+/// through unparsed; the claiming crate parses it into its own config.
+#[derive(Debug, Clone)]
+pub struct ConnectionRule {
+  label: String,
+  scheme: &'static str,
+  fake: SecretString,
+  real: SecretString,
+  rule: RuleCfg,
+}
+
+impl ConnectionRule {
+  /// Rule label.
+  #[must_use]
+  pub fn label(&self) -> &str {
+    &self.label
+  }
+
+  /// The claimed scheme the fake string states.
+  #[must_use]
+  pub fn scheme(&self) -> &'static str {
+    self.scheme
+  }
+
+  /// The fake connection string the rule states.
+  #[must_use]
+  pub fn fake(&self) -> &str {
+    self.fake.expose_secret()
+  }
+
+  /// The real connection string the secret source resolved.
+  #[must_use]
+  pub fn real(&self) -> &SecretString {
+    &self.real
+  }
+
+  /// The rule, for its env name and `tls` table.
+  #[must_use]
+  pub fn rule(&self) -> &RuleCfg {
+    &self.rule
+  }
+}
+
+/// Parse every rule's `allow` entries into grants, and pass through the
+/// connection-string rules a protocol crate claims. A rule's entries must
+/// all be one kind; the kind comes from their schemes, and the grant carries
+/// only that kind's fields. `claimed` lists the schemes of the protocol
+/// crates the binary serves.
 ///
 /// # Errors
 ///
 /// Returns an error when an `allow` entry is not a valid URI grant, or when
 /// one rule mixes endpoint and database entries.
-pub fn resolve(cfg: &AppConfig) -> Result<ResolvedConfig, Error> {
-  let mut collector = GrantCollector::default();
+pub fn resolve(cfg: &AppConfig, claimed: &[&'static str]) -> Result<ResolvedConfig, Error> {
+  let mut collector = GrantCollector {
+    claimed,
+    grants: Vec::new(),
+    connections: Vec::new(),
+  };
   for (label, rule) in &cfg.rules {
     collector.collect(label, rule)?;
   }
   Ok(ResolvedConfig {
     proxy: cfg.proxy.clone(),
     grants: collector.grants,
+    connections: collector.connections,
     plugins: resolve_plugins(cfg)?,
   })
 }
@@ -298,12 +338,15 @@ pub fn resolve(cfg: &AppConfig) -> Result<ResolvedConfig, Error> {
 /// One rule table's grants, collected kind by kind. Each method owns one
 /// rule kind's validation and grant shape; a warn-and-skip outcome stays a
 /// plain `Ok(())` so the entrypoint remains a fold over the rule table.
-#[derive(Debug, Default)]
-struct GrantCollector {
+#[derive(Debug)]
+struct GrantCollector<'a> {
+  /// Schemes protocol crates claim.
+  claimed: &'a [&'static str],
   grants: Vec<Grant>,
+  connections: Vec<ConnectionRule>,
 }
 
-impl GrantCollector {
+impl GrantCollector<'_> {
   /// Fold one rule into the set, dispatching on the rule's kind.
   fn collect(&mut self, label: &str, rule: &RuleCfg) -> Result<(), Error> {
     // A rule whose stated value is a connection string names its protocol;
@@ -311,7 +354,10 @@ impl GrantCollector {
     if let Some(scheme) = rule.value_scheme() {
       return self.connection_string(label, rule, scheme);
     }
-    let parsed = Self::parse_entries(label, rule)?;
+    if let Some(scheme) = rule.claimed_scheme(self.claimed) {
+      return self.claimed_connection(label, rule, scheme);
+    }
+    let parsed = self.parse_entries(label, rule)?;
     if parsed.is_empty() {
       tracing::warn!(label, env = %rule.env, "rule has no allow entries; no grant");
       return Ok(());
@@ -328,26 +374,33 @@ impl GrantCollector {
     Ok(())
   }
 
-  /// Connection-string rule: the rule states the fake string in `value`;
-  /// the real one resolved from the secret source into `real`. No allow
-  /// entries — the connection string is the grant. The protocol vertical
-  /// assembles the grant.
-  fn connection_string(&mut self, label: &str, rule: &RuleCfg, scheme: Scheme) -> Result<(), Error> {
+  /// The fake and real strings of a connection-string rule. No allow
+  /// entries — the connection string is the grant. `None` when the secret
+  /// source did not resolve the real string: no grant rather than a rule
+  /// that swaps in nothing.
+  fn connection_strings<'r>(label: &str, rule: &'r RuleCfg) -> Result<Option<(&'r SecretString, SecretString)>, Error> {
     if !rule.allow.is_empty() {
       return Err(Error::ConnectionStringAllow { label: label.to_string() });
     }
     let Some(real) = rule.real.clone() else {
-      // The secret source did not resolve this name; no grant rather than
-      // a rule that swaps in nothing.
       tracing::warn!(label, env = %rule.env, "rule has no resolved real connection string; no grant");
+      return Ok(None);
+    };
+    let Some(fake) = rule.value.as_ref() else {
+      return Err(Error::ConnectionStringValueMissing { label: label.to_string() });
+    };
+    Ok(Some((fake, real)))
+  }
+
+  /// Connection-string rule: the rule states the fake string in `value`;
+  /// the real one resolved from the secret source into `real`. The protocol
+  /// vertical assembles the grant.
+  fn connection_string(&mut self, label: &str, rule: &RuleCfg, scheme: Scheme) -> Result<(), Error> {
+    let Some((_, real)) = Self::connection_strings(label, rule)? else {
       return Ok(());
     };
-    if rule.value.is_none() {
-      return Err(Error::ConnectionStringValueMissing { label: label.to_string() });
-    }
     let grant = match scheme {
       Scheme::Postgres => super::postgres::grant(label, rule, real.expose_secret()),
-      Scheme::Redis | Scheme::Rediss => super::redis::grant(label, rule, real.expose_secret()),
       Scheme::Smtp | Scheme::Smtps => super::smtp::grant(label, rule, real.expose_secret()),
       Scheme::Ldap | Scheme::Ldaps => super::ldap::grant(label, rule, real.expose_secret()),
       Scheme::Nats => super::nats::grant(label, rule, real.expose_secret()),
@@ -388,12 +441,37 @@ impl GrantCollector {
     Ok(())
   }
 
+  /// Connection-string rule whose scheme a protocol crate claims: it passes
+  /// through unparsed, and that crate parses it into its own config.
+  fn claimed_connection(&mut self, label: &str, rule: &RuleCfg, scheme: &'static str) -> Result<(), Error> {
+    let Some((fake, real)) = Self::connection_strings(label, rule)? else {
+      return Ok(());
+    };
+    self.connections.push(ConnectionRule {
+      label: label.to_string(),
+      scheme,
+      fake: fake.clone(),
+      real,
+      rule: rule.clone(),
+    });
+    Ok(())
+  }
+
   /// Parse a rule's `allow` entries with their `tls` overlay applied, and
   /// reject `tls` rows no entry claims.
-  fn parse_entries(label: &str, rule: &RuleCfg) -> Result<Vec<(String, EndpointScope)>, Error> {
+  fn parse_entries(&self, label: &str, rule: &RuleCfg) -> Result<Vec<(String, EndpointScope)>, Error> {
     let mut parsed = Vec::with_capacity(rule.allow.len());
     for entry in &rule.allow {
-      let mut scope: EndpointScope = entry.parse().map_err(|err| Error::BadAllow {
+      // A scheme a protocol crate claims states a connection string, never an entry.
+      let claimed = entry
+        .split_once("://")
+        .is_some_and(|(scheme, _)| self.claimed.iter().any(|claimed| claimed.eq_ignore_ascii_case(scheme)));
+      let entry_scope = if claimed {
+        Err(connection_entry(entry))
+      } else {
+        entry.parse::<EndpointScope>()
+      };
+      let mut scope = entry_scope.map_err(|err| Error::BadAllow {
         label: label.to_string(),
         entry: entry.clone(),
         detail: err,

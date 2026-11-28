@@ -13,10 +13,12 @@ fn cleartext_swaps_like_tls() {
     concat!("forwards the ", "decoy"),
     concat!("keeps the ", "decoy"),
   ];
-  let mut pending = vec![
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"),
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../arkham-config/src"),
-  ];
+  let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+  let mut pending: Vec<PathBuf> = fs::read_dir(&crates)
+    .unwrap_or_else(|err| panic!("read {}: {err}", crates.display()))
+    .map(|entry| entry.unwrap().path().join("src"))
+    .filter(|src| src.is_dir())
+    .collect();
   let mut hits = Vec::new();
   while let Some(dir) = pending.pop() {
     for entry in fs::read_dir(&dir).unwrap_or_else(|err| panic!("read {}: {err}", dir.display())) {

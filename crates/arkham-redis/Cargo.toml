@@ -1,0 +1,19 @@
+[package]
+name = "arkham-redis"
+version = "0.3.41"
+edition = "2024"
+description = "Redis protocol crate for Arkham: connection-string config and the RESP credential swap"
+license = "Apache-2.0"
+repository = "https://github.com/casualjim/arkham"
+publish = false
+
+[dependencies]
+arkham-config = { workspace = true }
+arkham-transport = { workspace = true }
+secrecy = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+[lints]
+workspace = true

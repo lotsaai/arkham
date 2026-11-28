@@ -306,10 +306,6 @@ impl RuleCfg {
     let value = self.value.as_ref()?.expose_secret();
     if value.starts_with("postgres://") {
       Some(Scheme::Postgres)
-    } else if value.starts_with("redis://") {
-      Some(Scheme::Redis)
-    } else if value.starts_with("rediss://") {
-      Some(Scheme::Rediss)
     } else if value.starts_with("smtps://") {
       Some(Scheme::Smtps)
     } else if value.starts_with("smtp://") {
@@ -327,6 +323,25 @@ impl RuleCfg {
     } else {
       None
     }
+  }
+
+  /// The scheme a connection-string `value` states when a protocol crate
+  /// claims it. `claimed` lists the schemes of the protocol crates the
+  /// binary serves.
+  #[must_use]
+  pub fn claimed_scheme(&self, claimed: &[&'static str]) -> Option<&'static str> {
+    let value = self.value.as_ref()?.expose_secret();
+    claimed
+      .iter()
+      .copied()
+      .find(|scheme| value.strip_prefix(scheme).is_some_and(|rest| rest.starts_with("://")))
+  }
+
+  /// Whether `value` states a fake connection string, whose real string
+  /// resolves into [`Self::real`].
+  #[must_use]
+  pub fn is_connection_string(&self, claimed: &[&'static str]) -> bool {
+    self.value_scheme().is_some() || self.claimed_scheme(claimed).is_some()
   }
 
   /// An ssh rule's allow entries are all `ssh://` and its secret is key

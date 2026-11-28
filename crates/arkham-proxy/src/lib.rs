@@ -24,14 +24,13 @@ use rama::tls::client::ServerVerifyMode;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use crate::connection::dial_marked;
-use crate::identity::{Expect, expect};
-use crate::mint::{MintBucket, MintStore};
+use crate::identity::{CandidateParams, Expect, expect};
 use crate::transports::PairCtx;
 use crate::transports::http::transport::{MAX_HEAD, http_pair};
 use arkham_config::grants::{Grant, ResolvedConfig, Scheme};
 use arkham_pki::ca::CertAuthority;
-pub(crate) use relay::relay_guarded;
+use arkham_plugin::Registry;
+use arkham_transport::{MintBucket, MintStore, Protocol, TlsCache, dial_marked, relay_guarded};
 
 #[cfg(test)]
 mod cleartext_guard;
@@ -41,20 +40,15 @@ mod e2e;
 mod error;
 mod handoff;
 mod identity;
-mod mint;
 mod projects;
+mod snapshot;
 mod transports;
 
-mod relay;
-
-use identity::CandidateParams;
-use transports::TlsCache;
 use transports::amqp::transport::AmqpTransport;
 use transports::http::transport::{HttpTransport, HttpsTransport};
 use transports::ldap::transport::LdapTransport;
 use transports::nats::transport::NatsTransport;
 use transports::postgres::transport::PostgresTransport;
-use transports::redis::transport::RedisTransport;
 use transports::smtp::transport::SmtpTransport;
 use transports::ssh::transport::SshTransport;
 use transports::tcp::transport::TcpTransport;
@@ -64,6 +58,7 @@ type HttpsRelay = TlsMitmRelay<CachedBoringMitmCertIssuer<InMemoryBoringMitmCert
 pub use connection::TrustAnchorsError;
 pub use error::Error;
 pub use handoff::{HandoffListener, bind_handoff, serve_handoff};
+pub use snapshot::Snapshot;
 
 /// Shared proxy state: live config snapshot, boring MITM relays, and the
 /// issuance burst guard.
@@ -74,7 +69,7 @@ pub use handoff::{HandoffListener, bind_handoff, serve_handoff};
 /// Entries naming `root_cert` get their own relay extending the global
 /// egress trust with that bundle; everything else shares `relay`.
 pub struct ProxyState {
-  config: Arc<ResolvedConfig>,
+  config: Arc<Snapshot>,
   relay: HttpsRelay,
   extra_relays: HashMap<PathBuf, HttpsRelay>,
   mtls_trust: X509Store,
@@ -83,7 +78,6 @@ pub struct ProxyState {
   tcp: TcpTransport,
   ssh: SshTransport,
   postgres: PostgresTransport,
-  redis: RedisTransport,
   smtp: SmtpTransport,
   ldap: LdapTransport,
   nats: NatsTransport,
@@ -92,6 +86,10 @@ pub struct ProxyState {
   /// Runtime token-mint store. Clones share the pair map.
   mint_store: MintStore,
   fwmark: Option<u32>,
+  /// Guest leaves and upstream trust anchors, shared with protocol crates.
+  tls: TlsCache,
+  /// Protocol crates, each claiming its schemes.
+  protocols: &'static [&'static dyn Protocol],
   plugins: Arc<arkham_plugin::Registry>,
   /// Host-backend projects, keyed by cgroup id. Empty for a compose proxy.
   projects: projects::Projects,
@@ -141,7 +139,8 @@ fn entry_anchors(resolved: &ResolvedConfig) -> Vec<PathBuf> {
 }
 
 impl ProxyState {
-  /// Build state from resolved config and the CA. The boring pair comes from
+  /// Build state from resolved config, the CA, and the protocol crates that
+  /// parse its connection-string rules. The boring pair comes from
   /// [`CertAuthority::boring_pair`]; egress trust is webpki, extended globally
   /// by `root_certs` bundles and per entry by `root_cert` bundles. The arkham
   /// CA signs guest-facing leaves only. Verification is always on: this proxy
@@ -150,13 +149,15 @@ impl ProxyState {
   ///
   /// # Errors
   ///
-  /// Returns an error when the CA pair fails to convert to boring types,
-  /// when the egress trust policy rejects its anchors, when a trust bundle
-  /// cannot be read, when the CA cannot be read back for leaf minting, or
-  /// when a configured plugin cannot be loaded.
-  pub fn new(resolved: ResolvedConfig, ca: &CertAuthority) -> Result<Self, Error> {
-    let plugins = Arc::new(arkham_plugin::Registry::load(&resolved.plugins)?);
-    let (relay, extra_relays) = projects::build_relays(&resolved, ca)?;
+  /// Returns an error when a protocol crate rejects a rule or none claims its
+  /// scheme, when the CA pair fails to convert to boring types, when the
+  /// egress trust policy rejects its anchors, when a trust bundle cannot be
+  /// read, when the CA cannot be read back for leaf minting, or when a
+  /// configured plugin cannot be loaded.
+  pub fn new(resolved: ResolvedConfig, ca: &CertAuthority, protocols: &'static [&'static dyn Protocol]) -> Result<Self, Error> {
+    let snapshot = Snapshot::new(resolved, protocols)?;
+    let plugins = Arc::new(Registry::load(&snapshot.config.plugins)?);
+    let (relay, extra_relays) = projects::build_relays(&snapshot.config, ca)?;
     // Trust for the `mtls` guest leg: the same CA that mints the leaves.
     // Per-connection policies built from it demand a guest certificate.
     let (crt, _) = ca.boring_pair()?;
@@ -167,7 +168,7 @@ impl ProxyState {
     let mtls_trust = trust.build();
     let tls = TlsCache::new(ca)?;
     Ok(Self {
-      config: Arc::new(resolved),
+      config: Arc::new(snapshot),
       relay,
       extra_relays,
       mtls_trust,
@@ -176,14 +177,15 @@ impl ProxyState {
       tcp: TcpTransport,
       ssh: SshTransport::default(),
       postgres: PostgresTransport::new(tls.clone()),
-      redis: RedisTransport::new(tls.clone()),
       smtp: SmtpTransport::new(tls.clone()),
       ldap: LdapTransport::new(tls.clone()),
       nats: NatsTransport::new(tls.clone()),
-      amqp: AmqpTransport::new(tls),
+      amqp: AmqpTransport::new(tls.clone()),
       mint: MintBucket::new(),
       mint_store: MintStore::default(),
       fwmark: None,
+      tls,
+      protocols,
       plugins,
       projects: projects::Projects::new(),
     })
@@ -200,7 +202,7 @@ impl ProxyState {
 
   /// Load the current config snapshot.
   #[must_use]
-  pub fn snapshot(&self) -> Arc<ResolvedConfig> {
+  pub fn snapshot(&self) -> Arc<Snapshot> {
     Arc::clone(&self.config)
   }
 
@@ -266,7 +268,7 @@ impl Service<RamaTcpStream> for ExplicitService {
 
 async fn dispatch(mut client: TcpStream, state: &ProxyState) -> Result<(), Error> {
   let snapshot = state.snapshot();
-  let head = read_head(&mut client, Duration::from_secs(snapshot.proxy.handshake_timeout_secs)).await?;
+  let head = read_head(&mut client, Duration::from_secs(snapshot.config.proxy.handshake_timeout_secs)).await?;
   let mut headers = [httparse::EMPTY_HEADER; 64];
   let mut request = httparse::Request::new(&mut headers);
   let parsed = request.parse(&head)?;
@@ -281,7 +283,7 @@ async fn dispatch(mut client: TcpStream, state: &ProxyState) -> Result<(), Error
       return Ok(());
     };
     let tail = head_tail(&head).to_vec();
-    if expect(&snapshot.grants, Some(&host), port) == Expect::Splice {
+    if expect(&snapshot.config.grants, &snapshot.routes, Some(&host), port) == Expect::Splice {
       let mut upstream = dial_marked(&host, port, state.fwmark).await?;
       client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
       // Client bytes already read past the head (pipelined payloads) must not
@@ -295,7 +297,7 @@ async fn dispatch(mut client: TcpStream, state: &ProxyState) -> Result<(), Error
     client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
     serve_connect_stream(client, state, &snapshot, &host, port, &tail).await
   } else {
-    forward_arm(client, &head, target, state, &snapshot).await
+    forward_arm(client, &head, target, state, &snapshot.config).await
   }
 }
 /// Bytes after the HTTP head boundary, if any (pipelined client data).
@@ -315,7 +317,7 @@ fn head_tail(head: &[u8]) -> &[u8] {
 pub async fn serve_connect_stream<G>(
   guest: G,
   state: &ProxyState,
-  snapshot: &ResolvedConfig,
+  snapshot: &Snapshot,
   host: &str,
   port: u16,
   initial: &[u8],
@@ -323,12 +325,12 @@ pub async fn serve_connect_stream<G>(
 where
   G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-  expect(&snapshot.grants, Some(host), port)
+  expect(&snapshot.config.grants, &snapshot.routes, Some(host), port)
     .serve(
       guest,
       CandidateParams {
         state,
-        snapshot,
+        snapshot: &snapshot.config,
         dial_host: host,
         port,
         host: Some(host),
@@ -352,7 +354,7 @@ where
 pub async fn serve_transparent_stream<G>(
   guest: G,
   state: &ProxyState,
-  snapshot: &ResolvedConfig,
+  snapshot: &Snapshot,
   dial_host: &str,
   port: u16,
   raw_host: &str,
@@ -360,12 +362,12 @@ pub async fn serve_transparent_stream<G>(
 where
   G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-  expect(&snapshot.grants, None, port)
+  expect(&snapshot.config.grants, &snapshot.routes, None, port)
     .serve(
       guest,
       CandidateParams {
         state,
-        snapshot,
+        snapshot: &snapshot.config,
         dial_host,
         port,
         host: None,
@@ -399,12 +401,12 @@ where
   G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
   let snapshot = state.snapshot_for(cgroup_id);
-  expect(&snapshot.grants, None, port)
+  expect(&snapshot.config.grants, &snapshot.routes, None, port)
     .serve(
       guest,
       CandidateParams {
         state,
-        snapshot: &snapshot,
+        snapshot: &snapshot.config,
         dial_host,
         port,
         host: None,
@@ -441,7 +443,8 @@ async fn forward_arm(mut client: TcpStream, head: &[u8], target: &str, state: &P
     mint: Some(state.mint_for(0)),
   };
   let (mut downstream_machine, mut upstream_machine) = http_pair(&ctx);
-  relay_guarded(client, upstream, &mut downstream_machine, &mut upstream_machine, head, &[]).await
+  relay_guarded(client, upstream, &mut downstream_machine, &mut upstream_machine, head, &[]).await?;
+  Ok(())
 }
 
 /// Read until the end of the HTTP head (`\r\n\r\n`) or `MAX_HEAD` bytes.

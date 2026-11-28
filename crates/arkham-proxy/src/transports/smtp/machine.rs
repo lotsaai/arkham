@@ -27,7 +27,7 @@ use base64::Engine as _;
 use secrecy::ExposeSecret as _;
 use smtp_proto::{AUTH_LOGIN, AUTH_OAUTHBEARER, AUTH_PLAIN, AUTH_XOAUTH2, Request};
 
-use crate::transports::engine::{Direction, Hit, Location, Raw, Rewritten, Wire};
+use arkham_transport::engine::{Direction, Hit, Location, Raw, Rewritten, Wire};
 
 /// Cap for one buffered AUTH line. A real AUTH command is a few kilobytes;
 /// anything past this is a drip or an attack, never an auth command.

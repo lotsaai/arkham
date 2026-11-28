@@ -81,6 +81,7 @@ arkham-plugin = { path = "crates/arkham-plugin" }
 arkham-profiles = { path = "crates/arkham-profiles" }
 arkham-projection = { path = "crates/arkham-projection" }
 arkham-proxy = { path = "crates/arkham-proxy" }
+arkham-redis = { path = "crates/arkham-redis" }
 arkham-sandbox = { path = "crates/arkham-sandbox" }
 arkham-session = { path = "crates/arkham-session" }
 arkham-session-protocol = { path = "crates/arkham-session-protocol" }
@@ -92,6 +93,7 @@ arkham-tool-kube = { path = "crates/arkham-tool-kube" }
 arkham-tool-nats = { path = "crates/arkham-tool-nats" }
 arkham-tool-ssh = { path = "crates/arkham-tool-ssh" }
 arkham-tool-talos = { path = "crates/arkham-tool-talos" }
+arkham-transport = { path = "crates/arkham-transport" }
 arkham-workspace = { path = "crates/arkham-workspace" }
 
 # One declaration per external dependency so versions cannot drift between
@@ -194,9 +196,11 @@ arkham-fnox = { workspace = true }
 arkham-launch-plan = { workspace = true }
 arkham-pki = { workspace = true }
 arkham-proxy = { workspace = true }
+arkham-redis = { workspace = true }
 arkham-sandbox = { workspace = true }
 arkham-session = { workspace = true }
 arkham-session-protocol = { workspace = true }
+arkham-transport = { workspace = true }
 arkham-workspace = { workspace = true }
 clap = { workspace = true }
 confique = { workspace = true }
@@ -214,9 +218,13 @@ arkham-ebpf = { workspace = true }
 
 [dev-dependencies]
 arkham-test-support = { workspace = true }
+redis = { workspace = true }
+rustls = { workspace = true }
+secrecy = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 test-context = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true

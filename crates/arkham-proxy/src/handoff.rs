@@ -15,8 +15,8 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::Error;
 use crate::ProxyState;
-use crate::connection::Prefixed;
 use crate::serve_transparent_stream;
+use arkham_transport::Prefixed;
 
 /// Unix-domain handoff listener that admits one peer uid.
 #[derive(Debug)]
@@ -100,7 +100,7 @@ pub async fn serve_handoff(listener: HandoffListener, state: Arc<ProxyState>) {
 }
 
 fn handshake_budget(state: &ProxyState) -> Duration {
-  Duration::from_secs(state.snapshot().proxy.handshake_timeout_secs)
+  Duration::from_secs(state.snapshot().config.proxy.handshake_timeout_secs)
 }
 
 async fn serve_one(stream: UnixStream, state: &ProxyState, allowed_uid: u32) {

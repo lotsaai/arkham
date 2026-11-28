@@ -19,14 +19,14 @@ use rama::net::tls::ApplicationProtocol;
 use super::super::PairCtx;
 use super::super::{ServeStream, Transport};
 use crate::Error;
-use crate::connection::{GuestIo, Prefixed, client_auth_policy, dial_marked};
-use crate::identity::{CandidateParams, Hello, read_client_hello, read_http_head};
+use crate::connection::{GuestIo, client_auth_policy};
+use crate::identity::{CandidateParams, read_http_head};
 use crate::into_box_error;
-use crate::mint::MintStore;
-use crate::relay::relay_guarded;
-use crate::transports::engine::{Direction, H2, Http, Raw};
+use crate::transports::engine::{H2, Http};
 use crate::transports::tcp::transport as tcp;
 use crate::transports::tcp::transport::raw_tcp_pair;
+use arkham_transport::engine::{Direction, Raw};
+use arkham_transport::{Error as TransportError, Hello, MintStore, Prefixed, dial_marked, read_client_hello, relay_guarded};
 
 /// The `https://` transport: terminate the guest's TLS, dial upstream, and
 /// pump the framed substitution through the boring MITM relay.
@@ -83,9 +83,9 @@ impl Transport for HttpsTransport {
     };
     let identity = identity.to_string();
     if !state.mint.allow() {
-      return Err(Error::BurstExceeded {
+      return Err(Error::Transport(TransportError::BurstExceeded {
         identity: identity.clone(),
-      });
+      }));
     }
     let upstream = dial_marked(dial_host, port, state.fwmark).await?;
     let guest_io = GuestIo::with_target(Prefixed::new(buf, guest), &identity, port)?;
@@ -163,11 +163,12 @@ impl Transport for HttpTransport {
     };
     if named {
       let (mut downstream_machine, mut upstream_machine) = http_pair(&ctx);
-      relay_guarded(guest, upstream, &mut downstream_machine, &mut upstream_machine, &head, &[]).await
+      relay_guarded(guest, upstream, &mut downstream_machine, &mut upstream_machine, &head, &[]).await?;
     } else {
       let (mut downstream_machine, mut upstream_machine) = raw_tcp_pair(&ctx);
-      relay_guarded(guest, upstream, &mut downstream_machine, &mut upstream_machine, &head, &[]).await
+      relay_guarded(guest, upstream, &mut downstream_machine, &mut upstream_machine, &head, &[]).await?;
     }
+    Ok(())
   }
 }
 

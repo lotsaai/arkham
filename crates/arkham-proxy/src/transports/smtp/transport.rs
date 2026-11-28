@@ -5,8 +5,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use arkham_config::grants::{GuestTlsMode, RootCert, SmtpScope};
 
+use arkham_transport::{Settled, TlsCache, TlsHalves, matched_host, open_flagged};
+
 use super::super::PairCtx;
-use super::super::{ServeStream, Settled, TlsCache, TlsHalves, Transport, matched_host, open_flagged};
+use super::super::{ServeStream, Transport};
 use crate::Error;
 
 /// SMTP transport. Each connection string states its own leg.
@@ -60,7 +62,7 @@ impl Transport for SmtpTransport {
     G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
   {
     let budget = Duration::from_secs(params.snapshot.proxy.handshake_timeout_secs);
-    let Some(mut opened) = open_flagged(guest, &params, scope).await? else {
+    let Some(mut opened) = open_flagged(guest, &params.conn(), scope).await? else {
       return Ok(());
     };
     let server_name = opened.server_name.take();

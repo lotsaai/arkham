@@ -17,6 +17,7 @@ dashmap = { workspace = true }
 arkham-config = { workspace = true }
 arkham-pki = { workspace = true }
 arkham-plugin = { workspace = true }
+arkham-transport = { workspace = true }
 fe2o3-amqp-types = { workspace = true }
 httlib-hpack = { workspace = true }
 httparse = { workspace = true }
@@ -27,7 +28,6 @@ rasn = { workspace = true }
 rasn-ldap = { workspace = true }
 russh = { workspace = true }
 rustls = { workspace = true }
-rustls-native-certs = { workspace = true }
 secrecy = { workspace = true }
 serde_amqp = { workspace = true }
 serde_json = { workspace = true }
@@ -58,7 +58,6 @@ nkeys = { workspace = true }
 pgwire = { workspace = true, features = ["server-api-aws-lc-rs"] }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
-redis = { workspace = true }
 tempfile = { workspace = true }
 tokio-postgres = { workspace = true }
 

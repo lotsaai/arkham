@@ -7,7 +7,8 @@ use base64::Engine as _;
 use arkham_config::grants::{Grant, Scheme};
 use arkham_plugin::{Head as PluginHead, Header as PluginHeader, RewriteHook, Verdict};
 
-use crate::transports::engine::{
+use arkham_transport::MintStore;
+use arkham_transport::engine::{
   CredentialPair, Direction, Hit, Location, MAX_MINT_BODY, MintPlan, PeerFact, Rewritten, Wire, eligible_pairs, max_tail_size,
   mint_and_redact, mint_plan_for, minted_pairs, needle_safe_emit_len, replace_bytes, replace_in, response_has_no_body, scan_with_tail,
 };
@@ -115,7 +116,7 @@ pub(crate) struct Http {
   /// whenever minted pairs refresh.
   static_pairs: Vec<CredentialPair>,
   /// Runtime mint store; `None` keeps value-swap-only behavior.
-  mint: Option<crate::mint::MintStore>,
+  mint: Option<MintStore>,
   /// Response side: the flow-granted grant's expectations, when this
   /// endpoint is a token issuer and this machine mints.
   mint_plan: Option<MintPlan>,
@@ -139,7 +140,7 @@ impl Http {
     port: u16,
     dir: Direction,
     hook: Option<Box<dyn RewriteHook>>,
-    mint: Option<crate::mint::MintStore>,
+    mint: Option<MintStore>,
   ) -> Self {
     let static_pairs = eligible_pairs(grants, scheme, host, port, dir);
     let tail_size = max_tail_size(&static_pairs);
@@ -1509,7 +1510,7 @@ mod tests {
     }]
   }
 
-  fn mint_machine(store: crate::mint::MintStore) -> Http {
+  fn mint_machine(store: MintStore) -> Http {
     Http::new(
       &flow_grants(),
       Scheme::Https,
@@ -2154,7 +2155,7 @@ mod tests {
 
   #[tokio::test]
   async fn token_response_mints_decoy_and_rewrites_length() {
-    let store = crate::mint::MintStore::default();
+    let store = MintStore::default();
     let mut resp = mint_machine(store.clone());
     let body = r#"{"access_token":"real-token-value","token_type":"Bearer","expires_in":3600}"#;
     let input = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
@@ -2178,7 +2179,7 @@ mod tests {
 
   #[tokio::test]
   async fn minted_decoy_substitutes_on_a_later_connection() {
-    let store = crate::mint::MintStore::default();
+    let store = MintStore::default();
     let mut resp = mint_machine(store.clone());
     let body = r#"{"access_token":"real-token-value","token_type":"Bearer"}"#;
     let input = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
@@ -2212,7 +2213,7 @@ mod tests {
   async fn keepalive_request_sees_fresh_mint_at_next_head() {
     // The request machine is constructed before anything mints; the decoy
     // minted on the response leg must go live at the next request head.
-    let store = crate::mint::MintStore::default();
+    let store = MintStore::default();
     let mut resp = mint_machine(store.clone());
     let body = r#"{"access_token":"real-token-value"}"#;
     let input = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
@@ -2239,7 +2240,7 @@ mod tests {
 
   #[tokio::test]
   async fn chunked_token_response_mints_and_rechunks() {
-    let store = crate::mint::MintStore::default();
+    let store = MintStore::default();
     let mut resp = mint_machine(store.clone());
     let input = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n23\r\n{\"access_token\":\"real-token-value\"}\r\n0\r\n\r\n";
     let (out, _hits) = resp.substitute(input.as_bytes()).await;
@@ -2252,7 +2253,7 @@ mod tests {
 
   #[tokio::test]
   async fn non_json_token_response_passes_through() {
-    let store = crate::mint::MintStore::default();
+    let store = MintStore::default();
     let mut resp = mint_machine(store.clone());
     let body = "not json at all";
     let input = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
@@ -2265,7 +2266,7 @@ mod tests {
 
   #[tokio::test]
   async fn rotation_mints_a_pair_per_value() {
-    let store = crate::mint::MintStore::default();
+    let store = MintStore::default();
     let mut grants = flow_grants();
     let Grant::Token { oauth2: Some(flow), .. } = &mut grants[0] else {
       panic!("a flow grant");

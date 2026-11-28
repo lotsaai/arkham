@@ -60,6 +60,19 @@ trap cleanup EXIT
 
 rm -rf "$scratch"
 mkdir -p "$scratch/image" "$scratch/fnox" "$scratch/home/.talos" "$scratch/workspace" "$scratch/xdg-config" "$scratch/xdg-state" "$scratch/xdg-data"
+
+# A killed run leaves its nodes behind, and the scratch reset above drops the
+# state `cluster destroy` needs, so remove them by their Talos labels.
+for name in "$prod_name" "$staging_name"; do
+  mapfile -t containers < <(docker ps -aq --filter "label=talos.owned=true" --filter "label=talos.cluster.name=$name")
+  if [ "${#containers[@]}" -gt 0 ]; then
+    docker rm -f "${containers[@]}"
+  fi
+  mapfile -t networks < <(docker network ls -q --filter "label=talos.owned=true" --filter "label=talos.cluster.name=$name")
+  if [ "${#networks[@]}" -gt 0 ]; then
+    docker network rm "${networks[@]}"
+  fi
+done
 cp "$arkham" "$scratch/image/arkham"
 
 case "$(uname -m)" in
@@ -247,7 +260,7 @@ prove_backend() {
     -v "${grant_toml}:/root/.config/arkham/config.toml:ro" \
     -v "${ca}:/certs/ca.pem:ro" \
     -e ARKHAM_CA_FILE=/certs/ca.pem \
-    -e RUST_LOG=info,arkham_proxy=debug,arkham_ebpf=debug \
+    -e RUST_LOG=info,arkham_proxy=debug,arkham_transport=debug,arkham_ebpf=debug \
     "$arkham_image" \
     serve --proxy-backend ebpf --ebpf-cgroup enclosing
   docker network connect "$staging_net" "$proxy"

@@ -51,6 +51,7 @@ struct RulesDoc {
 ///
 /// `ca` separates the public certificate from the sensitive daemon source.
 /// `caller_env` is the agent process environment from the register request.
+/// `claimed` lists the schemes of the protocol crates the daemon serves.
 ///
 /// # Errors
 ///
@@ -63,6 +64,7 @@ pub async fn prepare_session(
   ca: CaPaths<'_>,
   version: &str,
   caller_env: &BTreeMap<String, String>,
+  claimed: &[&'static str],
 ) -> Result<PreparedSession, Error> {
   // A home directory is not a project. Prepare an empty tree so the host
   // directory at the session path is not read, then use the private tmpfs.
@@ -81,9 +83,9 @@ pub async fn prepare_session(
   for grant in &material.grants {
     merge_fragment(&mut config, grant, &grants_dir)?;
   }
-  arkham_fnox::resolve(&mut config, &material.registry, material.fnox.clone()).await?;
+  arkham_fnox::resolve(&mut config, &material.registry, material.fnox.clone(), claimed).await?;
   let rule_envs = config.rules.values().map(|rule| rule.env.clone()).collect();
-  let resolved = arkham_config::resolve(&config)?;
+  let resolved = arkham_config::resolve(&config, claimed)?;
   let mut binds = Vec::new();
   push_mounts(&mut binds, &material.mounts, &material.workspace, false);
   push_mounts(&mut binds, &material.file_mounts, &material.workspace, true);
@@ -278,6 +280,7 @@ mod tests {
       },
       "test",
       &BTreeMap::new(),
+      &[],
     )
     .await
     .unwrap();
@@ -319,6 +322,7 @@ mod tests {
       },
       "test",
       &BTreeMap::new(),
+      &[],
     )
     .await
     .unwrap();
@@ -352,6 +356,7 @@ mod tests {
       },
       "test",
       &BTreeMap::new(),
+      &[],
     )
     .await;
     let _ = std::fs::remove_dir_all(&probe);
@@ -408,6 +413,7 @@ mod tests {
       },
       "test",
       &caller,
+      &[],
     )
     .await
     .unwrap();

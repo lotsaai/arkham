@@ -4,12 +4,13 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use arkham_config::grants::{AmqpScope, GuestTlsMode, RootCert};
+use arkham_transport::engine::Direction;
+use arkham_transport::{TlsCache, TlsHalves, matched_host, open_flagged, relay_guarded, relay_settled};
 
 use super::super::PairCtx;
-use super::super::{ServeStream, TlsCache, TlsHalves, Transport, matched_host, open_flagged};
+use super::super::{ServeStream, Transport};
 use crate::Error;
-use crate::relay::relay_guarded;
-use crate::transports::engine::{Amqp, Direction};
+use crate::transports::engine::Amqp;
 
 #[derive(Debug, Clone)]
 pub(crate) struct AmqpTransport {
@@ -59,14 +60,14 @@ impl Transport for AmqpTransport {
     G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
   {
     let budget = Duration::from_secs(params.snapshot.proxy.handshake_timeout_secs);
-    let Some(mut opened) = open_flagged(guest, &params, scope).await? else {
+    let Some(mut opened) = open_flagged(guest, &params.conn(), scope).await? else {
       return Ok(());
     };
     let server_name = opened.server_name.take();
     let ctx = PairCtx::new(&params, matched_host(server_name.as_deref(), scope.downstream.host.as_str()));
     let swap = true;
     let settled = self.settle(scope, opened, Some(budget)).await?;
-    super::super::relay_settled!(settled, relay, &ctx, swap)
+    relay_settled!(settled, relay, &ctx, swap)
   }
 }
 
@@ -76,7 +77,8 @@ where
   S: AsyncRead + AsyncWrite + Unpin,
 {
   let (mut downstream, mut upstream) = amqp_pair(ctx, swap)?;
-  relay_guarded(guest, server, &mut downstream, &mut upstream, &[], &[]).await
+  relay_guarded(guest, server, &mut downstream, &mut upstream, &[], &[]).await?;
+  Ok(())
 }
 
 pub(crate) fn amqp_pair(ctx: &PairCtx<'_>, swap: bool) -> Result<(Amqp, Amqp), Error> {

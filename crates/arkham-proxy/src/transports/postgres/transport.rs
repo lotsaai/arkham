@@ -11,15 +11,17 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use arkham_config::grants::{GuestTlsMode, PostgresScope, RootCert, SslMode, SslNegotiation};
 
+use arkham_transport::engine::Direction;
+use arkham_transport::{
+  Error as TransportError, FlaggedOpen, TlsCache, TlsHalves, cached_roots, dial_marked, guest_tls_opening, relay_guarded, relay_settled,
+};
+
 use super::super::PairCtx;
-use super::super::{FlaggedOpen, ServeStream, TlsCache, TlsHalves, Transport};
+use super::super::{ServeStream, Transport};
 use crate::Error;
-use crate::connection::{dial_marked, guest_tls_opening};
 use crate::identity::CandidateParams;
-use crate::relay::relay_guarded;
-use crate::transports::engine::{Direction, Postgres};
+use crate::transports::engine::Postgres;
 use crate::transports::engine::{GuestOpening, read_guest_opening, request_upstream_tls};
-use crate::transports::tls::cached_roots;
 
 /// Postgres transport: guest leaves under the `postgresql` ALPN, upstream
 /// handshakes under libpq's `sslmode` law.
@@ -80,7 +82,7 @@ impl TlsHalves for PostgresTransport {
     scope.upstream.host.as_str()
   }
 
-  fn client_builder(&self, scope: &PostgresScope) -> Result<ConfigBuilder<ClientConfig, WantsClientCert>, Error> {
+  fn client_builder(&self, scope: &PostgresScope) -> Result<ConfigBuilder<ClientConfig, WantsClientCert>, TransportError> {
     let roots = match self.root_cert(scope) {
       Some(root) => Some(cached_roots(self.tls().roots(), root)?),
       None => None,
@@ -176,7 +178,7 @@ impl Transport for PostgresTransport {
         None,
       )
       .await?;
-    super::super::relay_settled!(settled, relay, &ctx, scope, budget)
+    relay_settled!(settled, relay, &ctx, scope, budget)
   }
 }
 
@@ -192,7 +194,8 @@ where
   else {
     return Ok(());
   };
-  relay_guarded(guest, server, &mut downstream_machine, &mut upstream_machine, &[], &tail).await
+  relay_guarded(guest, server, &mut downstream_machine, &mut upstream_machine, &[], &tail).await?;
+  Ok(())
 }
 
 /// ALPN identifier for direct Postgres TLS.
@@ -281,11 +284,11 @@ mod tests {
   use tokio::io::AsyncReadExt as _;
   use tokio::net::TcpListener;
 
-  use super::super::super::TlsCache;
   use super::PostgresTransport;
   use crate::ProxyState;
   use crate::identity::CandidateParams;
   use crate::transports::{ServeStream, Transport as _};
+  use arkham_transport::TlsCache;
 
   const FAKE: &str = "arkham_fake_pg_pass"; // betterleaks:allow
   const VALUE: &str = "arkham_real_pg_pass_01"; // betterleaks:allow
@@ -346,9 +349,11 @@ mod tests {
           },
           scope: Box::new(scope.clone()),
         }],
+        connections: Vec::new(),
         plugins: Vec::new(),
       },
       &ca,
+      &[],
     )
     .unwrap();
     let snapshot = state.snapshot();
@@ -359,7 +364,7 @@ mod tests {
         guest,
         params: CandidateParams {
           state: &state,
-          snapshot: snapshot.as_ref(),
+          snapshot: &snapshot.config,
           dial_host: "127.0.0.1",
           port,
           host: Some("localhost"),

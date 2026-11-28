@@ -143,9 +143,11 @@ fn state_with(grants: Vec<Grant>, ca: &arkham_pki::ca::CertAuthority) -> Arc<Pro
           handshake_timeout_secs: 10,
         },
         grants,
+        connections: Vec::new(),
         plugins: Vec::new(),
       },
       ca,
+      &[],
     )
     .unwrap(),
   )
@@ -399,6 +401,7 @@ fn resolved_with(grants: Vec<Grant>) -> ResolvedConfig {
       handshake_timeout_secs: 10,
     },
     grants,
+    connections: Vec::new(),
     plugins: Vec::new(),
   }
 }

@@ -24,9 +24,9 @@ use rasn_ldap::{
 };
 use secrecy::ExposeSecret as _;
 
-use crate::transports::engine::{
+use crate::transports::engine::scan_close_hold;
+use arkham_transport::engine::{
   CredentialPair, Direction, Hit, LocalUpgrade, Location, PeerFact, Raw, Rewritten, UpgradeNote, Wire, find_new_match, replace_bytes,
-  scan_close_hold,
 };
 
 /// `StartTLS` extended operation OID (RFC 4511).

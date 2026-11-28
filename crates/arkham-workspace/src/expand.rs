@@ -64,7 +64,8 @@ pub async fn resolution_env(registry: &Registry, fnox: Option<&FnoxSource>, name
     return Ok(env);
   }
   let mut synthetic = synthetic_config(&declared);
-  resolve(&mut synthetic, registry, Some(fnox.clone())).await?;
+  // Synthetic rules state no value, so none is a connection string.
+  resolve(&mut synthetic, registry, Some(fnox.clone()), &[]).await?;
   for (label, rule) in &synthetic.rules {
     if let Some(value) = rule.value.as_ref() {
       env.insert(rule.env.clone(), value.expose_secret().to_owned());

@@ -267,6 +267,9 @@ struct RulePass<'a> {
   fnox: Option<&'a FnoxSource>,
   /// Fetched values by rule label, consumed as rules claim them.
   values: BTreeMap<String, Option<String>>,
+  /// Schemes protocol crates claim: a rule whose `value` states one is a
+  /// connection string.
+  claimed: &'a [&'static str],
 }
 
 impl RulePass<'_> {
@@ -315,7 +318,7 @@ impl RulePass<'_> {
     let keys = config
       .rules
       .iter()
-      .filter(|(_, rule)| rule.value.is_none() || rule.value_scheme().is_some())
+      .filter(|(_, rule)| rule.value.is_none() || rule.is_connection_string(self.claimed))
       .map(|(label, rule)| (label.clone(), Self::fnox_key(rule)))
       .collect::<Vec<_>>();
     for (label, key) in keys {
@@ -338,7 +341,7 @@ impl RulePass<'_> {
       tracing::info!(label, env = %rule.env, "ssh rule resolved: key material from the config");
       return Ok(false);
     }
-    if rule.value_scheme().is_some() {
+    if rule.is_connection_string(self.claimed) {
       return self.connection_string(label, rule);
     }
     self.token(label, rule)
@@ -442,17 +445,20 @@ impl RulePass<'_> {
 
 /// Resolve every rule in place: fetch values from fnox when no inline value
 /// is present, union registry hosts into `allow`, fill the decoy pattern, and
-/// drop rules that `if_missing` lets go.
+/// drop rules that `if_missing` lets go. `claimed` lists the schemes of the
+/// protocol crates the binary serves; a rule whose `value` states one keeps
+/// that fake string and takes its real string from fnox.
 ///
 /// # Errors
 ///
 /// Returns an error when a rule's `fnox_key` is declared yet resolves to no
 /// usable value, or when a rule's `allow` entry fails to parse.
-pub async fn resolve(config: &mut AppConfig, registry: &Registry, fnox: Option<FnoxSource>) -> Result<(), Error> {
+pub async fn resolve(config: &mut AppConfig, registry: &Registry, fnox: Option<FnoxSource>, claimed: &[&'static str]) -> Result<(), Error> {
   let mut pass = RulePass {
     registry,
     fnox: fnox.as_ref(),
     values: BTreeMap::new(),
+    claimed,
   };
   pass.derive_catalog(config);
   pass.fetch_values(config).await?;
@@ -486,7 +492,7 @@ mod tests {
     let mut rule = rule("GITHUB_TOKEN");
     rule.allow = vec!["https://ghe.corp.example".to_string()];
     let mut config = config_with("gh", rule);
-    resolve(&mut config, &registry, None).await.unwrap();
+    resolve(&mut config, &registry, None, &[]).await.unwrap();
     let allow = &config.rules["gh"].allow;
     assert!(allow.contains(&"https://api.github.com".to_string()));
     assert!(allow.contains(&"https://ghe.corp.example".to_string()));
@@ -506,7 +512,7 @@ mod tests {
       token_fields: Vec::new(),
     });
     let mut config = config_with("gh", rule);
-    resolve(&mut config, &registry, None).await.unwrap();
+    resolve(&mut config, &registry, None, &[]).await.unwrap();
     let allow = &config.rules["gh"].allow;
     assert!(
       allow.contains(&"https://auth.example.com".to_string()),
@@ -524,14 +530,14 @@ mod tests {
     rule.registry = Some(false);
     rule.allow = vec!["https://ghe.corp.example".to_string()];
     let mut config = config_with("gh", rule);
-    resolve(&mut config, &registry, None).await.unwrap();
+    resolve(&mut config, &registry, None, &[]).await.unwrap();
     assert_eq!(config.rules["gh"].allow, vec!["https://ghe.corp.example".to_string()]);
   }
   #[tokio::test]
   async fn resolve_fills_the_pattern_from_the_registry() {
     let registry = Registry::load(None).unwrap();
     let mut config = config_with("gh", rule("GITHUB_TOKEN"));
-    resolve(&mut config, &registry, None).await.unwrap();
+    resolve(&mut config, &registry, None, &[]).await.unwrap();
     assert_eq!(config.rules["gh"].pattern.as_deref(), Some("ghp_{hex:40}"));
   }
   #[tokio::test]
@@ -540,7 +546,7 @@ mod tests {
     let mut rule = rule("GITHUB_TOKEN");
     rule.pattern = Some("ghp_custom_{hex:8}".to_string());
     let mut config = config_with("gh", rule);
-    resolve(&mut config, &registry, None).await.unwrap();
+    resolve(&mut config, &registry, None, &[]).await.unwrap();
     assert_eq!(config.rules["gh"].pattern.as_deref(), Some("ghp_custom_{hex:8}"));
   }
   #[tokio::test]
@@ -549,14 +555,14 @@ mod tests {
     let mut rule = rule("GITHUB_TOKEN");
     rule.pattern = Some(String::new());
     let mut config = config_with("gh", rule);
-    resolve(&mut config, &registry, None).await.unwrap();
+    resolve(&mut config, &registry, None, &[]).await.unwrap();
     assert_eq!(config.rules["gh"].pattern.as_deref(), Some("ghp_{hex:40}"));
   }
   #[tokio::test]
   async fn missing_hosts_error_by_default() {
     let registry = Registry::load(None).unwrap();
     let mut config = config_with("unknown", rule("NO_SUCH_SERVICE_TOKEN"));
-    let err = resolve(&mut config, &registry, None).await.unwrap_err();
+    let err = resolve(&mut config, &registry, None, &[]).await.unwrap_err();
     assert!(err.to_string().contains("no hosts"), "{err:?}");
   }
   #[tokio::test]
@@ -565,7 +571,7 @@ mod tests {
     let mut rule = rule("NO_SUCH_SERVICE_TOKEN");
     rule.if_missing = IfMissing::Warn;
     let mut config = config_with("unknown", rule);
-    resolve(&mut config, &registry, None).await.unwrap();
+    resolve(&mut config, &registry, None, &[]).await.unwrap();
     assert!(config.rules.is_empty());
   }
   #[tokio::test]
@@ -574,7 +580,7 @@ mod tests {
     let mut rule = rule("NO_SUCH_SERVICE_TOKEN");
     rule.if_missing = IfMissing::Ignore;
     let mut config = config_with("unknown", rule);
-    resolve(&mut config, &registry, None).await.unwrap();
+    resolve(&mut config, &registry, None, &[]).await.unwrap();
     assert!(config.rules.is_empty());
   }
 
@@ -650,7 +656,7 @@ value = "other-real-token"
     let path = write_fnox(dir.path(), FNOX_PLAIN);
     let fnox = FnoxSource::open_at(&path).unwrap();
     let mut config = empty_config();
-    resolve(&mut config, &registry, Some(fnox)).await.unwrap();
+    resolve(&mut config, &registry, Some(fnox), &[]).await.unwrap();
     let rule = &config.rules["github_token"];
     assert_eq!(rule.env, "GITHUB_TOKEN");
     assert_eq!(rule.value.as_ref().unwrap().expose_secret(), "real-github-token");
@@ -668,7 +674,7 @@ value = "other-real-token"
     let mut rule = rule("GITHUB_TOKEN");
     rule.allow = vec!["https://ghe.corp.example".to_string()];
     let mut config = config_with("mine", rule);
-    resolve(&mut config, &registry, Some(fnox)).await.unwrap();
+    resolve(&mut config, &registry, Some(fnox), &[]).await.unwrap();
     assert_eq!(config.rules.len(), 1, "the explicit rule must win, no derived twin");
     assert!(config.rules.contains_key("mine"));
   }
@@ -728,7 +734,7 @@ value = "bws-from-fnox"
     let fnox_path = write_fnox(dir.path(), FNOX_PLAIN);
     let mut config = config_with_fnox("gh", "GITHUB_TOKEN");
     let fnox = FnoxSource::open_at(&fnox_path).unwrap();
-    resolve(&mut config, &registry, Some(fnox)).await.unwrap();
+    resolve(&mut config, &registry, Some(fnox), &[]).await.unwrap();
     let value = config.rules["gh"].value.as_ref().unwrap();
     assert_eq!(value.expose_secret(), "real-github-token");
   }
@@ -741,7 +747,7 @@ value = "bws-from-fnox"
     let mut config = config_with_fnox("gh", "GITHUB_TOKEN");
     config.rules.get_mut("gh").unwrap().value = Some(SecretString::from("inline-wins"));
     let fnox = FnoxSource::open_at(&fnox_path).unwrap();
-    resolve(&mut config, &registry, Some(fnox)).await.unwrap();
+    resolve(&mut config, &registry, Some(fnox), &[]).await.unwrap();
     let value = config.rules["gh"].value.as_ref().unwrap();
     assert_eq!(value.expose_secret(), "inline-wins");
   }
@@ -754,7 +760,7 @@ value = "bws-from-fnox"
     let mut config = config_with_fnox("gh", "GITHUB_TOKEN");
     config.rules.get_mut("gh").unwrap().fnox_key = Some("OTHER_TOKEN".to_string());
     let fnox = FnoxSource::open_at(&fnox_path).unwrap();
-    resolve(&mut config, &registry, Some(fnox)).await.unwrap();
+    resolve(&mut config, &registry, Some(fnox), &[]).await.unwrap();
     let value = config.rules["gh"].value.as_ref().unwrap();
     assert_eq!(value.expose_secret(), "other-real-token");
   }
@@ -769,12 +775,12 @@ value = "bws-from-fnox"
     let fnox = FnoxSource::open_at(&fnox_path).unwrap();
 
     let mut strict = config.clone();
-    let err = resolve(&mut strict, &registry, Some(fnox.clone())).await.unwrap_err();
+    let err = resolve(&mut strict, &registry, Some(fnox.clone()), &[]).await.unwrap_err();
     assert!(err.to_string().contains("fnox does not declare"), "{err:?}");
 
     let mut lenient = config;
     lenient.rules.get_mut("gh").unwrap().if_missing = IfMissing::Warn;
-    resolve(&mut lenient, &registry, Some(fnox)).await.unwrap();
+    resolve(&mut lenient, &registry, Some(fnox), &[]).await.unwrap();
     assert!(lenient.rules.is_empty());
   }
 
@@ -821,7 +827,7 @@ value = ""
       rule.if_missing = if_missing;
       let mut config = config_with("gh", rule);
       let fnox = FnoxSource::open_at(&fnox_path).unwrap();
-      let err = resolve(&mut config, &registry, Some(fnox)).await.unwrap_err();
+      let err = resolve(&mut config, &registry, Some(fnox), &[]).await.unwrap_err();
       assert!(err.to_string().contains("DECLARED_BUT_UNRESOLVABLE"), "{if_missing:?}: {err:?}");
     }
   }
@@ -838,7 +844,7 @@ value = ""
       rule.if_missing = if_missing;
       let mut config = config_with("gh", rule);
       let fnox = FnoxSource::open_at(&fnox_path).unwrap();
-      let err = resolve(&mut config, &registry, Some(fnox)).await.unwrap_err();
+      let err = resolve(&mut config, &registry, Some(fnox), &[]).await.unwrap_err();
       assert!(err.to_string().contains("DECLARED_BUT_EMPTY"), "{if_missing:?}: {err:?}");
       assert!(err.to_string().contains("empty"), "{if_missing:?}: {err:?}");
     }
@@ -852,7 +858,7 @@ value = ""
     rule.real = Some(SecretString::from("nats://real-token@nats.internal:4222"));
     rule.if_missing = IfMissing::Error;
     let mut config = config_with("nats", rule);
-    let err = resolve(&mut config, &registry, None)
+    let err = resolve(&mut config, &registry, None, &[])
       .await
       .expect_err("a hand-written real is ignored");
     assert!(err.to_string().contains("NATS_CONTEXT"), "{err}");
@@ -867,7 +873,7 @@ value = ""
     rule.generated = true;
     rule.if_missing = IfMissing::Error;
     let mut config = config_with("nats", rule);
-    resolve(&mut config, &registry, None)
+    resolve(&mut config, &registry, None, &[])
       .await
       .expect("a generated real connection string is the secret");
     let real = config.rules["nats"].real.as_ref().expect("generated real stays");
@@ -896,7 +902,7 @@ value = "nats://from-fnox@nats.internal:4222"
     rule.if_missing = IfMissing::Error;
     let mut config = config_with("nats", rule);
     let fnox = FnoxSource::open_at(&path).unwrap();
-    resolve(&mut config, &registry, Some(fnox)).await.expect("fnox wins");
+    resolve(&mut config, &registry, Some(fnox), &[]).await.expect("fnox wins");
     assert_eq!(
       config.rules["nats"].real.as_ref().unwrap().expose_secret(),
       "nats://from-fnox@nats.internal:4222"
@@ -907,7 +913,7 @@ value = "nats://from-fnox@nats.internal:4222"
   async fn all_inline_values_never_open_fnox() {
     let registry = Registry::load(None).unwrap();
     let mut config = config_with("gh", rule("GITHUB_TOKEN"));
-    resolve(&mut config, &registry, None).await.unwrap();
+    resolve(&mut config, &registry, None, &[]).await.unwrap();
     assert!(config.rules["gh"].value.is_some());
   }
 

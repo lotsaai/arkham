@@ -62,6 +62,14 @@
       "skillPath": "skills/rust/rust-debugging/SKILL.md",
       "computedHash": "7cd7add5e0cada606a2371552e9114b16444462f7ec7945c167c59a5a788410d"
     },
+    "rust-expert": {
+      "source": "https://code.lotsa.ai/casualjim/agent-skills.git",
+      "sourceUrl": "https://code.lotsa.ai/casualjim/agent-skills.git",
+      "commit": "447df2a1ee866962e464c86312376fc6de5810a3",
+      "sourceType": "git",
+      "skillPath": "skills/rust-expert/SKILL.md",
+      "computedHash": "41f558e64408b45c7cb3b9f5203033a59c7363429d21b38dbd7c1d60e1ae6490"
+    },
     "rust-ffi": {
       "source": "mohitmishra786/low-level-dev-skills",
       "sourceType": "github",
@@ -115,6 +123,14 @@
       "sourceType": "github",
       "skillPath": "skills/runtimes/wasm-wasmtime/SKILL.md",
       "computedHash": ""
+    },
+    "write-rust": {
+      "source": "https://code.lotsa.ai/casualjim/agent-skills.git",
+      "sourceUrl": "https://code.lotsa.ai/casualjim/agent-skills.git",
+      "commit": "447df2a1ee866962e464c86312376fc6de5810a3",
+      "sourceType": "git",
+      "skillPath": "skills/write-rust/SKILL.md",
+      "computedHash": "4a3a32832de66ae49f8b80e0438ef0d9ee2d99f29097ddefaa62109fbf818852"
     }
   }
 }

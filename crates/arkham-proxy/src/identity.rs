@@ -7,12 +7,10 @@
 //! from the opening bytes of the protocol the config named, because a
 //! transparent capture destination is an IP. `Expect::serve` is the only
 //! `match` on the picked protocol in the crate; every arm lives in its
-//! vertical under `transports/`.
+//! vertical under `transports/` or in a protocol crate behind [`Route`].
 
-use arkham_config::grants::{
-  AmqpScope, Grant, LdapScope, NatsScope, PostgresScope, RedisScope, ResolvedConfig, Scheme, SmtpScope, SshScope,
-};
-use rama::tls::client::{ClientHello, ClientHelloHandshakePrefix, parse_client_hello_handshake_prefix};
+use arkham_config::grants::{AmqpScope, Grant, LdapScope, NatsScope, PostgresScope, ResolvedConfig, Scheme, SmtpScope, SshScope};
+use arkham_transport::{Conn, Route};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
 use std::time::Duration;
@@ -24,13 +22,9 @@ use crate::transports::Transport;
 use crate::transports::http::transport::MAX_HEAD;
 use crate::transports::tcp::transport::splice;
 
-/// Hard cap for a single `ClientHello` (RFC 8446 §5.1: a record payload is at
-/// most 2^14 bytes, plus the 5-byte record header).
-const MAX_HELLO: usize = 16 * 1024 + 5;
-
 /// Connection-gating context for one candidate stream: targets, identity
 /// material, and the replay buffer. A struct, not eight params.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct CandidateParams<'a> {
   /// Shared proxy state (mint guard, plugins, dial mark).
   pub(crate) state: &'a ProxyState,
@@ -51,6 +45,22 @@ pub(crate) struct CandidateParams<'a> {
   pub(crate) cgroup_id: u64,
 }
 
+impl<'a> CandidateParams<'a> {
+  /// What a protocol crate's route reads of this stream: the identity, the
+  /// replay buffer, the handshake budget, and the shared TLS and dial state.
+  #[must_use]
+  pub(crate) fn conn(&self) -> Conn<'a> {
+    Conn {
+      host: self.host,
+      initial: self.initial,
+      budget: Duration::from_secs(self.snapshot.proxy.handshake_timeout_secs),
+      mint: &self.state.mint,
+      fwmark: self.state.fwmark,
+      tls: &self.state.tls,
+    }
+  }
+}
+
 /// How a destination is served, from the grant scopes that cover it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Expect<'a> {
@@ -63,9 +73,8 @@ pub(crate) enum Expect<'a> {
   /// A `postgres://` scope: pgwire framing, over whatever transport the entry
   /// states for the far side and the guest asks for on this side.
   Postgres(&'a PostgresScope),
-  /// A `redis://` or `rediss://` scope: RESP framing, each string stating
-  /// its own leg's transport.
-  Redis(&'a RedisScope),
+  /// A connection-string rule a protocol crate parsed: that crate serves it.
+  Route(&'a dyn Route),
   /// An `smtp://` or `smtps://` scope: SMTP framing. Implicit TLS settles
   /// before the dialogue; `STARTTLS` upgrades the same sockets mid-session.
   Smtp(&'a SmtpScope),
@@ -95,7 +104,7 @@ impl PartialEq for Expect<'_> {
   fn eq(&self, other: &Self) -> bool {
     match (self, other) {
       (Expect::Postgres(a), Expect::Postgres(b)) => std::ptr::eq(*a, *b),
-      (Expect::Redis(a), Expect::Redis(b)) => std::ptr::eq(*a, *b),
+      (Expect::Route(a), Expect::Route(b)) => std::ptr::addr_eq(*a, *b),
       (Expect::Smtp(a), Expect::Smtp(b)) => std::ptr::eq(*a, *b),
       (Expect::Ldap(a), Expect::Ldap(b)) => std::ptr::eq(*a, *b),
       (Expect::Nats(a), Expect::Nats(b)) => std::ptr::eq(*a, *b),
@@ -110,12 +119,12 @@ impl PartialEq for Expect<'_> {
 impl Eq for Expect<'_> {}
 
 #[must_use]
-pub(crate) fn expect<'a>(grants: &'a [Grant], host: Option<&str>, port: u16) -> Expect<'a> {
+pub(crate) fn expect<'a>(grants: &'a [Grant], routes: &'a [Box<dyn Route>], host: Option<&str>, port: u16) -> Expect<'a> {
   if let Some(scope) = grants.iter().find_map(|grant| grant.postgres(host, port)) {
     return Expect::Postgres(scope);
   }
-  if let Some(scope) = grants.iter().find_map(|grant| grant.redis(host, port)) {
-    return Expect::Redis(scope);
+  if let Some(route) = routes.iter().find(|route| route.covers(host, port)) {
+    return Expect::Route(route.as_ref());
   }
   if let Some(scope) = grants.iter().find_map(|grant| grant.smtp(host, port)) {
     return Expect::Smtp(scope);
@@ -172,8 +181,8 @@ impl<'a> Expect<'a> {
       Expect::Tls => state.https.serve(ServeStream { guest, params, scope: &() }).await,
       // Declared Postgres: each leg's transport settles in the vertical.
       Expect::Postgres(scope) => state.postgres.serve(ServeStream { guest, params, scope }).await,
-      // Declared Redis: each connection string states its own leg's transport.
-      Expect::Redis(scope) => state.redis.serve(ServeStream { guest, params, scope }).await,
+      // Declared by a protocol crate: it settles both legs and relays.
+      Expect::Route(route) => route.serve(Box::new(guest), params.conn()).await.map_err(Error::from),
       // Declared SMTP: implicit TLS settles first; STARTTLS upgrades later.
       Expect::Smtp(scope) => state.smtp.serve(ServeStream { guest, params, scope }).await,
       // Declared LDAP: cleartext may StartTLS; LDAPS settles both legs first.
@@ -183,87 +192,6 @@ impl<'a> Expect<'a> {
       Expect::Amqp(scope) => state.amqp.serve(ServeStream { guest, params, scope }).await,
       // Declared ssh: the guest leg terminates here against a decoy key.
       Expect::Ssh(scope) => state.ssh.serve(ServeStream { guest, params, scope }).await,
-    }
-  }
-}
-
-/// A complete TLS `ClientHello`, with the SNI when it carries one.
-pub(crate) enum Hello {
-  /// Complete hello naming its host.
-  Named {
-    /// Every byte read so far, replayed into the relay.
-    buf: Vec<u8>,
-    /// The server name the hello names.
-    sni: String,
-    /// The parsed hello, handed to the TLS terminator.
-    hello: ClientHello,
-  },
-  /// A hello that yields no SNI. The ingress authority, when there is one, is
-  /// the only identity available.
-  Unnamed {
-    /// Every byte read so far, replayed into the relay.
-    buf: Vec<u8>,
-    /// The parsed hello, when the bytes completed one. Callers mirror it
-    /// instead of re-parsing the buffer they were just handed.
-    hello: Option<ClientHello>,
-  },
-}
-
-/// An SNI-less TLS opening: the buffer plus its parsed hello when the bytes
-/// completed one. `None` when the bytes never opened as a TLS record.
-fn unnamed(buf: Vec<u8>) -> Option<Hello> {
-  let hello = hello_complete(&buf);
-  buf
-    .first()
-    .is_some_and(|byte| *byte == 0x16)
-    .then_some(Hello::Unnamed { buf, hello })
-}
-
-/// Read until a `ClientHello` completes. None when the bytes are not TLS, or
-/// the hello never completes inside the pre-auth budget and the size cap.
-///
-/// # Errors
-///
-/// Returns an error when the guest stream fails to read.
-pub(crate) async fn read_client_hello<G: AsyncRead + Unpin>(
-  guest: &mut G,
-  initial: &[u8],
-  budget: Duration,
-) -> Result<Option<Hello>, Error> {
-  let mut buf = initial.to_vec();
-  let mut chunk = [0u8; 4096];
-  // Total pre-auth budget: per-read timeouts re-arm, so a dripping client
-  // could otherwise hold this task indefinitely one byte at a time.
-  let deadline = tokio::time::Instant::now() + budget;
-  loop {
-    // SNI first: a hello completing exactly at the size cutoff still counts.
-    if let Some((sni, hello)) = hello_sni(&buf) {
-      return Ok(Some(Hello::Named { buf, sni, hello }));
-    }
-    // A complete hello without SNI is final: IP-literal clients never send
-    // one, so waiting out the budget would stall every such handshake.
-    if hello_complete(&buf).is_some() {
-      return Ok(unnamed(buf));
-    }
-    let over_cap = buf.len() > MAX_HELLO;
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if over_cap || remaining.is_zero() {
-      // Bytes that opened as a TLS record but never completed: no SNI to
-      // name the peer with, so the caller falls back to its authority.
-      return Ok(unnamed(buf));
-    }
-    let read = tokio::time::timeout(remaining, guest.read(&mut chunk)).await;
-    let Ok(n) = read else {
-      return Ok(unnamed(buf));
-    };
-    let n = n?;
-    if n == 0 {
-      return Ok(unnamed(buf));
-    }
-    buf.extend_from_slice(&chunk[..n]);
-    if buf.first() != Some(&0x16) {
-      // Not a TLS record, so no ClientHello is coming.
-      return Ok(None);
     }
   }
 }
@@ -303,26 +231,6 @@ pub(crate) async fn read_http_head<G: AsyncRead + Unpin>(
   }
 }
 
-/// A complete `ClientHello` in `buf`, via rama's parser. None while the
-/// hello is still incomplete or invalid. Carries no SNI verdict: an
-/// IP-literal client sends a complete hello with none, and its ALPN and
-/// fingerprint are still worth mirroring upstream.
-pub(crate) fn hello_complete(buf: &[u8]) -> Option<ClientHello> {
-  match parse_client_hello_handshake_prefix(buf) {
-    ClientHelloHandshakePrefix::Complete(hello) => Some(hello),
-    _ => None,
-  }
-}
-
-/// SNI plus hello of a complete `ClientHello` in `buf`, via rama's parser.
-/// None while the hello is still incomplete, invalid, or carries no SNI, so
-/// the caller keeps accumulating.
-pub(crate) fn hello_sni(buf: &[u8]) -> Option<(String, ClientHello)> {
-  let hello = hello_complete(buf)?;
-  let sni = hello.ext_server_name().map(ToString::to_string)?;
-  Some((sni, hello))
-}
-
 /// Host header of a complete HTTP request head, port-defaulted to the dialed
 /// port. None when the buffer is not a complete request head or the header is
 /// missing or unparseable.
@@ -347,7 +255,6 @@ mod tests {
   use super::*;
   use arkham_config::grants::{Credential, GuestTlsMode, HostPat, PostgresLeg, SslMode, SslNegotiation};
   use secrecy::SecretString;
-  use std::time::Instant;
 
   fn token_grant(entries: &[&str]) -> Vec<Grant> {
     vec![Grant::Token {
@@ -399,11 +306,11 @@ mod tests {
     // A tcp:// scope on a TLS port is not a TLS scope, and no byte decides
     // this: the config does.
     let grants = token_grant(&["tcp://api.github.com:443"]);
-    assert_eq!(expect(&grants, Some("api.github.com"), 443), Expect::Raw);
+    assert_eq!(expect(&grants, &[], Some("api.github.com"), 443), Expect::Raw);
     let grants = token_grant(&["https://api.github.com"]);
-    assert_eq!(expect(&grants, Some("api.github.com"), 443), Expect::Tls);
+    assert_eq!(expect(&grants, &[], Some("api.github.com"), 443), Expect::Tls);
     let grants = token_grant(&["http://api.github.com"]);
-    assert_eq!(expect(&grants, Some("api.github.com"), 80), Expect::Plain);
+    assert_eq!(expect(&grants, &[], Some("api.github.com"), 80), Expect::Plain);
   }
 
   #[test]
@@ -413,31 +320,31 @@ mod tests {
       panic!("token grant");
     };
     credential.label = "talos-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
-    assert_eq!(expect(&grants, Some("10.5.0.6"), 50000), Expect::Tls);
-    assert_eq!(expect(&grants, None, 50000), Expect::Tls);
+    assert_eq!(expect(&grants, &[], Some("10.5.0.6"), 50000), Expect::Tls);
+    assert_eq!(expect(&grants, &[], None, 50000), Expect::Tls);
   }
 
   #[test]
   fn an_uncovered_destination_splices_and_a_bare_port_shortlists() {
     let grants = token_grant(&["https://api.github.com"]);
-    assert_eq!(expect(&grants, Some("elsewhere.example"), 443), Expect::Splice);
+    assert_eq!(expect(&grants, &[], Some("elsewhere.example"), 443), Expect::Splice);
     // Transparent capture knows the port before it knows the host, so the arm
     // resolves with None and the identity is read afterwards.
-    assert_eq!(expect(&grants, None, 443), Expect::Tls);
-    assert_eq!(expect(&grants, None, 8443), Expect::Splice);
+    assert_eq!(expect(&grants, &[], None, 443), Expect::Tls);
+    assert_eq!(expect(&grants, &[], None, 8443), Expect::Splice);
   }
 
   #[test]
   fn a_database_scope_carries_its_sslmode() {
     let grants = postgres_grant(5432, SslMode::Require);
-    let Expect::Postgres(scope) = expect(&grants, Some("db.internal"), 5432) else {
+    let Expect::Postgres(scope) = expect(&grants, &[], Some("db.internal"), 5432) else {
       panic!("a database scope resolves to the postgres arm")
     };
     assert_eq!(scope.ssl, SslMode::Require);
     // Port alone is enough on the transparent path: no startup bytes are
     // inspected to reach this answer, and the entry that comes back is the
     // same one, so its sslmode and trust anchor travel with it.
-    assert!(matches!(expect(&grants, None, 5432), Expect::Postgres(other) if std::ptr::eq(other, scope)));
+    assert!(matches!(expect(&grants, &[], None, 5432), Expect::Postgres(other) if std::ptr::eq(other, scope)));
   }
 
   #[test]
@@ -452,17 +359,21 @@ mod tests {
         guest_key: std::path::PathBuf::from("/arkham/grants/rules.d/t.guest_key"),
       }],
     }];
-    let Expect::Ssh(scope) = expect(&grants, Some("git.example"), 22) else {
+    let Expect::Ssh(scope) = expect(&grants, &[], Some("git.example"), 22) else {
       panic!("an ssh grant resolves to the ssh arm")
     };
     assert_eq!(scope.port, 22);
     assert!(
-      matches!(expect(&grants, None, 22), Expect::Ssh(other) if std::ptr::eq(other, scope)),
+      matches!(expect(&grants, &[], None, 22), Expect::Ssh(other) if std::ptr::eq(other, scope)),
       "port alone routes"
     );
-    assert_eq!(expect(&grants, Some("git.example"), 2222), Expect::Splice, "another port does not");
     assert_eq!(
-      expect(&grants, Some("elsewhere.example"), 22),
+      expect(&grants, &[], Some("git.example"), 2222),
+      Expect::Splice,
+      "another port does not"
+    );
+    assert_eq!(
+      expect(&grants, &[], Some("elsewhere.example"), 22),
       Expect::Splice,
       "another host does not"
     );
@@ -482,15 +393,19 @@ mod tests {
       },
       scope: Box::new(scope),
     }];
-    let Expect::Smtp(found) = expect(&grants, Some("mail.internal"), 587) else {
+    let Expect::Smtp(found) = expect(&grants, &[], Some("mail.internal"), 587) else {
       panic!("an smtp grant resolves to the smtp arm")
     };
     assert!(found.starttls_required);
     assert!(
-      matches!(expect(&grants, None, 587), Expect::Smtp(other) if std::ptr::eq(other, found)),
+      matches!(expect(&grants, &[], None, 587), Expect::Smtp(other) if std::ptr::eq(other, found)),
       "port alone routes"
     );
-    assert_eq!(expect(&grants, Some("mail.internal"), 25), Expect::Splice, "another port does not");
+    assert_eq!(
+      expect(&grants, &[], Some("mail.internal"), 25),
+      Expect::Splice,
+      "another port does not"
+    );
   }
 
   #[test]
@@ -499,40 +414,23 @@ mod tests {
       "nats://agent:fake@nats.internal:4222", // betterleaks:allow
       "tls://agent:real@nats.upstream:4222",  // betterleaks:allow
     );
-    let Expect::Nats(found) = expect(&grants, Some("nats.internal"), 4222) else {
+    let Expect::Nats(found) = expect(&grants, &[], Some("nats.internal"), 4222) else {
       panic!("a nats grant resolves to the nats arm")
     };
     assert_eq!(found.upstream.host, "nats.upstream");
     assert!(
-      matches!(expect(&grants, None, 4222), Expect::Nats(other) if std::ptr::eq(other, found)),
+      matches!(expect(&grants, &[], None, 4222), Expect::Nats(other) if std::ptr::eq(other, found)),
       "port alone routes"
     );
     assert_eq!(
-      expect(&grants, Some("nats.internal"), 4223),
+      expect(&grants, &[], Some("nats.internal"), 4223),
       Expect::Splice,
       "another port does not"
     );
     assert_eq!(
-      expect(&grants, Some("nats.upstream"), 4222),
+      expect(&grants, &[], Some("nats.upstream"), 4222),
       Expect::Splice,
       "the real host is not a guest destination"
     );
-  }
-
-  #[tokio::test]
-  async fn a_complete_hello_without_sni_returns_unnamed_at_once() {
-    // Minimal TLS 1.3 ClientHello with no SNI extension, as an IP-literal
-    // client (kubectl against 127.0.0.1) sends: holding out for an SNI
-    // that never comes burns the whole pre-auth budget and stalls the
-    // handshake past the client's own timeout.
-    let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x36, 0x01, 0x00, 0x00, 0x32, 0x03, 0x03];
-    hello.extend_from_slice(&[0xAA; 32]);
-    hello.extend_from_slice(&[
-      0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x07, 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04,
-    ]);
-    let start = Instant::now();
-    let read = read_client_hello(&mut &*hello, &[], Duration::from_secs(30)).await.unwrap();
-    assert!(matches!(read, Some(Hello::Unnamed { .. })), "an SNI-less hello resolves unnamed");
-    assert!(start.elapsed() < Duration::from_secs(5), "no budget burn: {:?}", start.elapsed());
   }
 }

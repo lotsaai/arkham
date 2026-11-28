@@ -14,7 +14,9 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 - **Config core**: `arkham-config`: owns `Cli`, `ServeArgs`, and the `CliCommand` dispatch trait, the confique overlay, rule schema, `fake_for`, grant matching (`HostPat`, `EndpointScope`'s `FromStr`, `uri_match`, `Grant::matches`), the host registry, and plugin resolution records.
 - **Secrets source**: `arkham-fnox`: owns fnox discovery layers, value resolution, and provider-credential export.
 - **PKI**: `arkham-pki`: owns the signing CA, leaf and client-pair generation, and the SSH key helpers (host key load-or-generate, decoy keys, `known_hosts` pinning).
-- **Proxy core**: `arkham-proxy`: owns `ProxyState`, `serve`, `serve_connect_stream` / `serve_transparent_stream`, `relay_guarded`, connection sniffing with SNI resolved through rama's ClientHello parser, and the substitution engines (`transports/http`, `transports/postgres`, `transports/redis`, `transports/smtp`, `transports/ldap`, `transports/nats`, `transports/amqp`, `transports/ssh`, `transports/tcp`, and the shared machine in `transports/engine`).
+- **Proxy core**: `arkham-proxy`: owns `ProxyState`, `serve`, `serve_connect_stream` / `serve_transparent_stream`, connection sniffing with the identity read through `arkham-transport`'s ClientHello reader, the `Snapshot` of protocol-crate routes, and the substitution engines that have not moved to a protocol crate (`transports/http`, `transports/postgres`, `transports/smtp`, `transports/ldap`, `transports/nats`, `transports/amqp`, `transports/ssh`, `transports/tcp`). It depends on `arkham-transport` and never on a protocol crate.
+- **Transport**: `arkham-transport`: the protocol-blind layer the proxy core and every protocol crate depend on. It owns the `Protocol` and `Route` traits and the `Conn` a route is handed, the shared TLS leg (`TlsHalves`, `TlsCache`, `open_flagged`, `Settled`), the upstream dial, `relay_guarded`, the substitution engine's needle primitives and raw machine, and the `MintBucket` issuance guard.
+- **Protocol crates**: `arkham-redis`: one crate per protocol, owning its connection-string config, wire machine, transport, errors, and tests. It implements `Protocol` and `Route` from `arkham-transport`; the face lists it in `PROTOCOLS`, and the scheme a rule's connection string states picks it. It never depends on `arkham-proxy`.
 - **Plugin host**: `arkham-plugin`: owns wasmtime component-model hosting of rewrite guests around the in-core value swap.
 - **Confinement**: `arkham-sandbox` owns cgroup authority, Bubblewrap launch, and Landlock enforcement. `arkham-agent` owns the wrapper lifecycle, `arkham-session-protocol` owns registration framing, and `arkham-session` prepares the daemon's session material.
 - **Capture backend**: `arkham-ebpf` (userspace half) owns packet capture and hands accepted streams to the proxy core.
@@ -22,7 +24,7 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 
 | Crate | Role | Dependencies Allowed |
 |---|---|---|
-| `arkham` (binary) | Face: CLI dispatch, `with_capture`, allocator | `arkham-agent`, `arkham-config`, `arkham-fnox`, `arkham-launch-plan`, `arkham-pki`, `arkham-proxy`, `arkham-sandbox`, `arkham-session`, `arkham-session-protocol`, `arkham-workspace`, `arkham-ebpf` |
+| `arkham` (binary) | Face: CLI dispatch, `with_capture`, allocator | `arkham-agent`, `arkham-config`, `arkham-fnox`, `arkham-launch-plan`, `arkham-pki`, `arkham-proxy`, `arkham-redis`, `arkham-sandbox`, `arkham-session`, `arkham-session-protocol`, `arkham-transport`, `arkham-workspace`, `arkham-ebpf` |
 | `arkham-agent` | Wrapper registration and lifecycle | `arkham-config`, `arkham-paths`, `arkham-session-protocol`, `arkham-sandbox` |
 | `arkham-config` | Config overlay, grants, registry, CLI types | No workspace crates; external `base62`, `base64`, `clap`, `code-workspace`, `confique`, `curve25519-dalek`, `dirs`, `hex`, `nkeys`, `percent-encoding`, `secrecy`, `serde`, `serde_json`, `sha2`, `strum`, `toml`, `tracing`, `url`, `validator`, `thiserror` |
 | `arkham-fnox` | fnox discovery and value resolution | `arkham-config`; external `fnox-core`, `miette`, `secrecy`, `serde`, `tokio`, `toml`, `tracing`, `thiserror` |
@@ -30,7 +32,8 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 | `arkham-launch-plan` | Launch data shared by preparation and confinement | `arkham-config`; external `serde` |
 | `arkham-paths` | Workspace and host path operations | No workspace crates |
 | `arkham-pki` | CA, leaf generation, SSH key helpers | No workspace crates; external `rama` (boring), `rcgen`, `rand`, `russh`, `rustls`, `time`, `tracing`, `thiserror` |
-| `arkham-proxy` | MITM relay and substitution engines | `arkham-config`, `arkham-pki`, `arkham-plugin`; external `amq-protocol`, `base64`, `bytes`, `fe2o3-amqp-types`, `rama`, `rasn`, `rasn-ldap`, `rustls`, `rustls-native-certs`, `tokio-rustls`, `httparse`, `httlib-hpack`, `nkeys`, `pgwire`, `russh`, `secrecy`, `serde_amqp`, `serde_json`, `smtp-proto`, `strum`, `url`, `tracing`, `thiserror` |
+| `arkham-proxy` | MITM relay and substitution engines | `arkham-config`, `arkham-pki`, `arkham-plugin`, `arkham-transport`; external `amq-protocol`, `base64`, `bytes`, `fe2o3-amqp-types`, `rama`, `rasn`, `rasn-ldap`, `rustls`, `tokio-rustls`, `httparse`, `httlib-hpack`, `nkeys`, `pgwire`, `russh`, `secrecy`, `serde_amqp`, `serde_json`, `smtp-proto`, `strum`, `url`, `tracing`, `thiserror` |
+| `arkham-redis` | Redis protocol: connection-string config, RESP credential swap, transport | `arkham-config`, `arkham-transport`; external `secrecy`, `thiserror`, `tokio`, `url` |
 | `arkham-plugin` | WASM rewrite-guest host | `arkham-config`; external `wasmtime`, `wasmtime-wasi`, `tracing`, `thiserror` |
 | `arkham-profiles` | Profile mount selection | `arkham-config`, `arkham-paths` |
 | `arkham-projection` | Protected configuration projection | `arkham-config`, `arkham-paths`, `arkham-launch-plan` |
@@ -45,6 +48,7 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 | `arkham-tool-nats` | NATS configuration adaptation | `arkham-config`, `arkham-paths`, `arkham-tool-config` |
 | `arkham-tool-ssh` | SSH configuration adaptation | `arkham-config`, `arkham-pki`, `arkham-paths`, `arkham-tool-config` |
 | `arkham-tool-talos` | Talos configuration adaptation | `arkham-config`, `arkham-pki`, `arkham-tool-config` |
+| `arkham-transport` | Protocol-blind transport layer: `Protocol` and `Route` contract, shared TLS leg, dial, relay, needle engine, leaf issuance guard | `arkham-config`, `arkham-pki`; external `dashmap`, `rama`, `rustls`, `rustls-native-certs`, `secrecy`, `serde_json`, `thiserror`, `tokio`, `tokio-rustls`, `tracing` |
 | `arkham-workspace` | Workspace discovery, secret selection and layout | `arkham-config`, `arkham-fnox`, `arkham-pki`, `arkham-paths`, `arkham-tool-config`, `arkham-launch-plan` |
 | `arkham-ebpf` | eBPF capture backend (userspace half) | `arkham-config`, `arkham-proxy`; external `aya`, `dashmap`, `etherparse`, `libc`, `tokio`, `tracing`, `thiserror` (`aya-build` build-dep only) |
 | `arkham-ebpf-programs` | Kernel-side BPF programs | No workspace crates, no host crates; `aya-ebpf` only |
@@ -57,8 +61,8 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 4. **`arkham-pki` is a leaf.** It depends on no workspace crate; PKI never imports proxy, compose, fnox, or backend types.
 5. **`arkham-fnox` depends on `arkham-config` only.** Value resolution reads rule shapes from config; it never imports proxy, pki, compose, plugin, or backends.
 6. **`arkham-plugin` depends on `arkham-config` only.** The guest host reads grant and plugin records; it never imports proxy internals, PKI, fnox values, or compose.
-7. **`arkham-proxy` is the sole substitution owner.** Only `arkham-proxy` (`transports/*`, `relay`, `connection`) implements fake-to-real and real-to-fake swaps; backends and the face reuse `serve_transparent_stream` and never reimplement MITM logic.
-8. **`arkham-config` is the sole grant gate.** Only `arkham-config` (`grants/`) implements `EndpointScope` parsing / `uri_match` / `Grant::matches`; proxy, plugin, and backends call it and never reimplement host matching.
+7. **Substitution lives in `arkham-proxy` and the protocol crates, on `arkham-transport`.** `arkham-transport` owns the shared TLS leg, dial, relay, and needle engine; `arkham-proxy` and each protocol crate depend on it and never on each other. A protocol crate implements its own swap on it through `Protocol` and `Route`; only the face depends on both the proxy and the protocol crates. Backends and the face reuse `serve_transparent_stream` and never reimplement MITM logic.
+8. **`arkham-config` is the sole grant gate.** Only `arkham-config` (`grants/`) implements `EndpointScope` parsing / `uri_match` / `Grant::matches` / `downstream_covers`; proxy, plugin, protocol crates, and backends call it and never reimplement host matching.
 9. **Capture depends on the proxy core, never the reverse.** `arkham-ebpf` may depend on `arkham-proxy` and `arkham-config`; `arkham-proxy` never imports the capture backend.
 10. **`arkham-sandbox` never touches the relay.** Its dependencies are listed above; it never imports `arkham-proxy`, `arkham-plugin`, or any capture backend.
 11. **`arkham-ebpf-programs` is fully isolated.** It depends on `aya-ebpf` only, inherits no workspace lints, ships no host code, and every host-wide command excludes it (`--exclude arkham-ebpf-programs`); `dist = false` keeps it out of releases.
@@ -108,7 +112,7 @@ Banned domain vocabulary with required replacements: "birth"/"born" → "join"/"
 
 ### Config and grants: the single semantic boundary
 
-- Responsibility: `arkham-config` owns the overlay (CLI > env `ARKHAM_*` > project `.config/arkham.toml` > global config), the rule schema, `fake_for`, `HostPat` (`Exact` / `Wildcard` / `Any`), `EndpointScope`'s `FromStr`, `uri_match`, the bundled plus `rules.d` registry, and plugin resolution records.
+- Responsibility: `arkham-config` owns the overlay (CLI > env `ARKHAM_*` > project `.config/arkham.toml` > global config), the rule schema, `fake_for`, `HostPat` (`Exact` / `Wildcard` / `Any`), `EndpointScope`'s `FromStr`, `uri_match`, the bundled plus `rules.d` registry, and plugin resolution records. A connection-string rule whose scheme a protocol crate claims passes through unparsed as a `ConnectionRule`; the claiming crate parses it, once, when the proxy builds a snapshot.
 - Validation: grant strings (`scheme://host[:port]`, `http` / `https` / `tcp` with port required for `tcp`, ASCII case-insensitive hosts), wildcard shape, and registry-entry shape are validated here, once, into typed values.
 - Normalization: hosts lowercased once; leaves mint on first connection through rama's cached in-memory issuer, bounded per window by the `MintBucket` burst guard.
 - ❌ SIN: any second grant/host parser in proxy, plugin, compose, or backends.
@@ -195,7 +199,7 @@ Do:
 
 When adding a capture backend: add an arm to the face dispatch plus one crate that depends on proxy/config only, reusing `serve_transparent_stream`; never copy the `with_capture` block.
 
-When adding a wire protocol: follow [`.agents/skills/add-protocol/SKILL.md`](.agents/skills/add-protocol/SKILL.md). Redis is the worked example in [`.agents/skills/add-protocol/reference/redis.md`](.agents/skills/add-protocol/reference/redis.md): a vertical under `crates/arkham-proxy/src/transports/`, grant types in `arkham-config`, and a compose scenario whose `retry` records the scheme.
+When adding a wire protocol: follow [`.agents/skills/add-protocol/SKILL.md`](.agents/skills/add-protocol/SKILL.md) for the behavior checklist. A new protocol is its own crate, as `crates/arkham-redis` is: it implements `Protocol` and `Route` from `arkham-transport`, the face adds it to `PROTOCOLS`, and a compose scenario whose `retry` records the scheme covers it.
 
 When adding a WIT world or plugin hook: extend `arkham-plugin/wit/world.wit` plus the `arkham-plugin` host, keep grant ownership in config and secret ownership in the relay, and fail guest errors closed to `Verdict::Close`.
 
@@ -209,7 +213,7 @@ When adding a config setting or ambient source: extend `arkham-config` schema pl
 - [ ] No `.unwrap()` or `.expect()` in production paths
 - [ ] **Error boundary**: one `Error` + `Result` at root per boundary crate, children import from root, `eyre` only at the edge
 - [ ] Grant gate intact: matching only in `arkham-config`, no second parser
-- [ ] Substitution intact: swaps only in `arkham-proxy`, backends reuse `serve_transparent_stream`
+- [ ] Substitution intact: swaps only in `arkham-proxy` or a protocol crate on its engine, backends reuse `serve_transparent_stream`
 - [ ] BPF isolation intact: host commands keep `--exclude arkham-ebpf-programs`, map structs stay byte-explicit, no workspace-hack crate added
 - [ ] All public items have doc comments; no debug `println!` or `dbg!`
 - [ ] No hardcoded credentials; no spec ids in code comments or error strings

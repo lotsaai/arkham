@@ -5,9 +5,9 @@ use std::io::Error as IoError;
 use std::path::PathBuf;
 
 use crate::connection::TrustAnchorsError;
+use arkham_transport::Error as TransportError;
 use httparse::Error as HttparseError;
 use russh::Error as RusshError;
-use rustls::Error as RustlsError;
 
 /// Every way proxy setup and connection serving can fail.
 ///
@@ -21,6 +21,9 @@ pub enum Error {
   /// A PKI error passes through.
   #[error(transparent)]
   Pki(#[from] arkham_pki::Error),
+  /// A shared transport error passes through.
+  #[error(transparent)]
+  Transport(#[from] TransportError),
   /// A raw I/O failure with no extra context.
   #[error(transparent)]
   Io(#[from] IoError),
@@ -75,12 +78,6 @@ pub enum Error {
     #[source]
     source: Box<dyn StdError + Send + Sync>,
   },
-  /// MITM issuance bursts past its guard.
-  #[error("MITM issuance burst exceeded for {identity}")]
-  BurstExceeded {
-    /// Identity being minted.
-    identity: String,
-  },
   /// The MITM relay fails.
   #[error("MITM relay: {source}")]
   MitmRelay {
@@ -112,15 +109,6 @@ pub enum Error {
   /// The client head read times out.
   #[error("client head read timed out")]
   HeadTimeout,
-  /// A file cannot be read.
-  #[error("read {path}: {source}", path = path.display())]
-  ReadFile {
-    /// File that could not be read.
-    path: PathBuf,
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
   /// A MITM identity does not parse.
   #[error("bad MITM identity {identity}: {source}")]
   BadIdentity {
@@ -130,153 +118,9 @@ pub enum Error {
     #[source]
     source: Box<dyn StdError + Send + Sync>,
   },
-  /// Minting refuses an empty value.
-  #[error("cannot mint a decoy for an empty value")]
-  MintEmpty,
   /// The upstream never answers the TLS request.
   #[error("upstream never answered the TLS request")]
   TlsRequestUnanswered,
-  /// The relay fails writing the request head upstream.
-  #[error("relay request head to upstream: {source}")]
-  RequestHeadToUpstream {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// The relay fails flushing the request head upstream.
-  #[error("relay request head flush: {source}")]
-  RequestHeadFlush {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// The relay fails flushing the request to upstream.
-  #[error("relay request flush to upstream: {source}")]
-  RequestFlushToUpstream {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// The relay fails writing a request chunk upstream.
-  #[error("relay request chunk to upstream: {source}")]
-  RequestChunkToUpstream {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// The relay fails reading the guest.
-  #[error("guest read: {source}")]
-  GuestRead {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// The relay fails reading upstream.
-  #[error("upstream read: {source}")]
-  UpstreamRead {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// The relay fails flushing the response to the guest.
-  #[error("relay response flush to guest: {source}")]
-  ResponseFlushToGuest {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// The relay fails writing a response chunk to the guest.
-  #[error("relay response chunk to guest: {source}")]
-  ResponseChunkToGuest {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// The relay fails flushing the guest.
-  #[error("relay guest flush: {source}")]
-  GuestFlush {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// The relay fails on the final guest flush.
-  #[error("relay final guest flush: {source}")]
-  FinalGuestFlush {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// The relay fails writing a protocol reply to the guest.
-  #[error("relay protocol reply to guest: {source}")]
-  ProtocolReplyToGuest {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// The relay fails flushing a protocol reply.
-  #[error("relay protocol reply flush: {source}")]
-  ProtocolReplyFlush {
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// A guest certificate chain does not parse.
-  #[error("certificate {path}: {source}", path = path.display())]
-  GuestCertificate {
-    /// Chain file that failed to parse.
-    path: PathBuf,
-    /// Underlying parse failure.
-    #[source]
-    source: Box<dyn StdError + Send + Sync>,
-  },
-  /// A guest chain file holds no certificates.
-  #[error("`{path}` holds no certificates", path = path.display())]
-  EmptyChain {
-    /// Chain file that holds nothing.
-    path: PathBuf,
-  },
-  /// A client key does not parse.
-  #[error("key {path}: {source}", path = path.display())]
-  ClientKey {
-    /// Key file that failed to parse.
-    path: PathBuf,
-    /// Underlying parse failure.
-    #[source]
-    source: Box<dyn StdError + Send + Sync>,
-  },
-  /// A guest TLS handshake fails.
-  #[error("guest {protocol} TLS: {source}")]
-  GuestTls {
-    /// Protocol that accepted the guest.
-    protocol: &'static str,
-    /// Underlying handshake failure.
-    #[source]
-    source: IoError,
-  },
-  /// A server TLS handshake fails.
-  #[error("server {protocol} TLS: {source}")]
-  ServerTls {
-    /// Protocol that connected upstream.
-    protocol: &'static str,
-    /// Underlying handshake failure.
-    #[source]
-    source: IoError,
-  },
-  /// An upstream name cannot become a TLS server name.
-  #[error("{protocol} server name: {source}")]
-  ServerName {
-    /// Protocol that read the name.
-    protocol: &'static str,
-    /// Underlying name failure.
-    #[source]
-    source: Box<dyn StdError + Send + Sync>,
-  },
-  /// A protocol handshake exceeded its budget.
-  #[error("{protocol} handshake timed out")]
-  HandshakeTimeout {
-    /// Protocol that ran the handshake.
-    protocol: &'static str,
-  },
   /// A secret does not fit the smallest frame either peer can negotiate.
   #[error("amqp secret of {len} bytes exceeds the minimum frame")]
   AmqpSecretTooLong {
@@ -322,67 +166,6 @@ pub enum Error {
     #[source]
     source: Box<dyn StdError + Send + Sync>,
   },
-  /// The configured client identity is empty.
-  #[error("client identity `{path}` is empty", path = path.display())]
-  EmptyClientIdentity {
-    /// Identity cert file that is empty.
-    path: PathBuf,
-  },
-  /// The client identity does not build.
-  #[error("client identity `{path}`: {source}", path = path.display())]
-  ClientIdentity {
-    /// Identity cert file that failed.
-    path: PathBuf,
-    /// Underlying build failure.
-    #[source]
-    source: RustlsError,
-  },
-  /// The mTLS guest roots do not build.
-  #[error("mtls guest roots: {source}")]
-  MtlsGuestRoots {
-    /// Underlying build failure.
-    #[source]
-    source: RustlsError,
-  },
-  /// The mTLS guest verifier does not build.
-  #[error("mtls guest verifier: {source}")]
-  MtlsGuestVerifier {
-    /// Underlying build failure.
-    #[source]
-    source: Box<dyn StdError + Send + Sync>,
-  },
-  /// The mTLS leaf does not build.
-  #[error("mtls leaf: {source}")]
-  MtlsLeaf {
-    /// Underlying build failure.
-    #[source]
-    source: RustlsError,
-  },
-  /// An `sslrootcert` file fails.
-  #[error("sslrootcert {path}: {source}", path = path.display())]
-  SslRootCert {
-    /// Root file that failed.
-    path: PathBuf,
-    /// Underlying failure.
-    #[source]
-    source: Box<dyn StdError + Send + Sync>,
-  },
-  /// An `sslrootcert` file holds no certificate.
-  #[error("sslrootcert {path}: no certificate in file", path = path.display())]
-  EmptyRootCert {
-    /// Root file that holds nothing.
-    path: PathBuf,
-  },
-  /// The system trust store reports an error.
-  #[error("sslrootcert system store: {source}")]
-  SystemStore {
-    /// Underlying store failure.
-    #[source]
-    source: Box<dyn StdError + Send + Sync>,
-  },
-  /// The system trust store holds no certificates.
-  #[error("sslrootcert system store holds no certificates")]
-  EmptySystemStore,
   /// An egress client identity does not build.
   #[error("client identity: {source}")]
   ClientAuthPolicy {
@@ -399,4 +182,33 @@ pub enum Error {
   /// A project was registered at cgroup id zero.
   #[error("cgroup id zero is not a project")]
   ProjectCgroup,
+  /// A protocol crate rejects one of its connection-string rules.
+  #[error("rule `{label}`: {source}")]
+  Rule {
+    /// Rule label.
+    label: String,
+    /// The protocol crate's own error.
+    #[source]
+    source: Box<dyn StdError + Send + Sync>,
+  },
+  /// No protocol crate claims a connection-string rule's scheme.
+  #[error("rule `{label}`: no protocol serves scheme `{scheme}`")]
+  UnclaimedScheme {
+    /// Rule label.
+    label: String,
+    /// The scheme the rule states.
+    scheme: &'static str,
+  },
+}
+
+impl Error {
+  /// Registration message safe to show the agent: no paths, no secrets.
+  #[must_use]
+  pub fn registration_detail(&self) -> &'static str {
+    if matches!(self, Self::Rule { .. } | Self::UnclaimedScheme { .. }) {
+      "configuration could not be read"
+    } else {
+      "registration failed"
+    }
+  }
 }
