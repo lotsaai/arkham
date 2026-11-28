@@ -23,6 +23,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     },
     env!("CARGO_PKG_VERSION"),
     &BTreeMap::new(),
+    // The fixtures read the plan's mounts; no rule reaches a proxy here.
+    &[],
   )
   .await?;
   std::fs::write(scratch.join("plan.json"), serde_json::to_vec(&session.plan)?)?;

@@ -20,8 +20,8 @@ use pgwire::messages::startup::{GssEncRequest, SslRequest, Startup};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::Error;
-use crate::transports::TLS_RECORD_HANDSHAKE;
-use crate::transports::engine::{Direction, Hit, Raw, Rewritten, Wire};
+use arkham_transport::TLS_RECORD_HANDSHAKE;
+use arkham_transport::engine::{Direction, Hit, Raw, Rewritten, Wire};
 
 /// Cap for one greeting message. Real `StartupMessages` are hundreds of
 /// bytes; anything past this is a drip or an attack, never a greeting.

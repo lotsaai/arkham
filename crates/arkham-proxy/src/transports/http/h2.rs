@@ -9,7 +9,8 @@ use httlib_hpack::{Decoder, Encoder};
 use arkham_config::grants::{Grant, Scheme};
 use arkham_plugin::{Head as PluginHead, Header as PluginHeader, RewriteHook, Verdict};
 
-use crate::transports::engine::{
+use arkham_transport::MintStore;
+use arkham_transport::engine::{
   CredentialPair, Direction, Hit, Location, MAX_MINT_BODY, MintPlan, PeerFact, Rewritten, Wire, eligible_pairs, max_tail_size,
   mint_and_redact, mint_plan_for, minted_pairs, needle_safe_emit_len, replace_bytes, replace_in, response_has_no_body, scan_with_tail,
 };
@@ -119,7 +120,7 @@ pub(crate) struct H2 {
   /// whenever minted pairs refresh.
   static_pairs: Vec<CredentialPair>,
   /// Runtime mint store; `None` keeps value-swap-only behavior.
-  mint: Option<crate::mint::MintStore>,
+  mint: Option<MintStore>,
   /// Response side: the flow-granted grant's expectations, when this
   /// endpoint is a token issuer and this machine mints.
   mint_plan: Option<MintPlan>,
@@ -139,7 +140,7 @@ impl H2 {
     port: u16,
     dir: Direction,
     hook: Option<Box<dyn RewriteHook>>,
-    mint: Option<crate::mint::MintStore>,
+    mint: Option<MintStore>,
   ) -> Self {
     let static_pairs = eligible_pairs(grants, scheme, host, port, dir);
     let tail_size = max_tail_size(&static_pairs);
@@ -934,7 +935,7 @@ mod h2_tests {
     H2::new(&grants(), Scheme::Https, "api.github.com", 443, Direction::Upstream, None, None)
   }
 
-  fn mint_resp_machine(store: crate::mint::MintStore) -> H2 {
+  fn mint_resp_machine(store: MintStore) -> H2 {
     H2::new(
       &flow_grants(),
       Scheme::Https,
@@ -1369,7 +1370,7 @@ mod h2_tests {
 
   #[tokio::test]
   async fn h2_token_response_mints_and_reframes() {
-    let store = crate::mint::MintStore::default();
+    let store = MintStore::default();
     let mut resp = mint_resp_machine(store.clone());
     let block = encode_headers(&[(":status", "200")]);
     let mut input = frame(F_HEADERS, FLAG_END_HEADERS, 1, &block);
@@ -1386,7 +1387,7 @@ mod h2_tests {
 
   #[tokio::test]
   async fn h2_split_data_frames_mint_at_end_stream() {
-    let store = crate::mint::MintStore::default();
+    let store = MintStore::default();
     let mut resp = mint_resp_machine(store.clone());
     let block = encode_headers(&[(":status", "200")]);
     let mut input = frame(F_HEADERS, FLAG_END_HEADERS, 1, &block);
@@ -1404,7 +1405,7 @@ mod h2_tests {
 
   #[tokio::test]
   async fn h2_minted_decoy_substitutes_on_a_later_request_connection() {
-    let store = crate::mint::MintStore::default();
+    let store = MintStore::default();
     let mut resp = mint_resp_machine(store.clone());
     let block = encode_headers(&[(":status", "200")]);
     let mut input = frame(F_HEADERS, FLAG_END_HEADERS, 1, &block);

@@ -23,6 +23,8 @@ use rustix::process::getuid;
 use tokio::io::AsyncReadExt as _;
 use tokio::net::{UnixListener, UnixStream};
 
+use crate::{PROTOCOLS, claimed_schemes};
+
 /// Run the host daemon until the process is stopped.
 ///
 /// # Errors
@@ -47,9 +49,11 @@ pub async fn run(version: &str) -> eyre::Result<()> {
     ResolvedConfig {
       proxy: proxy.clone(),
       grants: Vec::new(),
+      connections: Vec::new(),
       plugins: Vec::new(),
     },
     &ca,
+    PROTOCOLS,
   )?);
   let registered = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
   let explicit = bind_explicit(proxy.listen).await?;
@@ -172,6 +176,7 @@ async fn one_client(
     },
     version,
     &request.env,
+    &claimed_schemes(),
   )
   .await
   {
@@ -193,7 +198,7 @@ async fn one_client(
   if let Err(err) = state.register_project(slot.id, prepared.resolved, ca) {
     release_session(&slot.path).await?;
     let _ = std::fs::remove_dir_all(&scratch);
-    reject_logged(&mut stream, &err, REGISTRATION_FAILED).await?;
+    reject_logged(&mut stream, &err, err.registration_detail()).await?;
     return Ok(());
   }
   // The private session directory is a tmpfs, not a project later sessions should inherit.
@@ -247,8 +252,6 @@ async fn drop_registration(
   Ok(())
 }
 
-const REGISTRATION_FAILED: &str = "registration failed";
-
 async fn reject_logged(stream: &mut UnixStream, err: &impl std::fmt::Debug, detail: &str) -> eyre::Result<()> {
   tracing::error!(error = ?err, "registration failed");
   reject(stream, detail).await
@@ -283,6 +286,7 @@ mod tests {
   use tokio::net::UnixStream;
 
   use super::{host_cgroup, one_client};
+  use crate::PROTOCOLS;
 
   struct RestoreEnv {
     key: &'static str,
@@ -333,9 +337,11 @@ mod tests {
           handshake_timeout_secs: 10,
         },
         grants: Vec::new(),
+        connections: Vec::new(),
         plugins: Vec::new(),
       },
       &ca,
+      PROTOCOLS,
     )
     .unwrap();
     let registered = Mutex::new(Vec::new());

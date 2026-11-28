@@ -71,10 +71,6 @@ pub enum Scheme {
   Tcp,
   /// Postgres wire protocol. TLS comes from the `sslmode` query.
   Postgres,
-  /// Cleartext Redis. Each connection string states its own leg's transport.
-  Redis,
-  /// TLS Redis. Each connection string states its own leg's transport.
-  Rediss,
   /// Cleartext LDAP. Each connection string states how its leg opens.
   /// A cleartext leg may upgrade with `StartTLS`.
   Ldap,
@@ -108,8 +104,6 @@ impl Scheme {
       Self::Https => "https",
       Self::Tcp => "tcp",
       Self::Postgres => "postgres",
-      Self::Redis => "redis",
-      Self::Rediss => "rediss",
       Self::Ldap => "ldap",
       Self::Ldaps => "ldaps",
       Self::Ssh => "ssh",
@@ -199,6 +193,12 @@ pub enum RootCert {
   System,
 }
 
+/// Why an `allow` entry naming a connection-string scheme is refused: the
+/// connection string is the grant.
+pub(crate) fn connection_entry(entry: &str) -> String {
+  format!("bad allow entry `{entry}`: database rules state no allow entries — the connection string is the grant")
+}
+
 /// Parse one `allow` entry into typed parts. The `url` crate does the
 /// work: every field is read off the parsed [`url::Url`]. The only special
 /// case is the `*` host marker, which cannot survive URL parsing, so a
@@ -228,10 +228,8 @@ impl FromStr for EndpointScope {
       "https" => Scheme::Https,
       "tcp" => Scheme::Tcp,
       "ssh" => Scheme::Ssh,
-      "postgres" | "redis" | "rediss" | "smtp" | "smtps" | "ldap" | "ldaps" | "nats" | "tls" | "amqp" | "amqps" => {
-        return Err(format!(
-          "bad allow entry `{entry}`: database rules state no allow entries — the connection string is the grant"
-        ));
+      "postgres" | "smtp" | "smtps" | "ldap" | "ldaps" | "nats" | "tls" | "amqp" | "amqps" => {
+        return Err(connection_entry(entry));
       }
       other => return Err(format!("unknown scheme `{other}`")),
     };
@@ -264,7 +262,6 @@ impl FromStr for EndpointScope {
       (None, Scheme::Https) => 443,
       (None, Scheme::Tcp) => return Err("tcp grant requires an explicit port".to_string()),
       (None, Scheme::Postgres) => 5432,
-      (None, Scheme::Redis | Scheme::Rediss) => 6379,
       (None, Scheme::Ldap) => 389,
       (None, Scheme::Ldaps) => 636,
       (None, Scheme::Ssh) => 22,

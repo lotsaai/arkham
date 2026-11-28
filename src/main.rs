@@ -9,12 +9,18 @@ mod commands;
 mod daemon;
 #[cfg(target_os = "linux")]
 mod host;
+#[cfg(test)]
+mod redis_e2e;
 
 use std::io::{IsTerminal as _, stderr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use arkham_config::cli::{Cli, CliCommand, ProxyBackend};
 use arkham_fnox::FnoxSource;
+use arkham_proxy::ProxyState;
+use arkham_redis::Redis;
+use arkham_transport::Protocol;
 use clap::{Parser, Subcommand};
 
 use arkham_agent::AgentArgs;
@@ -67,6 +73,15 @@ enum Command {
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Protocol crates this binary serves. The scheme a rule's connection string
+/// states picks one.
+const PROTOCOLS: &[&dyn Protocol] = &[&Redis];
+
+/// Schemes the protocol crates claim.
+fn claimed_schemes() -> Vec<&'static str> {
+  PROTOCOLS.iter().flat_map(|protocol| protocol.schemes().iter().copied()).collect()
+}
 
 /// Resolve the CA file path: config `ca_file` if set, else `/certs/ca.pem`
 /// when the generated stack mounted it there, else the default
@@ -180,8 +195,9 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
       tracing::debug!(name, "provider credential taken from fnox");
     }
   }
-  arkham_fnox::resolve(&mut config, &registry, fnox).await?;
-  let resolved = arkham_config::grants::resolve(&config)?;
+  let claimed = claimed_schemes();
+  arkham_fnox::resolve(&mut config, &registry, fnox, &claimed).await?;
+  let resolved = arkham_config::grants::resolve(&config, &claimed)?;
   if let Some(ws) = &workspace {
     tracing::info!(
       root = %ws.root().display(),
@@ -195,8 +211,8 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
   let ca = arkham_pki::ca::load_or_generate(&ca_path(&resolved.proxy)?)?;
   let listen_addr = resolved.proxy.listen;
   let (handoff_path, handoff_uid) = resolve_handoff_endpoint(&resolved.proxy)?;
-  let grant_count = resolved.grants.len();
-  let state = std::sync::Arc::new(arkham_proxy::ProxyState::new(resolved, &ca)?);
+  let grant_count = resolved.grants.len() + resolved.connections.len();
+  let state = Arc::new(ProxyState::new(resolved, &ca, PROTOCOLS)?);
   // Bind before capture side effects.
   let listener = arkham_proxy::bind_explicit(listen_addr).await?;
   let listen_addr = listener.local_addr()?;

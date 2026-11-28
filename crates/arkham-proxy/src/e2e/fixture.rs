@@ -6,7 +6,7 @@ pub(super) use std::time::Duration;
 use arkham_config::config::{AppConfig, HostTlsCfg, IfMissing, ProxyCfg, WorkspaceCfg};
 use arkham_config::grants::resolve;
 pub(super) use arkham_config::grants::{
-  Credential, EndpointScope, Grant, GuestTlsMode, PostgresLeg, PostgresScope, RedisScope, ResolvedConfig, Scheme, SslMode, SslNegotiation,
+  Credential, EndpointScope, Grant, GuestTlsMode, PostgresLeg, PostgresScope, ResolvedConfig, Scheme, SslMode, SslNegotiation,
 };
 pub(super) use arkham_config::{PluginDirection, ResolvedPlugin};
 pub(super) use arkham_pki::ca::{CertAuthority, install_crypto_provider};
@@ -16,9 +16,10 @@ pub(super) use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub(super) use tokio::net::{TcpListener, TcpStream};
 pub(super) use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-pub(super) use super::super::{ProxyState, bind_explicit, parse_authority, serve, serve_connect_stream, serve_transparent_stream};
-pub(super) use crate::relay::relay_guarded;
-pub(super) use crate::transports::engine::{Direction, Http, Rewritten, Wire};
+pub(super) use super::super::{Error, ProxyState, bind_explicit, parse_authority, serve, serve_connect_stream, serve_transparent_stream};
+pub(super) use crate::transports::engine::Http;
+pub(super) use arkham_transport::engine::{Direction, Rewritten, Wire};
+pub(super) use arkham_transport::relay_guarded;
 
 /// Test helper: bound address of a listener.
 pub(super) fn local_addr(listener: &TcpListener) -> SocketAddr {
@@ -74,7 +75,7 @@ pub(super) fn resolve_mtls_grants(env: &str, fake: &str, real: &str) -> Result<V
     plugins: BTreeMap::new(),
     tools: BTreeMap::new(),
   };
-  resolve(&cfg).map(|resolved| resolved.grants).map_err(Box::new)
+  resolve(&cfg, &[]).map(|resolved| resolved.grants).map_err(Box::new)
 }
 
 /// Three-byte H2 frame-length prefix (big-endian, capped at 24 bits).
@@ -119,9 +120,11 @@ pub(super) fn test_state_with_budget(
           handshake_timeout_secs,
         },
         grants,
+        connections: Vec::new(),
         plugins,
       },
       ca,
+      &[],
     )
     .unwrap(),
   )

@@ -392,10 +392,12 @@ dependencies = [
  "arkham-launch-plan",
  "arkham-pki",
  "arkham-proxy",
+ "arkham-redis",
  "arkham-sandbox",
  "arkham-session",
  "arkham-session-protocol",
  "arkham-test-support",
+ "arkham-transport",
  "arkham-workspace",
  "clap",
  "confique",
@@ -403,11 +405,15 @@ dependencies = [
  "eyre",
  "libc",
  "mimalloc",
+ "redis",
  "rustix",
+ "rustls 0.23.46",
+ "secrecy",
  "serde_json",
  "tempfile",
  "test-context",
  "tokio",
+ "tokio-rustls 0.26.6",
  "tracing",
  "tracing-subscriber",
 ]
@@ -595,6 +601,7 @@ dependencies = [
  "arkham-config",
  "arkham-pki",
  "arkham-plugin",
+ "arkham-transport",
  "async-compat",
  "async-nats",
  "async-trait",
@@ -622,10 +629,8 @@ dependencies = [
  "rama",
  "rasn",
  "rasn-ldap",
- "redis",
  "russh",
  "rustls 0.23.46",
- "rustls-native-certs",
  "secrecy",
  "serde_amqp",
  "serde_json",
@@ -637,6 +642,18 @@ dependencies = [
  "tokio-postgres",
  "tokio-rustls 0.26.6",
  "tracing",
+ "url",
+]
+
+[[package]]
+name = "arkham-redis"
+version = "0.3.41"
+dependencies = [
+ "arkham-config",
+ "arkham-transport",
+ "secrecy",
+ "thiserror 2.0.21",
+ "tokio",
  "url",
 ]
 
@@ -840,6 +857,26 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "arkham-transport"
+version = "0.3.41"
+dependencies = [
+ "arkham-config",
+ "arkham-pki",
+ "base64 0.23.1",
+ "dashmap",
+ "rama",
+ "rustls 0.23.46",
+ "rustls-native-certs",
+ "secrecy",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls 0.26.6",
  "tracing",
 ]
 

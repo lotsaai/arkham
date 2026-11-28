@@ -27,8 +27,10 @@ use crate::transports::smtp::{GuestLeg, MAX_COMMAND, Smtp, acceptance_reply, pla
 
 use super::super::amqp::machine::MAX_CREDENTIAL_FRAME;
 use super::harness::{CutPend, block_on, run_split, run_split_h2, run_split_parts};
-use super::{Amqp, Direction, Http, Ldap, Raw, Rewritten, Wire};
+use super::{Amqp, Http, Ldap};
 use crate::transports::http::h2::{H2, H2_PREFACE};
+use arkham_transport::engine::{Direction, Raw, Rewritten, Wire};
+use arkham_transport::hello_sni;
 
 /// Needle decoy (request-direction needle) and its real value.
 const FAKE: &str = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -425,7 +427,7 @@ proptest! {
   /// walker.
   #[test]
   fn prop_sni_arbitrary_no_panic(data in proptest::collection::vec(any::<u8>(), 0..1024)) {
-    let _ = crate::identity::hello_sni(&data);
+    let _ = hello_sni(&data);
   }
 
   /// Crash resistance, grants: arbitrary strings parse or reject

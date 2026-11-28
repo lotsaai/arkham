@@ -37,7 +37,7 @@ use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 
 use crate::Error;
-use crate::connection::dial_marked;
+use arkham_transport::dial_marked;
 
 /// Inactivity timeout for both legs, as a multiple of the handshake budget:
 /// an agent session idles far longer than a handshake takes, so the window

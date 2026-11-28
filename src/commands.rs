@@ -8,7 +8,7 @@
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
-use crate::{ca_path, generation_registry, serve};
+use crate::{ca_path, claimed_schemes, generation_registry, serve};
 use arkham_config::ExposeSecret;
 use arkham_config::cli::{Cli, CliCommand, ProxyBackend};
 use arkham_config::config::{AppConfig, ProxyCfg, cwd_project_rules_dir, load, reference_samples, validate_pattern};
@@ -101,7 +101,7 @@ impl CliCommand for FakeArgs {
     // length-matched decoy the proxy will actually use; fnox also supplies
     // the names derivation turns into rules, so it opens unconditionally.
     let fnox = FnoxSource::open()?;
-    resolve(&mut config, &registry, fnox).await?;
+    resolve(&mut config, &registry, fnox, &claimed_schemes()).await?;
     let rule = config.rules.values().find(|rule| rule.env == self.env);
     let Some(rule) = rule else {
       println!("{}", registry.decoy(&self.env, self.pattern.as_deref()));
@@ -137,7 +137,8 @@ pub struct SchemesArgs;
 
 impl CliCommand for SchemesArgs {
   type Error = Report;
-  /// Prints each supported URL scheme, one per line.
+  /// Prints each supported URL scheme, one per line: the core schemes, then
+  /// the ones protocol crates claim.
   ///
   /// # Errors
   ///
@@ -145,6 +146,9 @@ impl CliCommand for SchemesArgs {
   fn run(self, _cli: &Cli, _arkham_version: &str) -> impl Future<Output = Result<(), Self::Error>> + Send {
     for scheme in Scheme::all() {
       println!("{}", scheme.as_str());
+    }
+    for scheme in claimed_schemes() {
+      println!("{scheme}");
     }
     std::future::ready(Ok(()))
   }

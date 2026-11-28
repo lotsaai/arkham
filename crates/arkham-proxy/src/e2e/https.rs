@@ -441,9 +441,11 @@ async fn https_global_root_certs_trust_private_upstream_ca() {
           handshake_timeout_secs: 10,
         },
         grants,
+        connections: Vec::new(),
         plugins: Vec::new(),
       },
       &ca,
+      &[],
     )
     .unwrap(),
   );

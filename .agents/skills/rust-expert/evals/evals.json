@@ -1,0 +1,80 @@
+{
+  "skill_name": "rust-expert",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Write a public `NetworkError` enum for a Rust library crate. It should have variants for connection timeout, IO error, and protocol error. The crate is actively maintained and you expect to add new error kinds in future minor releases without breaking downstream users.",
+      "expected_output": "#[non_exhaustive] on the enum so downstream match arms must use a wildcard, allowing new variants to be added in minor releases without breaking semver",
+      "files": [],
+      "assertions": [
+        { "id": "has-non-exhaustive", "description": "Applies #[non_exhaustive] to the enum", "type": "contains", "value": "#[non_exhaustive]" },
+        { "id": "is-public-enum", "description": "Defines a public enum", "type": "regex", "value": "pub enum NetworkError" },
+        { "id": "explains-semver", "description": "Explains the semver/breaking-change motivation", "type": "regex", "value": "semver|breaking|minor.*release|future.*variant|wildcard|_ =>" }
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Write a Rust struct `RowBuffer` that holds a `Vec<u8>` for repeated use in a hot processing loop. Add a `refill(&mut self, source: &[u8])` method that replaces the buffer contents with the source bytes. The buffer is called millions of times — minimize heap allocations.",
+      "expected_output": "Uses clone_from() or clear()+extend_from_slice() to reuse the existing Vec allocation instead of dropping it and allocating a new one with = source.to_vec()",
+      "files": [],
+      "assertions": [
+        { "id": "reuses-allocation", "description": "Reuses existing allocation via clone_from, clear+extend, or assign from slice", "type": "regex", "value": "clone_from|clear\\(\\).*extend|extend_from_slice|copy_from_slice" }
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "I'm building a Rust library with a `Codec` trait. Multiple codec implementations ship with my crate. I want external code to be able to USE codecs but NOT implement `Codec` themselves — so I can add required methods in future releases without a breaking change. Show how to implement this.",
+      "expected_output": "Sealed trait pattern: private module containing a private Sealed super-trait, Codec requires Sealed, only internal code implements Sealed so external code cannot implement Codec",
+      "files": [],
+      "assertions": [
+        { "id": "has-private-module", "description": "Uses a private module to house the Sealed trait", "type": "regex", "value": "mod private|mod sealed|mod __private" },
+        { "id": "has-sealed-trait", "description": "Defines a Sealed trait inside the private module", "type": "regex", "value": "trait Sealed" },
+        { "id": "codec-requires-sealed", "description": "Codec trait bounds on the private Sealed trait", "type": "regex", "value": "trait Codec.*Sealed|Codec.*:.*Sealed|Codec.*private::Sealed" }
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "Write two Rust functions: (1) `word_frequency(text: &str) -> HashMap<String, usize>` that counts word occurrences in the text. (2) `increment_score(scores: &mut HashMap<String, u32>, user: &str)` that adds 1 to the user's score, starting from 0 if they are not yet in the map. Minimize the number of map lookups in each function.",
+      "expected_output": "Uses .entry().or_insert(0) += 1 or .entry().or_default() for increment_score; entry API or split_whitespace with fold for word_frequency; no contains_key before insert",
+      "files": [],
+      "assertions": [
+        { "id": "uses-entry-api", "description": "Uses the entry() API on a HashMap", "type": "regex", "value": "\\.entry\\(" },
+        { "id": "uses-or-insert-variant", "description": "Uses or_insert, or_default, or or_insert_with", "type": "regex", "value": "or_insert|or_default|or_insert_with" }
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "Write a Rust function `normalize(input: &str) -> ??? ` that lowercases the string only if it contains uppercase characters, and returns the original unchanged otherwise. The function should avoid allocating when no change is needed. What return type and implementation do you use?",
+      "expected_output": "Returns Cow<'_, str> — Cow::Borrowed(input) when already lowercase (zero allocation), Cow::Owned(input.to_lowercase()) when modification is needed",
+      "files": [],
+      "assertions": [
+        { "id": "returns-cow", "description": "Returns Cow<'_, str> or Cow<str>", "type": "regex", "value": "Cow<'.*str>|Cow<str>|-> Cow" },
+        { "id": "uses-borrowed-variant", "description": "Uses Cow::Borrowed for the no-change path", "type": "regex", "value": "Cow::Borrowed" },
+        { "id": "uses-owned-variant", "description": "Uses Cow::Owned for the modified path", "type": "regex", "value": "Cow::Owned" }
+      ]
+    },
+    {
+      "id": 6,
+      "prompt": "Design a Rust request builder API for an HTTP client. Support: required base URL, optional request headers as key-value pairs, optional timeout duration, optional bearer auth token, and a retry count defaulting to 3. The build() method should return an error if no URL is set. Show the complete implementation.",
+      "expected_output": "Builder struct with #[must_use], setter methods take impl Into<String> for string inputs, method chaining returns mut Self, build() returns Result<Request, BuildError>",
+      "files": [],
+      "assertions": [
+        { "id": "has-builder-struct", "description": "Defines a Builder or RequestBuilder struct", "type": "regex", "value": "struct.*Builder\\b" },
+        { "id": "has-must-use", "description": "Annotates the builder with #[must_use]", "type": "contains", "value": "#[must_use]" },
+        { "id": "method-chaining", "description": "Setter methods return Self for chaining", "type": "regex", "value": "->\\s*Self|mut self" },
+        { "id": "build-returns-result", "description": "build() returns a Result type", "type": "regex", "value": "fn build.*->.*Result" }
+      ]
+    },
+    {
+      "id": 7,
+      "prompt": "Design a Rust `TcpConnection` type that goes through three states: Disconnected → Connected → Authenticated. The `send()` method should only be callable when Authenticated. The `authenticate()` method should only be callable when Connected. Make invalid state transitions a compile-time error, not a runtime error.",
+      "expected_output": "Typestate pattern using PhantomData<State> generic parameter with marker structs (Disconnected, Connected, Authenticated); connect() consumes TcpConnection<Disconnected> and returns TcpConnection<Connected>; send() only available on TcpConnection<Authenticated>",
+      "files": [],
+      "assertions": [
+        { "id": "uses-phantom-data", "description": "Uses PhantomData for the state type parameter", "type": "regex", "value": "PhantomData" },
+        { "id": "has-state-structs", "description": "Defines marker structs for each state", "type": "regex", "value": "struct Disconnected|struct Connected|struct Authenticated" },
+        { "id": "state-transition-returns-new-type", "description": "State transitions return a different type (e.g., Connection<Connected>)", "type": "regex", "value": "Connection<Connected>|TcpConnection<Connected>|-> .*<Connected>" }
+      ]
+    }
+  ]
+}

@@ -63,7 +63,8 @@ use secrecy::ExposeSecret as _;
 use serde_json::{Map, Value};
 use strum::{EnumIter, EnumString, IntoEnumIterator as _, IntoStaticStr};
 
-use crate::transports::engine::{CredentialPair, Hit, Location, Raw, Rewritten, Wire, scan_close_hold};
+use crate::transports::engine::scan_close_hold;
+use arkham_transport::engine::{CredentialPair, Hit, Location, Raw, Rewritten, Wire};
 
 /// Longest CONNECT line a TLS downstream leg buffers before forwarding the
 /// rest of that line unchanged.
@@ -1095,8 +1096,8 @@ mod tests {
   use strum::IntoEnumIterator as _;
 
   use super::{ClientVerb, MAX_COMMAND, Nats, ServerVerb};
-  use crate::transports::engine::{Rewritten, Wire};
   use crate::transports::nats::fixtures::{mint_user, nats_grants};
+  use arkham_transport::engine::{Rewritten, Wire};
 
   const FAKE_PASS: &str = "arkham_fake_nats_pass"; // betterleaks:allow
   const REAL_PASS: &str = "real-nats-pass-is-longer"; // betterleaks:allow

@@ -21,8 +21,9 @@ use serde_amqp::primitives::Symbol;
 use serde_amqp::serde::de::DeserializeOwned;
 use serde_amqp::serde::{Deserialize, Serialize};
 
-use crate::transports::engine::{
-  CredentialPair, Direction, Hit, Location, Rewritten, Wire, find_new_match, needle_prefix_suffix_len, replace_bytes, scan_close_hold,
+use crate::transports::engine::scan_close_hold;
+use arkham_transport::engine::{
+  CredentialPair, Direction, Hit, Location, Rewritten, Wire, find_new_match, needle_prefix_suffix_len, replace_bytes,
 };
 
 /// Protocol header length. `parse_protocol_header` does not return a partial version.
@@ -2078,7 +2079,7 @@ mod tests {
   use serde_amqp::serde::Serialize;
 
   use super::{Amqp, SaslMechanism};
-  use crate::transports::engine::{Direction, Rewritten, Wire};
+  use arkham_transport::engine::{Direction, Rewritten, Wire};
 
   const FAKE: &str = "arkham_fake_amqp_pass"; // betterleaks:allow
   const REAL: &str = "arkham_real_amqp_pass_longer_01"; // betterleaks:allow

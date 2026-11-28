@@ -11,17 +11,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use arkham_config::grants::ResolvedConfig;
 use arkham_pki::ca::CertAuthority;
+use arkham_plugin::Registry;
+use arkham_transport::MintStore;
 
 use crate::connection::trust_anchors;
-use crate::mint::MintStore;
+use crate::snapshot::Snapshot;
 use crate::{Error, HttpsRelay, ProxyState, entry_anchors, https_relay};
 
-/// One registered project: its resolved config and the relays that config's
-/// trust bundles need. The mint store is per project so issued pairs do not
-/// cross projects.
+/// One registered project: its resolved config, the routes protocol crates
+/// built from it, and the relays that config's trust bundles need. The mint
+/// store is per project so issued pairs do not cross projects.
 pub(crate) struct Project {
-  config: Arc<ResolvedConfig>,
-  plugins: Arc<arkham_plugin::Registry>,
+  config: Arc<Snapshot>,
+  plugins: Arc<Registry>,
   mint_store: MintStore,
   relay: HttpsRelay,
   extra_relays: HashMap<PathBuf, HttpsRelay>,
@@ -73,16 +75,17 @@ impl ProxyState {
   ///
   /// # Errors
   ///
-  /// Returns an error when `cgroup_id` is zero, a plugin cannot be loaded,
-  /// or a trust bundle cannot be read.
+  /// Returns an error when `cgroup_id` is zero, a protocol crate rejects a
+  /// rule, a plugin cannot be loaded, or a trust bundle cannot be read.
   pub fn register_project(&self, cgroup_id: u64, resolved: ResolvedConfig, ca: &CertAuthority) -> Result<(), Error> {
     if cgroup_id == 0 {
       return Err(Error::ProjectCgroup);
     }
-    let plugins = Arc::new(arkham_plugin::Registry::load(&resolved.plugins)?);
-    let (relay, extra_relays) = build_relays(&resolved, ca)?;
+    let snapshot = Snapshot::new(resolved, self.protocols)?;
+    let plugins = Arc::new(Registry::load(&snapshot.config.plugins)?);
+    let (relay, extra_relays) = build_relays(&snapshot.config, ca)?;
     let project = Project {
-      config: Arc::new(resolved),
+      config: Arc::new(snapshot),
       plugins,
       mint_store: MintStore::default(),
       relay,
@@ -100,7 +103,7 @@ impl ProxyState {
 
   /// Config for `cgroup_id`, or the process snapshot when the id is unknown.
   #[must_use]
-  pub fn snapshot_for(&self, cgroup_id: u64) -> Arc<ResolvedConfig> {
+  pub fn snapshot_for(&self, cgroup_id: u64) -> Arc<Snapshot> {
     if cgroup_id != 0
       && let Some(project) = self.projects.lock().get(&cgroup_id)
     {
@@ -202,6 +205,7 @@ mod tests {
         pattern: None,
         oauth2: None,
       }],
+      connections: Vec::new(),
       plugins: Vec::new(),
     }
   }
@@ -211,9 +215,11 @@ mod tests {
       ResolvedConfig {
         proxy: proxy(),
         grants: Vec::new(),
+        connections: Vec::new(),
         plugins: Vec::new(),
       },
       ca,
+      &[],
     )
     .expect("state")
   }
@@ -224,15 +230,15 @@ mod tests {
     let ca = CertAuthority::generate().expect("ca");
     let state = state(&ca);
     let base = state.snapshot();
-    assert!(base.grants.is_empty());
+    assert!(base.config.grants.is_empty());
     state.register_project(7, resolved("one"), &ca).expect("register");
-    assert!(state.snapshot().grants.is_empty(), "the base snapshot stays empty");
-    assert_eq!(state.snapshot_for(0).grants.len(), 0);
-    assert_eq!(state.snapshot_for(99).grants.len(), 0);
+    assert!(state.snapshot().config.grants.is_empty(), "the base snapshot stays empty");
+    assert_eq!(state.snapshot_for(0).config.grants.len(), 0);
+    assert_eq!(state.snapshot_for(99).config.grants.len(), 0);
     let selected = state.snapshot_for(7);
-    assert_eq!(selected.grants.len(), 1);
+    assert_eq!(selected.config.grants.len(), 1);
     state.unregister_project(7);
-    assert!(state.snapshot_for(7).grants.is_empty());
+    assert!(state.snapshot_for(7).config.grants.is_empty());
     let err = state.register_project(0, resolved("zero"), &ca).expect_err("zero");
     assert!(matches!(err, Error::ProjectCgroup));
     let _ = Arc::new(state);

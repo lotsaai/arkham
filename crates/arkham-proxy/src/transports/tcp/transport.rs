@@ -1,12 +1,12 @@
 use arkham_config::grants::Scheme;
 
+use arkham_transport::engine::{Direction, Raw};
+use arkham_transport::{dial_marked, relay_guarded};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+
 use super::super::PairCtx;
 use super::super::{ServeStream, Transport};
 use crate::Error;
-use crate::connection::dial_marked;
-use crate::relay::relay_guarded;
-use crate::transports::engine::{Direction, Raw};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 
 /// The `tcp://` transport: opaque bytes, equal-length substitution.
 #[derive(Debug, Default)]
@@ -24,7 +24,8 @@ impl Transport for TcpTransport {
     let upstream = dial_marked(params.dial_host, params.port, params.state.fwmark).await?;
     let ctx = PairCtx::new(&params, params.raw_host);
     let (mut downstream_machine, mut upstream_machine) = raw_tcp_pair(&ctx);
-    relay_guarded(guest, upstream, &mut downstream_machine, &mut upstream_machine, params.initial, &[]).await
+    relay_guarded(guest, upstream, &mut downstream_machine, &mut upstream_machine, params.initial, &[]).await?;
+    Ok(())
   }
 }
 

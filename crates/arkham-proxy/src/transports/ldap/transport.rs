@@ -6,14 +6,17 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use arkham_config::grants::{Grant, GuestTlsMode, LdapScope, RootCert};
 
+use arkham_transport::engine::{Direction, Rewritten, Wire};
+use arkham_transport::{
+  Error as TransportError, FlaggedOpen, MintBucket, Prefixed, RelayEnd, RelayUpgrade, TlsCache, TlsHalves, guest_tls_opening, log_hits,
+  matched_host, open_flagged, relay_guarded, relay_settled, relay_stop,
+};
+
 use super::super::PairCtx;
-use super::super::{FlaggedOpen, ServeStream, TlsCache, TlsHalves, Transport, matched_host, open_flagged};
+use super::super::{ServeStream, Transport};
 use super::machine::starttls_success;
 use crate::Error;
-use crate::connection::{Prefixed, guest_tls_opening};
-use crate::mint::MintBucket;
-use crate::relay::{RelayEnd, log_hits, relay_guarded, relay_stop};
-use crate::transports::engine::{Direction, Ldap, Rewritten, Wire};
+use crate::transports::engine::Ldap;
 
 /// LDAP transport. `ldaps://` settles TLS before the machine runs.
 /// `ldap://` stays plaintext until `StartTLS`, then mints the guest leaf
@@ -69,7 +72,7 @@ impl Transport for LdapTransport {
     G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
   {
     let budget = Duration::from_secs(params.snapshot.proxy.handshake_timeout_secs);
-    let Some(mut opened) = open_flagged(guest, &params, scope).await? else {
+    let Some(mut opened) = open_flagged(guest, &params.conn(), scope).await? else {
       return Ok(());
     };
     let server_name = opened.server_name.take();
@@ -117,7 +120,7 @@ impl LdapTransport {
     let scope = pump.scope;
     let hold_starttls = scope.is_upstream_tls;
     let settled = self.settle(scope, opened, None).await?;
-    super::super::relay_settled!(settled, relay, pump.ctx, hold_starttls)
+    relay_settled!(settled, relay, pump.ctx, hold_starttls)
   }
 
   /// Classify the first cleartext message. `StartTLS` stays here; every
@@ -189,12 +192,12 @@ impl LdapTransport {
 
   /// The relay stopped on `StartTLS`. Finish that exchange and relay the
   /// plaintext legs. `pump.budget` bounds the `ClientHello` read.
-  async fn finish_starttls<G, S>(&self, upgrade: crate::relay::RelayUpgrade<G, S>, pump: &Pump<'_>) -> Result<(), Error>
+  async fn finish_starttls<G, S>(&self, upgrade: RelayUpgrade<G, S>, pump: &Pump<'_>) -> Result<(), Error>
   where
     G: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
   {
-    let crate::relay::RelayUpgrade {
+    let RelayUpgrade {
       guest,
       server,
       guest_prefix,
@@ -302,7 +305,7 @@ where
   let mut got = Vec::new();
   let mut byte = [0u8; 1];
   loop {
-    let n = read_count(guest.read(&mut byte).await).map_err(|source| Error::GuestRead { source })?;
+    let n = read_count(guest.read(&mut byte).await).map_err(|source| TransportError::GuestRead { source })?;
     if n == 0 {
       return Ok(if got.is_empty() { First::Eof } else { First::Relay(got) });
     }
@@ -368,7 +371,7 @@ where
     upstream
       .write_all(prefix)
       .await
-      .map_err(|source| Error::RequestChunkToUpstream { source })?;
+      .map_err(|source| TransportError::RequestChunkToUpstream { source })?;
   }
   let mut buf = vec![0u8; CONTROL_READ];
   while let Some((_, left)) = probe.starttls_tail() {
@@ -376,7 +379,7 @@ where
     let Some(window) = buf.get_mut(..want) else {
       return Ok(false);
     };
-    let n = read_count(guest.read(window).await).map_err(|source| Error::GuestRead { source })?;
+    let n = read_count(guest.read(window).await).map_err(|source| TransportError::GuestRead { source })?;
     if n == 0 {
       return Ok(false);
     }
@@ -392,14 +395,17 @@ where
       upstream
         .write_all(chunk)
         .await
-        .map_err(|source| Error::RequestChunkToUpstream { source })?;
+        .map_err(|source| TransportError::RequestChunkToUpstream { source })?;
     }
     if probe.starttls_tail().is_none() {
       break;
     }
   }
   if forward {
-    upstream.flush().await.map_err(|source| Error::RequestHeadFlush { source })?;
+    upstream
+      .flush()
+      .await
+      .map_err(|source| TransportError::RequestHeadFlush { source })?;
   }
   Ok(true)
 }
@@ -416,16 +422,16 @@ where
   loop {
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
     if left.is_zero() {
-      return Err(Error::UpstreamRead {
+      return Err(Error::Transport(TransportError::UpstreamRead {
         source: IoError::new(ErrorKind::TimedOut, "ldap starttls response"),
-      });
+      }));
     }
     let read = tokio::time::timeout(left, server.read(&mut buf))
       .await
-      .map_err(|_elapsed| Error::UpstreamRead {
+      .map_err(|_elapsed| TransportError::UpstreamRead {
         source: IoError::new(ErrorKind::TimedOut, "ldap starttls response"),
       })?;
-    let n = read_count(read).map_err(|source| Error::UpstreamRead { source })?;
+    let n = read_count(read).map_err(|source| TransportError::UpstreamRead { source })?;
     if n == 0 {
       return Ok((false, Vec::new()));
     }
@@ -471,8 +477,8 @@ where
   guest
     .write_all(bytes)
     .await
-    .map_err(|source| Error::ResponseChunkToGuest { source })?;
-  guest.flush().await.map_err(|source| Error::GuestFlush { source })?;
+    .map_err(|source| TransportError::ResponseChunkToGuest { source })?;
+  guest.flush().await.map_err(|source| TransportError::GuestFlush { source })?;
   Ok(())
 }
 
@@ -483,8 +489,8 @@ where
   server
     .write_all(bytes)
     .await
-    .map_err(|source| Error::RequestChunkToUpstream { source })?;
-  server.flush().await.map_err(|source| Error::RequestHeadFlush { source })?;
+    .map_err(|source| TransportError::RequestChunkToUpstream { source })?;
+  server.flush().await.map_err(|source| TransportError::RequestHeadFlush { source })?;
   Ok(())
 }
 
@@ -500,7 +506,8 @@ where
     downstream.hold_starttls();
     upstream.block_starttls();
   }
-  relay_guarded(guest, server, &mut downstream, &mut upstream, &[], &[]).await
+  relay_guarded(guest, server, &mut downstream, &mut upstream, &[], &[]).await?;
+  Ok(())
 }
 
 /// Both directions for an LDAP scope. `swap` rewrites the downstream bind.

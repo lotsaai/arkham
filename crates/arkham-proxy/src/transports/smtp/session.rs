@@ -6,7 +6,7 @@
 //! on newline or EOF. A read that passes the final newline returns those
 //! bytes to the next server reader. A non-`220` answer to `STARTTLS`
 //! returns to that loop. After the upgrade, or when the guest sends anything
-//! else, both sockets go to [`relay_guarded`]. Implicit TLS skips the
+//! else, both sockets go to [`arkham_transport::relay_guarded`]. Implicit TLS skips the
 //! opening. A session that never upgrades relays with swapping on, because
 //! cleartext swaps the real credential the same way TLS does.
 
@@ -21,13 +21,12 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
 
-use super::super::within;
+use arkham_transport::engine::{Direction, Rewritten, Wire};
+use arkham_transport::{Error as TransportError, TlsHalves, log_hits, relay_guarded, within};
+
 use super::machine::{MAX_COMMAND, Smtp, is_opening_command, is_starttls};
 use super::transport::SmtpTransport;
 use crate::Error;
-use crate::relay::{log_hits, relay_guarded};
-use crate::transports::TlsHalves;
-use crate::transports::engine::{Direction, Rewritten, Wire};
 
 /// Guest socket, cleartext or terminated TLS.
 pub(crate) enum GuestLeg<G> {
@@ -231,7 +230,8 @@ where
   let mut up = Smtp::new(grants, host, port, Direction::Upstream);
   Smtp::share_data_gate(&down, &mut up);
   if !guest.is_plain() {
-    return relay_guarded(guest, server, &mut down, &mut up, &[], &[]).await;
+    relay_guarded(guest, server, &mut down, &mut up, &[], &[]).await?;
+    return Ok(());
   }
   Opening {
     transport,
@@ -274,7 +274,10 @@ where
     }
     lead = greeting.rest;
     loop {
-      let Some(line) = guest_line(&mut self.guest).await.map_err(|source| Error::GuestRead { source })? else {
+      let Some(line) = guest_line(&mut self.guest)
+        .await
+        .map_err(|source| TransportError::GuestRead { source })?
+      else {
         return Ok(());
       };
       if is_starttls(&line) {
@@ -288,7 +291,8 @@ where
             let guest = upgrade_guest(self.transport, self.scope, self.guest, self.leaf, self.budget).await?;
             let server = upgrade_server(self.transport, self.scope, self.server, self.budget, rest).await?;
             self.down.set_protected(true);
-            return relay_guarded(guest, server, self.down, self.up, &[], &[]).await;
+            relay_guarded(guest, server, self.down, self.up, &[], &[]).await?;
+            return Ok(());
           }
           StarttlsStep::Local => {
             self.down.queue_starttls_ready();
@@ -297,15 +301,22 @@ where
             }
             let guest = upgrade_guest(self.transport, self.scope, self.guest, self.leaf, self.budget).await?;
             self.down.set_protected(true);
-            return relay_guarded(guest, self.server, self.down, self.up, &[], &lead).await;
+            relay_guarded(guest, self.server, self.down, self.up, &[], &lead).await?;
+            return Ok(());
           }
-          StarttlsStep::Relay(rest) => return relay_guarded(self.guest, self.server, self.down, self.up, &[], &rest).await,
+          StarttlsStep::Relay(rest) => {
+            relay_guarded(self.guest, self.server, self.down, self.up, &[], &rest).await?;
+            return Ok(());
+          }
         }
       }
       if self.down.awaiting_auth_payload() || is_opening_command(&line) {
         match forward_down(self.down, &mut self.server, &line).await? {
           Forwarded::Stop => return Ok(()),
-          Forwarded::Held => return relay_guarded(self.guest, self.server, self.down, self.up, &[], &lead).await,
+          Forwarded::Held => {
+            relay_guarded(self.guest, self.server, self.down, self.up, &[], &lead).await?;
+            return Ok(());
+          }
           Forwarded::Sent => {}
         }
         let reply = acceptance_reply(&mut self.server, self.up, &mut self.guest, &lead).await?;
@@ -315,7 +326,8 @@ where
         lead = reply.rest;
         continue;
       }
-      return relay_guarded(self.guest, self.server, self.down, self.up, &line, &lead).await;
+      relay_guarded(self.guest, self.server, self.down, self.up, &line, &lead).await?;
+      return Ok(());
     }
   }
 
@@ -433,8 +445,11 @@ where
   guest
     .write_all(bytes)
     .await
-    .map_err(|source| Error::ResponseChunkToGuest { source })?;
-  guest.flush().await.map_err(|source| Error::ResponseChunkToGuest { source })?;
+    .map_err(|source| TransportError::ResponseChunkToGuest { source })?;
+  guest
+    .flush()
+    .await
+    .map_err(|source| TransportError::ResponseChunkToGuest { source })?;
   Ok(())
 }
 
@@ -442,8 +457,11 @@ async fn write_server(server: &mut ServerLeg, bytes: &[u8]) -> Result<(), Error>
   server
     .write_all(bytes)
     .await
-    .map_err(|source| Error::RequestChunkToUpstream { source })?;
-  server.flush().await.map_err(|source| Error::RequestChunkToUpstream { source })?;
+    .map_err(|source| TransportError::RequestChunkToUpstream { source })?;
+  server
+    .flush()
+    .await
+    .map_err(|source| TransportError::RequestChunkToUpstream { source })?;
   Ok(())
 }
 
@@ -534,7 +552,7 @@ where
     let n = match reader.read(&mut buf).await {
       Ok(n) => n,
       Err(err) if err.kind() == ErrorKind::UnexpectedEof => 0,
-      Err(source) => return Err(Error::UpstreamRead { source }),
+      Err(source) => return Err(Error::Transport(TransportError::UpstreamRead { source })),
     };
     if n == 0 {
       if !saw {
@@ -561,8 +579,10 @@ where
 }
 
 fn chunk_bytes(buf: &[u8], n: usize) -> Result<&[u8], Error> {
-  buf.get(..n).ok_or_else(|| Error::UpstreamRead {
-    source: std::io::Error::other("reply read past the chunk"),
+  buf.get(..n).ok_or_else(|| {
+    Error::Transport(TransportError::UpstreamRead {
+      source: std::io::Error::other("reply read past the chunk"),
+    })
   })
 }
 
@@ -584,9 +604,9 @@ where
   let mut saw_newline = false;
   while i < bytes.len() {
     let Some(&byte) = bytes.get(i) else {
-      return Err(Error::UpstreamRead {
+      return Err(Error::Transport(TransportError::UpstreamRead {
         source: std::io::Error::other("reply read past the chunk"),
-      });
+      }));
     };
     i = i.saturating_add(1);
     if byte != b'\n' {
@@ -595,9 +615,9 @@ where
     }
     saw_newline = true;
     let Some(line) = bytes.get(start..i) else {
-      return Err(Error::UpstreamRead {
+      return Err(Error::Transport(TransportError::UpstreamRead {
         source: std::io::Error::other("reply read past the chunk"),
-      });
+      }));
     };
     append_fed(up, emit, line).await?;
     append_fed(up, emit, &[]).await?;
@@ -691,14 +711,19 @@ where
   guest
     .write_all(bytes)
     .await
-    .map_err(|source| Error::ResponseChunkToGuest { source })
+    .map_err(|source| TransportError::ResponseChunkToGuest { source })?;
+  Ok(())
 }
 
 async fn flush_guest<G>(guest: &mut GuestLeg<G>) -> Result<(), Error>
 where
   G: AsyncRead + AsyncWrite + Unpin,
 {
-  guest.flush().await.map_err(|source| Error::ResponseChunkToGuest { source })
+  guest
+    .flush()
+    .await
+    .map_err(|source| TransportError::ResponseChunkToGuest { source })?;
+  Ok(())
 }
 
 fn is_220(code: [u8; 3]) -> bool {

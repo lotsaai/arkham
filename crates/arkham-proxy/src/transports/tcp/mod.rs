@@ -1,5 +1,4 @@
-//! TCP vertical: the raw framing machine and the serve arm — everything
-//! tcp owns. `splice` is the decline path every vertical hands to.
+//! TCP vertical: the serve arm. `splice` is the decline path every vertical
+//! hands to. The raw framing machine lives in `arkham-transport`.
 
-pub(crate) mod machine;
 pub(crate) mod transport;

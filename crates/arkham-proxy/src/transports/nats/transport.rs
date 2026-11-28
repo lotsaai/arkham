@@ -6,14 +6,16 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use arkham_config::grants::{Grant, GuestTlsMode, NatsScope, NatsTlsOrder, NatsTrust, NatsUpstream, RootCert};
 
-use super::super::{ServeStream, TLS_RECORD_HANDSHAKE, TlsCache, TlsHalves, Transport, within};
+use arkham_transport::engine::{Rewritten, Wire};
+use arkham_transport::{
+  Error as TransportError, MintBucket, Prefixed, TLS_RECORD_HANDSHAKE, TlsCache, TlsHalves, dial_marked, guest_tls_opening, log_hits,
+  relay_guarded, within,
+};
+
+use super::super::{ServeStream, Transport};
 use super::machine::Nats;
 use crate::Error;
-use crate::connection::{Prefixed, dial_marked, guest_tls_opening};
 use crate::identity::CandidateParams;
-use crate::mint::MintBucket;
-use crate::relay::{log_hits, relay_guarded};
-use crate::transports::engine::{Rewritten, Wire};
 
 /// Read window for INFO and for the guest's first bytes.
 const OPENING_READ: usize = 4096;
@@ -195,7 +197,8 @@ impl NatsTransport {
     let Some(rest) = server_info(&mut server, &mut up, &mut down, &mut guest).await? else {
       return Ok(());
     };
-    relay_guarded(guest, server, &mut down, &mut up, &[], &rest).await
+    relay_guarded(guest, server, &mut down, &mut up, &[], &rest).await?;
+    Ok(())
   }
 
   /// After INFO, a guest whose first byte opens a TLS record is terminated
@@ -215,7 +218,8 @@ impl NatsTransport {
       return Ok(());
     };
     if head.first() != Some(&TLS_RECORD_HANDSHAKE) {
-      return relay_guarded(guest, stream, &mut down, &mut up, &head, &first).await;
+      relay_guarded(guest, stream, &mut down, &mut up, &head, &first).await?;
+      return Ok(());
     }
     let Some((hello_buf, identity, _)) = guest_tls_opening(&mut guest, &head, open.budget, Some(open.authority), open.mint).await? else {
       return Ok(());
@@ -226,7 +230,8 @@ impl NatsTransport {
       self.accept_guest(&identity, Prefixed::new(hello_buf, guest), open.scope.guest_tls),
     )
     .await?;
-    relay_guarded(guest, stream, &mut down, &mut up, &[], &first).await
+    relay_guarded(guest, stream, &mut down, &mut up, &[], &first).await?;
+    Ok(())
   }
 }
 
@@ -254,7 +259,7 @@ where
 {
   let mut buf = vec![0u8; OPENING_READ];
   loop {
-    let n = read_count(server.read(&mut buf).await).map_err(|source| Error::UpstreamRead { source })?;
+    let n = read_count(server.read(&mut buf).await).map_err(|source| TransportError::UpstreamRead { source })?;
     let Some(chunk) = buf.get(..n).filter(|chunk| !chunk.is_empty()) else {
       return Ok(None);
     };
@@ -287,7 +292,7 @@ where
     return Ok(Some(initial.to_vec()));
   }
   let mut buf = vec![0u8; OPENING_READ];
-  let n = read_count(guest.read(&mut buf).await).map_err(|source| Error::GuestRead { source })?;
+  let n = read_count(guest.read(&mut buf).await).map_err(|source| TransportError::GuestRead { source })?;
   if n == 0 {
     return Ok(None);
   }
@@ -309,8 +314,9 @@ where
   guest
     .write_all(bytes)
     .await
-    .map_err(|source| Error::ResponseChunkToGuest { source })?;
-  guest.flush().await.map_err(|source| Error::GuestFlush { source })
+    .map_err(|source| TransportError::ResponseChunkToGuest { source })?;
+  guest.flush().await.map_err(|source| TransportError::GuestFlush { source })?;
+  Ok(())
 }
 
 #[cfg(test)]
@@ -326,13 +332,14 @@ mod tests {
   use pretty_assertions::assert_eq;
   use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
 
-  use super::super::super::TlsCache;
   use super::{NatsTransport, Open, ServerLeg, nats_pair};
+  use arkham_transport::TlsCache;
 
   use super::super::fixtures::{mint_user, nats_grants};
   use super::super::machine::Nats;
   use super::server_info;
-  use crate::transports::engine::{Rewritten, Wire};
+  use arkham_transport::MintBucket;
+  use arkham_transport::engine::{Rewritten, Wire};
 
   #[tokio::test]
   async fn mtls_plaintext_guest_forwards_the_real_password() {
@@ -348,7 +355,7 @@ mod tests {
     let (mut upstream, server) = tokio::io::duplex(256);
     let (guest_peer, guest) = tokio::io::duplex(64);
     drop(guest_peer);
-    let mint = crate::mint::MintBucket::new();
+    let mint = MintBucket::new();
     let connect = b"CONNECT {\"user\":\"agent\",\"pass\":\"arkham_fake_nats_pass\"}\r\n"; // betterleaks:allow
     let relay = tokio::spawn(async move {
       let open = Open {

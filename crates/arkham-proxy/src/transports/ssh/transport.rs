@@ -11,10 +11,11 @@ use arkham_config::grants::SshScope;
 
 use super::super::{ServeStream, Transport};
 use crate::Error;
-use crate::connection::Prefixed;
 use crate::identity::CandidateParams;
 use crate::transports::engine::{LegKeys, SshLegs, SshLegsFiles, Upstream};
 use crate::transports::tcp::transport as tcp;
+use arkham_transport::Prefixed;
+
 /// The `ssh://` transport: the guest leg terminates here against a decoy
 /// key, the upstream leg presents the real key. Disk keys are cached per
 /// file triple; only the dial target assembles per connection.

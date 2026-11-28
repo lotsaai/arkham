@@ -15,7 +15,7 @@ use arkham_config::grants::PostgresScope;
 
 use super::machine::{MAX_GREETING, Postgres};
 use crate::Error;
-use crate::transports::engine::{Rewritten, Wire as _};
+use arkham_transport::engine::{Rewritten, Wire as _};
 
 /// Outcome of the authentication prelude.
 pub(super) enum Prelude {
@@ -445,7 +445,7 @@ mod tests {
 
   use super::*;
   use crate::transports::PairCtx;
-  use crate::transports::engine::Direction;
+  use arkham_transport::engine::Direction;
 
   const FAKE: &str = "arkham_fake_pg_pass"; // betterleaks:allow
   const REAL: &str = "arkham_real_pg_pass"; // betterleaks:allow

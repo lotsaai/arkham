@@ -113,14 +113,6 @@ pub enum Error {
     /// Parse failure.
     detail: String,
   },
-  /// A redis connection string does not parse.
-  #[error("rule `{label}`: {detail}")]
-  RedisScope {
-    /// Rule label.
-    label: String,
-    /// Parse failure.
-    detail: String,
-  },
   /// An LDAP connection string does not parse.
   #[error("rule `{label}`: {source}")]
   LdapScope {
@@ -428,18 +420,6 @@ pub enum Error {
   /// A postgres rule states its upstream trust outside the libpq URL.
   #[error("rule `{label}`: postgres states upstream trust in its libpq URL (`sslrootcert`), never in the rule table")]
   PostgresTrust {
-    /// Rule label.
-    label: String,
-  },
-  /// A redis rule states its upstream identity outside the connection string.
-  #[error("rule `{label}`: redis states the upstream identity in its connection string (`sslcert`/`sslkey`), never in the rule table")]
-  RedisIdentity {
-    /// Rule label.
-    label: String,
-  },
-  /// A redis rule states its upstream trust outside the connection string.
-  #[error("rule `{label}`: redis states upstream trust in its connection string (`sslrootcert`), never in the rule table")]
-  RedisTrust {
     /// Rule label.
     label: String,
   },

@@ -83,9 +83,8 @@ fn mtls_on(cfg: &mut AppConfig) {
 fn assert_mtls_loads(fake: &str, real: &str) {
   let mut cfg = cfg_with_db(fake, real);
   mtls_on(&mut cfg);
-  let resolved = resolve(&cfg).expect("mtls on a cleartext fake loads");
+  let resolved = resolve(&cfg, &[]).expect("mtls on a cleartext fake loads");
   let mode = match resolved.grants.first() {
-    Some(Grant::Redis { scope, .. }) => scope.guest_tls,
     Some(Grant::Smtp { scope, .. }) => scope.guest_tls,
     Some(Grant::Ldap { scope, .. }) => scope.guest_tls,
     Some(Grant::Amqp { scope, .. }) => scope.guest_tls,
@@ -96,7 +95,7 @@ fn assert_mtls_loads(fake: &str, real: &str) {
 
 /// A resolved postgres scope, through [`resolve`] exactly as serve does.
 fn postgres_scope(fake: &str, real: &str) -> PostgresScope {
-  let resolved = resolve(&cfg_with_db(fake, real)).unwrap();
+  let resolved = resolve(&cfg_with_db(fake, real), &[]).unwrap();
   let Some(Grant::Postgres { scope, .. }) = resolved.grants.first() else {
     panic!("a postgres rule resolves to a postgres grant");
   };
@@ -105,167 +104,13 @@ fn postgres_scope(fake: &str, real: &str) -> PostgresScope {
 
 /// A resolved postgres grant.
 fn postgres_grant(fake: &str, real: &str) -> Grant {
-  let resolved = resolve(&cfg_with_db(fake, real)).unwrap();
+  let resolved = resolve(&cfg_with_db(fake, real), &[]).unwrap();
   resolved.grants.into_iter().next().unwrap()
-}
-
-/// A resolved redis scope, through [`resolve`] exactly as serve does.
-fn redis_scope(fake: &str, real: &str) -> RedisScope {
-  let resolved = resolve(&cfg_with_db(fake, real)).unwrap();
-  let Some(Grant::Redis { scope, .. }) = resolved.grants.first() else {
-    panic!("a redis rule resolves to a redis grant");
-  };
-  (**scope).clone()
-}
-
-/// A resolved redis grant.
-fn redis_grant(fake: &str, real: &str) -> Grant {
-  let resolved = resolve(&cfg_with_db(fake, real)).unwrap();
-  resolved.grants.into_iter().next().unwrap()
-}
-
-#[test]
-fn redis_grant_answers_for_redis_schemes() {
-  let grant = redis_grant(
-    "redis://app:fake@db.internal:6379/0", // betterleaks:allow
-    "redis://app:real@db.internal:6379/0", // betterleaks:allow
-  );
-  assert!(grant.matches(Scheme::Redis, "db.internal", 6379));
-  assert!(grant.matches(Scheme::Rediss, "db.internal", 6379));
-  assert!(!grant.matches(Scheme::Tcp, "db.internal", 6379));
-  assert!(!grant.matches(Scheme::Redis, "db.internal", 6380));
-  assert!(!grant.matches(Scheme::Redis, "other.internal", 6379));
-  assert!(grant.endpoint(Scheme::Redis, Some("db.internal"), 6379).is_none());
-  assert!(grant.postgres(Some("db.internal"), 6379).is_none());
-  let credential = grant.credential().expect("a redis grant swaps a credential");
-  assert_eq!(credential.label, "t");
-  assert_eq!(credential.fake, "fake");
-}
-
-#[test]
-fn redis_legs_come_from_their_own_strings() {
-  let scope = redis_scope(
-    "redis://guest:fake@fake.internal:6380/0", // betterleaks:allow
-    "rediss://svc:real@db.internal:6381/1",    // betterleaks:allow
-  );
-  assert_eq!(scope.downstream.host, "fake.internal");
-  assert_eq!(scope.downstream.port, 6380);
-  assert_eq!(scope.downstream.user.as_deref(), Some("guest"));
-  assert_eq!(scope.upstream.host, "db.internal");
-  assert_eq!(scope.upstream.port, 6381);
-  assert_eq!(scope.upstream.user.as_deref(), Some("svc"));
-  assert_eq!(scope.upstream.database.as_deref(), Some("1"));
-}
-
-#[test]
-fn redis_default_port_is_6379() {
-  let scope = redis_scope(
-    "redis://app:fake@db.internal/0",  // betterleaks:allow
-    "rediss://app:real@db.internal/0", // betterleaks:allow
-  );
-  assert_eq!(scope.downstream.port, 6379);
-  assert_eq!(scope.upstream.port, 6379);
-}
-
-#[test]
-fn redis_strings_need_their_credentials() {
-  let cfg = cfg_with_db("redis://app@db.internal:6379/0", "redis://app:real@db.internal:6379/0"); // betterleaks:allow
-  let err = resolve(&cfg).unwrap_err().to_string();
-  assert!(err.contains("the password is required"), "{err}");
-  let cfg = cfg_with_db("redis://app:fake@db.internal:6379/0", "redis://app@db.internal:6379/0"); // betterleaks:allow
-  let err = resolve(&cfg).unwrap_err().to_string();
-  assert!(err.contains("the password is required"), "{err}");
-}
-
-#[test]
-fn redis_strings_reject_libpq_transport_queries() {
-  let cfg = cfg_with_db(
-    "redis://app:fake@db.internal:6379/0",                 // betterleaks:allow
-    "redis://app:real@db.internal:6379/0?sslmode=require", // betterleaks:allow
-  );
-  let err = resolve(&cfg).unwrap_err().to_string();
-  assert!(err.contains("sslmode"), "{err}");
-}
-
-#[test]
-fn redis_trust_and_identity_ride_the_real_string() {
-  let scope = redis_scope(
-    "redis://app:fake@db.internal:6379/0",                                        // betterleaks:allow
-    "rediss://app:real@h:6380/0?sslrootcert=system&sslcert=/c.pem&sslkey=/c.key", // betterleaks:allow
-  );
-  assert_eq!(scope.root_cert, Some(RootCert::System));
-  assert_eq!(scope.client_cert, Some(PathBuf::from("/c.pem")));
-  assert_eq!(scope.client_key, Some(PathBuf::from("/c.key")));
-  let cfg = cfg_with_db(
-    "redis://app:fake@db.internal:6379/0",       // betterleaks:allow
-    "rediss://app:real@h:6380/0?sslcert=/c.pem", // betterleaks:allow
-  );
-  let err = resolve(&cfg).unwrap_err().to_string();
-  assert!(err.contains("come together"), "{err}");
-}
-
-#[test]
-fn redis_rules_state_no_allow_entries() {
-  let mut cfg = cfg_with_db(
-    "redis://app:fake@db.internal:6379/0", // betterleaks:allow
-    "redis://app:real@db.internal:6379/0", // betterleaks:allow
-  );
-  cfg.rules.get_mut("t").unwrap().allow = vec!["https://api.github.com".to_string()];
-  resolve(&cfg).unwrap_err();
-}
-
-#[test]
-fn redis_schemes_are_not_endpoint_grants() {
-  "redis://db.internal:6379".parse::<EndpointScope>().unwrap_err();
-  "rediss://db.internal:6380".parse::<EndpointScope>().unwrap_err();
-}
-
-#[test]
-fn redis_mtls_on_a_cleartext_fake_loads() {
-  assert_mtls_loads(
-    "redis://app:arkham_fake_redis_pass@db.internal:6379/0",     // betterleaks:allow
-    "rediss://app:arkham_real_redis_pass_01@db.internal:6379/0", // betterleaks:allow
-  );
-}
-
-#[test]
-fn redis_mtls_on_a_cleartext_upstream_loads() {
-  assert_mtls_loads(
-    "redis://app:arkham_fake_redis_pass@db.internal:6379/0",    // betterleaks:allow
-    "redis://app:arkham_real_redis_pass_01@db.internal:6379/0", // betterleaks:allow
-  );
-}
-
-#[test]
-fn redis_cleartext_grant_loads_client_cert_and_trust() {
-  let scope = redis_scope(
-    "redis://app:fake@db.internal:6379/0", // betterleaks:allow
-    "redis://app:real@db.internal:6379/0?sslrootcert=/ca.pem&sslcert=/c.pem&sslkey=/c.key", // betterleaks:allow
-  );
-  assert!(!scope.is_upstream_tls);
-  assert_eq!(scope.root_cert, Some(RootCert::Path(PathBuf::from("/ca.pem"))));
-  assert_eq!(scope.client_cert, Some(PathBuf::from("/c.pem")));
-  assert_eq!(scope.client_key, Some(PathBuf::from("/c.key")));
-}
-
-#[test]
-fn redis_mtls_on_rediss_lands_on_the_scope() {
-  let mut cfg = cfg_with_db(
-    "rediss://app:arkham_fake_redis_pass@db.internal:6379/0",    // betterleaks:allow
-    "rediss://app:arkham_real_redis_pass_01@db.internal:6379/0", // betterleaks:allow
-  );
-  mtls_on(&mut cfg);
-  let resolved = resolve(&cfg).expect("rediss fake can demand a client certificate");
-  let Some(Grant::Redis { scope, .. }) = resolved.grants.first() else {
-    panic!("a redis rule");
-  };
-  assert_eq!(scope.guest_tls, GuestTlsMode::Mtls);
-  assert!(scope.is_downstream_tls);
 }
 
 #[test]
 fn ldap_grant_answers_for_ldap_schemes() {
-  let grant = redis_grant_like(
+  let grant = connection_grant(
     "ldap://cn%3DDirectory%20Manager:fake@ldap.internal:389", // betterleaks:allow
     "ldap://cn%3DDirectory%20Manager:real@ldap.internal:389", // betterleaks:allow
   );
@@ -274,7 +119,6 @@ fn ldap_grant_answers_for_ldap_schemes() {
   assert!(!grant.matches(Scheme::Ldap, "ldap.internal", 636));
   assert!(grant.ldap(None, 389).is_some());
   assert!(grant.ldap(Some("other.internal"), 389).is_none());
-  assert!(grant.redis(Some("ldap.internal"), 389).is_none());
   let credential = grant.credential().expect("an ldap grant swaps a credential");
   assert_eq!(credential.fake, "fake");
   let scope = grant.ldap(Some("ldap.internal"), 389).expect("scope");
@@ -282,15 +126,15 @@ fn ldap_grant_answers_for_ldap_schemes() {
   assert!(!scope.is_downstream_tls);
 }
 
-/// Resolve through the same collector path as redis, for an ldap value.
-fn redis_grant_like(fake: &str, real: &str) -> Grant {
-  let resolved = resolve(&cfg_with_db(fake, real)).unwrap();
+/// Resolve one connection-string rule through the collector.
+fn connection_grant(fake: &str, real: &str) -> Grant {
+  let resolved = resolve(&cfg_with_db(fake, real), &[]).unwrap();
   resolved.grants.into_iter().next().unwrap()
 }
 
 #[test]
 fn ldap_default_ports_follow_the_scheme() {
-  let grant = redis_grant_like(
+  let grant = connection_grant(
     "ldap://cn%3Ddir:fake@ldap.internal",  // betterleaks:allow
     "ldaps://cn%3Ddir:real@ldap.internal", // betterleaks:allow
   );
@@ -304,10 +148,10 @@ fn ldap_default_ports_follow_the_scheme() {
 #[test]
 fn ldap_strings_need_a_bind_dn_and_password() {
   let cfg = cfg_with_db("ldap://ldap.internal:389", "ldap://cn%3Ddir:real@ldap.internal:389"); // betterleaks:allow
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("bind dn"), "{err}");
   let cfg = cfg_with_db("ldap://cn%3Ddir@ldap.internal:389", "ldap://cn%3Ddir:real@ldap.internal:389"); // betterleaks:allow
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("password is required"), "{err}");
 }
 
@@ -317,9 +161,9 @@ fn ldap_strings_reject_sslmode_and_keep_trust_on_the_real_string() {
     "ldap://cn%3Ddir:fake@ldap.internal:389",                 // betterleaks:allow
     "ldap://cn%3Ddir:real@ldap.internal:389?sslmode=require", // betterleaks:allow
   );
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("sslmode"), "{err}");
-  let grant = redis_grant_like(
+  let grant = connection_grant(
     "ldap://cn%3Ddir:fake@ldap.internal:389", // betterleaks:allow
     "ldap://cn%3Ddir:real@ldap.internal:389?sslrootcert=system&sslcert=/c.pem&sslkey=/c.key", // betterleaks:allow
   );
@@ -350,7 +194,7 @@ fn ldap_mtls_on_a_cleartext_upstream_still_loads() {
     "ldap://cn%3Ddir:arkham_real_ldap_pass_01@ldap.internal:389", // betterleaks:allow
   );
   mtls_on(&mut cfg);
-  let resolved = resolve(&cfg).expect("ldap starttls with mtls still loads");
+  let resolved = resolve(&cfg, &[]).expect("ldap starttls with mtls still loads");
   let Some(Grant::Ldap { scope, .. }) = resolved.grants.first() else {
     panic!("an ldap rule");
   };
@@ -366,7 +210,7 @@ fn ldap_mtls_on_ldaps_lands_on_the_scope() {
     "ldaps://cn%3Ddir:arkham_real_ldap_pass_01@ldap.internal:636", // betterleaks:allow
   );
   mtls_on(&mut cfg);
-  let resolved = resolve(&cfg).expect("ldaps fake can demand a client certificate");
+  let resolved = resolve(&cfg, &[]).expect("ldaps fake can demand a client certificate");
   let Some(Grant::Ldap { scope, .. }) = resolved.grants.first() else {
     panic!("an ldap rule");
   };
@@ -408,7 +252,7 @@ fn nats_grants_sharing_a_fake_endpoint_reject_a_different_upstream() {
     ("nats_a", "nats://agent:one@nats.internal:4222", "tls://agent:one@nats.one:4222"),
     ("nats_b", "nats://other:two@nats.internal:4222", "tls://other:two@nats.two:4222"),
   );
-  let err = resolve(&cfg).expect_err("different upstreams on one fake endpoint");
+  let err = resolve(&cfg, &[]).expect_err("different upstreams on one fake endpoint");
   let text = err.to_string();
   assert!(text.contains("nats.internal") && text.contains("4222"), "{err}");
 }
@@ -434,7 +278,7 @@ fn nats_grants_sharing_a_fake_endpoint_reject_a_different_guest_tls() {
       guest_key: None,
     },
   );
-  let err = resolve(&cfg).expect_err("different guest tls on one fake endpoint");
+  let err = resolve(&cfg, &[]).expect_err("different guest tls on one fake endpoint");
   assert!(err.to_string().contains("nats.internal"), "{err}");
 }
 
@@ -448,7 +292,7 @@ fn nats_grants_sharing_a_fake_endpoint_keep_distinct_auth() {
     ),
     ("nats_b", "nats://tok@nats.internal:4222", "tls://tok@nats.upstream:4222"),
   );
-  let resolved = resolve(&cfg).expect("same upstream and guest tls");
+  let resolved = resolve(&cfg, &[]).expect("same upstream and guest tls");
   assert_eq!(resolved.grants.len(), 2);
 }
 
@@ -466,7 +310,7 @@ fn nats_shared_endpoint_compares_ca_file_bytes() {
     ("nats_a", "nats://agent:one@nats.internal:4222", &real_a),
     ("nats_b", "nats://tok@nats.internal:4222", &real_b),
   );
-  let resolved = resolve(&cfg).expect("the same CA bytes are one trust anchor");
+  let resolved = resolve(&cfg, &[]).expect("the same CA bytes are one trust anchor");
   assert_eq!(resolved.grants.len(), 2);
 
   std::fs::write(&right, b"-----BEGIN CERTIFICATE-----\nOTHER\n-----END CERTIFICATE-----\n").unwrap();
@@ -474,7 +318,7 @@ fn nats_shared_endpoint_compares_ca_file_bytes() {
     ("nats_a", "nats://agent:one@nats.internal:4222", &real_a),
     ("nats_b", "nats://tok@nats.internal:4222", &real_b),
   );
-  let err = resolve(&cfg).expect_err("different CA bytes");
+  let err = resolve(&cfg, &[]).expect_err("different CA bytes");
   assert!(err.to_string().contains("nats.internal"), "{err}");
 
   let missing = dir.path().join("missing.ca");
@@ -483,13 +327,13 @@ fn nats_shared_endpoint_compares_ca_file_bytes() {
     ("nats_a", "nats://agent:one@nats.internal:4222", &real_a),
     ("nats_b", "nats://tok@nats.internal:4222", &real_missing),
   );
-  let err = resolve(&cfg).expect_err("an unreadable CA is not the other file");
+  let err = resolve(&cfg, &[]).expect_err("an unreadable CA is not the other file");
   assert!(err.to_string().contains("nats.internal"), "{err}");
 }
 
 #[test]
 fn nats_grant_answers_for_the_nats_scheme_on_its_downstream_port() {
-  let grant = redis_grant_like(
+  let grant = connection_grant(
     "nats://agent:fake@nats.internal",                               // betterleaks:allow
     "tls://agent:real@nats.upstream:4443?sslrootcert=/certs/ca.crt", // betterleaks:allow
   );
@@ -507,7 +351,7 @@ fn nats_grant_answers_for_the_nats_scheme_on_its_downstream_port() {
 
 #[test]
 fn nats_tls_spelling_reaches_the_nats_vertical() {
-  let grant = redis_grant_like("tls://fake-token@nats.internal", "tls://real-token@nats.upstream");
+  let grant = connection_grant("tls://fake-token@nats.internal", "tls://real-token@nats.upstream");
   let credential = grant.credential().expect("a nats grant swaps a credential");
   assert_eq!(
     (credential.fake.as_str(), credential.value.expose_secret()),
@@ -541,22 +385,22 @@ fn nats_rule_table_states_only_the_guest_leg() {
   let mut trust = entry();
   trust.root_cert = Some(PathBuf::from("/certs/ca.crt"));
   cfg.rules.get_mut("t").unwrap().tls = BTreeMap::from([("DATABASE_URL".to_string(), trust)]);
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("nats states upstream trust"), "{err}");
   let mut identity = entry();
   identity.client_cert = Some(PathBuf::from("/c.pem"));
   identity.client_key = Some(PathBuf::from("/c.key"));
   cfg.rules.get_mut("t").unwrap().tls = BTreeMap::from([("DATABASE_URL".to_string(), identity)]);
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("nats states the upstream identity"), "{err}");
   cfg.rules.get_mut("t").unwrap().tls = BTreeMap::from([("DATABASE_URL".to_string(), entry())]);
-  let grant = resolve(&cfg).unwrap().grants.into_iter().next().unwrap();
+  let grant = resolve(&cfg, &[]).unwrap().grants.into_iter().next().unwrap();
   assert_eq!(grant.nats(None, 4222).expect("scope").guest_tls, GuestTlsMode::Mtls);
 }
 
 #[test]
 fn amqp_grant_answers_for_amqp_schemes() {
-  let grant = redis_grant_like(
+  let grant = connection_grant(
     "amqp://agent:fake@mq.internal",                          // betterleaks:allow
     "amqps://agent:real@mq.internal:5671?sslrootcert=system", // betterleaks:allow
   );
@@ -603,19 +447,19 @@ fn amqp_rule_table_states_only_the_guest_leg() {
   e.client_key = Some(PathBuf::from("/c.key"));
   tls.insert("DATABASE_URL".to_string(), e);
   cfg.rules.get_mut("t").unwrap().tls = tls;
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("amqp states the upstream identity"), "{err}");
   let mut tls = BTreeMap::new();
   let mut e = entry();
   e.root_cert = Some(PathBuf::from("/ca.pem"));
   tls.insert("DATABASE_URL".to_string(), e);
   cfg.rules.get_mut("t").unwrap().tls = tls;
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("amqp states upstream trust"), "{err}");
   let mut tls = BTreeMap::new();
   tls.insert("DATABASE_URL".to_string(), entry());
   cfg.rules.get_mut("t").unwrap().tls = tls;
-  let resolved = resolve(&cfg).unwrap();
+  let resolved = resolve(&cfg, &[]).unwrap();
   let Some(Grant::Amqp { scope, .. }) = resolved.grants.first() else {
     panic!("an amqp rule");
   };
@@ -643,7 +487,7 @@ fn amqp_mtls_on_a_cleartext_fake_loads() {
     },
   );
   cfg.rules.get_mut("t").unwrap().tls = tls;
-  let resolved = resolve(&cfg).expect("mtls on a cleartext amqp fake loads");
+  let resolved = resolve(&cfg, &[]).expect("mtls on a cleartext amqp fake loads");
   let Some(Grant::Amqp { scope, .. }) = resolved.grants.first() else {
     panic!("an amqp rule");
   };
@@ -651,50 +495,9 @@ fn amqp_mtls_on_a_cleartext_fake_loads() {
   assert!(!scope.is_downstream_tls);
 }
 
-#[test]
-fn rule_table_for_a_redis_rule_keys_by_its_env() {
-  let mut cfg = cfg_with_db(
-    "rediss://app:fake@db.internal:6379/0", // betterleaks:allow
-    "rediss://app:real@db.internal:6379/0", // betterleaks:allow
-  );
-  let entry = || HostTlsCfg {
-    client_cert: None,
-    client_key: None,
-    root_cert: None,
-    guest_tls_mode: GuestTlsMode::Mtls,
-    guest_cert: Some(PathBuf::from("/in/cert.pem")),
-    guest_key: Some(PathBuf::from("/in/key.pem")),
-  };
-  // A wrong key names nothing; the rule's env is the key.
-  let mut tls = BTreeMap::new();
-  tls.insert("REDIS_PASSWORD".to_string(), entry());
-  cfg.rules.get_mut("t").unwrap().tls = tls;
-  let err = resolve(&cfg).unwrap_err().to_string();
-  assert!(err.contains("the rule's env is `DATABASE_URL`"), "{err}");
-  // The table states the guest leg, never the upstream identity or trust —
-  // the connection string already owns those.
-  let mut tls = BTreeMap::new();
-  let mut e = entry();
-  e.client_cert = Some(PathBuf::from("/c.pem"));
-  e.client_key = Some(PathBuf::from("/c.key"));
-  tls.insert("DATABASE_URL".to_string(), e);
-  cfg.rules.get_mut("t").unwrap().tls = tls;
-  let err = resolve(&cfg).unwrap_err().to_string();
-  assert!(err.contains("never in the rule table"), "{err}");
-  // Keyed correctly, the guest-leg mode lands on the scope.
-  let mut tls = BTreeMap::new();
-  tls.insert("DATABASE_URL".to_string(), entry());
-  cfg.rules.get_mut("t").unwrap().tls = tls;
-  let resolved = resolve(&cfg).unwrap();
-  let Some(Grant::Redis { scope, .. }) = resolved.grants.first() else {
-    panic!("a redis rule");
-  };
-  assert_eq!(scope.guest_tls, GuestTlsMode::Mtls);
-}
-
 /// A resolved SMTP scope, through [`resolve`] exactly as serve does.
 fn smtp_scope(fake: &str, real: &str) -> SmtpScope {
-  let resolved = resolve(&cfg_with_db(fake, real)).unwrap();
+  let resolved = resolve(&cfg_with_db(fake, real), &[]).unwrap();
   let Some(Grant::Smtp { scope, .. }) = resolved.grants.first() else {
     panic!("an smtp rule resolves to an smtp grant");
   };
@@ -703,7 +506,7 @@ fn smtp_scope(fake: &str, real: &str) -> SmtpScope {
 
 /// A resolved SMTP grant.
 fn smtp_grant(fake: &str, real: &str) -> Grant {
-  let resolved = resolve(&cfg_with_db(fake, real)).unwrap();
+  let resolved = resolve(&cfg_with_db(fake, real), &[]).unwrap();
   resolved.grants.into_iter().next().unwrap()
 }
 
@@ -719,7 +522,6 @@ fn smtp_grant_answers_for_smtp_schemes() {
   assert!(!grant.matches(Scheme::Smtp, "mail.internal", 25));
   assert!(!grant.matches(Scheme::Smtp, "other.internal", 587));
   assert!(grant.endpoint(Scheme::Smtp, Some("mail.internal"), 587).is_none());
-  assert!(grant.redis(Some("mail.internal"), 587).is_none());
   let credential = grant.credential().expect("an smtp grant swaps a credential");
   assert_eq!(credential.label, "t");
   assert_eq!(credential.fake, "fake");
@@ -745,7 +547,7 @@ fn smtp_grant_answers_for_smtp_schemes() {
     "smtp://agent%FF:fake@mail.internal:587", // betterleaks:allow
     "smtp://agent:real@mail.internal:587",    // betterleaks:allow
   );
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("UTF-8"), "{err}");
 }
 
@@ -815,13 +617,13 @@ fn smtp_resend_ports_keep_the_scheme_transport() {
 #[test]
 fn smtp_strings_need_user_and_password() {
   let cfg = cfg_with_db("smtp://mail.internal:587", "smtp://agent:real@mail.internal:587"); // betterleaks:allow
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("the user is required"), "{err}");
   let cfg = cfg_with_db(
     "smtp://agent:fake@mail.internal:587", // betterleaks:allow
     "smtp://agent@mail.internal:587",
   );
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("the password is required"), "{err}");
 }
 
@@ -831,13 +633,13 @@ fn smtp_strings_reject_transport_queries_and_a_path() {
     "smtp://agent:fake@mail.internal:587",                 // betterleaks:allow
     "smtp://agent:real@mail.internal:587?sslmode=require", // betterleaks:allow
   );
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("sslmode"), "{err}");
   let cfg = cfg_with_db(
     "smtp://agent:fake@mail.internal:587/inbox", // betterleaks:allow
     "smtp://agent:real@mail.internal:587",       // betterleaks:allow
   );
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("no path"), "{err}");
 }
 
@@ -847,13 +649,13 @@ fn smtp_starttls_is_required_or_absent_and_only_on_cleartext() {
     "smtp://agent:fake@mail.internal:587",                        // betterleaks:allow
     "smtp://agent:real@mail.internal:587?starttls=opportunistic", // betterleaks:allow
   );
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("required"), "{err}");
   let cfg = cfg_with_db(
     "smtp://agent:fake@mail.internal:587",                    // betterleaks:allow
     "smtps://agent:real@mail.internal:465?starttls=required", // betterleaks:allow
   );
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("already TLS"), "{err}");
 }
 
@@ -870,7 +672,7 @@ fn smtp_trust_belongs_on_a_tls_leg() {
     "smtp://agent:fake@mail.internal:25",                     // betterleaks:allow
     "smtp://agent:real@mail.internal:25?sslrootcert=/ca.pem", // betterleaks:allow
   );
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("no TLS state"), "{err}");
 }
 
@@ -881,7 +683,7 @@ fn smtp_rules_state_no_allow_entries() {
     "smtp://agent:real@mail.internal:587", // betterleaks:allow
   );
   cfg.rules.get_mut("t").unwrap().allow = vec!["https://api.github.com".to_string()];
-  resolve(&cfg).unwrap_err();
+  resolve(&cfg, &[]).unwrap_err();
 }
 
 #[test]
@@ -905,7 +707,7 @@ fn smtp_mtls_on_starttls_still_loads() {
     "smtp://agent:arkham_real_smtp_pass_01@mail.internal:587?starttls=required", // betterleaks:allow
   );
   mtls_on(&mut cfg);
-  let resolved = resolve(&cfg).expect("smtp starttls with mtls still loads");
+  let resolved = resolve(&cfg, &[]).expect("smtp starttls with mtls still loads");
   let Some(Grant::Smtp { scope, .. }) = resolved.grants.first() else {
     panic!("an smtp rule");
   };
@@ -922,7 +724,7 @@ fn smtp_mtls_on_smtps_lands_on_the_scope() {
     "smtps://agent:arkham_real_smtp_pass_01@mail.internal:465", // betterleaks:allow
   );
   mtls_on(&mut cfg);
-  let resolved = resolve(&cfg).expect("smtps fake can demand a client certificate");
+  let resolved = resolve(&cfg, &[]).expect("smtps fake can demand a client certificate");
   let Some(Grant::Smtp { scope, .. }) = resolved.grants.first() else {
     panic!("an smtp rule");
   };
@@ -949,12 +751,12 @@ fn rule_table_for_an_smtp_rule_keys_by_its_env() {
   e.root_cert = Some(PathBuf::from("/ca.pem"));
   tls.insert("DATABASE_URL".to_string(), e);
   cfg.rules.get_mut("t").unwrap().tls = tls;
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("never in the rule table"), "{err}");
   let mut tls = BTreeMap::new();
   tls.insert("DATABASE_URL".to_string(), entry());
   cfg.rules.get_mut("t").unwrap().tls = tls;
-  let resolved = resolve(&cfg).unwrap();
+  let resolved = resolve(&cfg, &[]).unwrap();
   let Some(Grant::Smtp { scope, .. }) = resolved.grants.first() else {
     panic!("an smtp rule");
   };
@@ -1043,7 +845,7 @@ fn config_with_rule(label: &str, env: &str, value: &str, allow: Vec<&str>) -> Ap
 #[test]
 fn tcp_grant_decoy_matches_the_real_value_length() {
   let config = config_with_rule("db", "PGPASSWORD", "twenty-char-password", vec!["tcp://10.0.0.8:5432"]);
-  let resolved = resolve(&config).unwrap();
+  let resolved = resolve(&config, &[]).unwrap();
   let grant = &resolved.grants[0];
   let credential = grant.credential().expect("an endpoint rule carries a credential");
   assert_eq!(credential.fake.len(), 20, "decoy length equals the real value length");
@@ -1052,7 +854,7 @@ fn tcp_grant_decoy_matches_the_real_value_length() {
 #[test]
 fn https_only_grant_keeps_the_shaped_decoy() {
   let config = config_with_rule("gh", "GITHUB_TOKEN", "ghp_real", vec!["https://api.github.com"]);
-  let resolved = resolve(&config).unwrap();
+  let resolved = resolve(&config, &[]).unwrap();
   let grant = &resolved.grants[0];
   let credential = grant.credential().expect("an endpoint rule carries a credential");
   assert_eq!(credential.fake, crate::config::fake_for("GITHUB_TOKEN", None));
@@ -1169,7 +971,7 @@ fn rule_table_states_arkham_own_tls_configuration() {
     },
   );
   let cfg = cfg_with_tls(&["https://api.internal:443"], tls);
-  let resolved = resolve(&cfg).unwrap();
+  let resolved = resolve(&cfg, &[]).unwrap();
   let Grant::Token { allow, .. } = &resolved.grants[0] else {
     panic!("an endpoint rule");
   };
@@ -1196,7 +998,7 @@ fn rule_table_for_a_database_rule_keys_by_its_env() {
   let mut tls = BTreeMap::new();
   tls.insert("PGPASSWORD".to_string(), entry());
   cfg.rules.get_mut("t").unwrap().tls = tls;
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("the rule's env is `DATABASE_URL`"), "{err}");
   // The table states the guest leg, never the upstream identity — libpq's
   // URL already owns that (`sslcert`/`sslkey`).
@@ -1206,13 +1008,13 @@ fn rule_table_for_a_database_rule_keys_by_its_env() {
   e.client_key = Some(PathBuf::from("/c.key"));
   tls.insert("DATABASE_URL".to_string(), e);
   cfg.rules.get_mut("t").unwrap().tls = tls;
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("never in the rule table"), "{err}");
   // Keyed correctly, the guest-leg mode lands on the scope.
   let mut tls = BTreeMap::new();
   tls.insert("DATABASE_URL".to_string(), entry());
   cfg.rules.get_mut("t").unwrap().tls = tls;
-  let resolved = resolve(&cfg).unwrap();
+  let resolved = resolve(&cfg, &[]).unwrap();
   let Some(Grant::Postgres { scope, .. }) = resolved.grants.first() else {
     panic!("a database rule");
   };
@@ -1226,7 +1028,7 @@ fn postgres_mtls_stays_when_the_guest_picks_tls() {
     "postgres://app:arkham_real_pg_pass_01@db.internal:5432/main?sslmode=require", // betterleaks:allow
   );
   mtls_on(&mut cfg);
-  let resolved = resolve(&cfg).expect("postgres mtls stays, the guest picks the transport");
+  let resolved = resolve(&cfg, &[]).expect("postgres mtls stays, the guest picks the transport");
   let Some(Grant::Postgres { scope, .. }) = resolved.grants.first() else {
     panic!("a database rule");
   };
@@ -1248,7 +1050,7 @@ fn rule_table_keys_must_name_allowed_entries() {
     },
   );
   let cfg = cfg_with_tls(&["https://api.internal:443"], tls);
-  assert!(resolve(&cfg).unwrap_err().to_string().contains("the rule does not allow"));
+  assert!(resolve(&cfg, &[]).unwrap_err().to_string().contains("the rule does not allow"));
 }
 
 #[test]
@@ -1333,7 +1135,7 @@ fn postgres_grant_answers_only_for_postgres() {
 #[test]
 fn the_kind_comes_from_the_stated_value() {
   let cfg = cfg_with_rule(&["https://api.github.com"]);
-  let resolved = resolve(&cfg).unwrap();
+  let resolved = resolve(&cfg, &[]).unwrap();
   assert!(matches!(resolved.grants[0], Grant::Token { .. }));
   let credential = resolved.grants[0].credential().expect("an endpoint rule carries a credential");
   assert_eq!(credential.label, "t");
@@ -1342,7 +1144,7 @@ fn the_kind_comes_from_the_stated_value() {
     "postgres://app:fake@db.internal:5432/main",                 // betterleaks:allow
     "postgres://app:real@db.internal:5432/main?sslmode=disable", // betterleaks:allow
   );
-  let resolved = resolve(&cfg).unwrap();
+  let resolved = resolve(&cfg, &[]).unwrap();
   let Grant::Postgres { scope, .. } = &resolved.grants[0] else {
     panic!("database rule must resolve to a database grant");
   };
@@ -1358,7 +1160,7 @@ fn a_database_rule_states_no_allow_entries() {
     "postgres://app:real@db.internal:5432/main?sslmode=require", // betterleaks:allow
   );
   cfg.rules.get_mut("t").unwrap().allow = vec!["https://api.github.com".to_string()];
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("no allow entries"), "{err}");
   assert!(err.contains("the connection string is the grant"), "{err}");
 }
@@ -1368,16 +1170,16 @@ fn database_strings_need_their_credentials() {
   // Both strings carry a password: a string with no credential maps
   // nothing.
   let cfg = cfg_with_db("postgres://app@db.internal:5432/main", "postgres://app:real@db.internal:5432/main"); // betterleaks:allow
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("the password is required"), "{err}");
   let cfg = cfg_with_db("postgres://app:fake@db.internal:5432/main", "postgres://app@db.internal:5432/main"); // betterleaks:allow
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("the password is required"), "{err}");
   // A schemed value that is not a connection string fails: the URL
   // mandate is enforced at parse. A bare token is a different kind of
   // rule, not a database rule at all.
   let cfg = cfg_with_db("postgres://app:fake@/main", "postgres://app:real@db.internal:5432/main"); // betterleaks:allow
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("empty host"), "{err}");
   // Without the secret-source real string there is no grant at all.
   let mut cfg = cfg_with_db(
@@ -1385,7 +1187,7 @@ fn database_strings_need_their_credentials() {
     "postgres://app:real@db.internal:5432/main", // betterleaks:allow
   );
   cfg.rules.get_mut("t").unwrap().real = None;
-  let resolved = resolve(&cfg).unwrap();
+  let resolved = resolve(&cfg, &[]).unwrap();
   assert!(resolved.grants.is_empty());
 }
 
@@ -1457,7 +1259,7 @@ fn ssh_entry_defaults_to_port_22() {
 #[test]
 fn ssh_rule_resolves_with_its_key_material() {
   let cfg = cfg_with_ssh(&["ssh://git.example"], ssh_material("ssh://git.example"));
-  let resolved = resolve(&cfg).unwrap();
+  let resolved = resolve(&cfg, &[]).unwrap();
   let Some(Grant::Ssh { allow }) = resolved.grants.first() else {
     panic!("an ssh rule resolves to an ssh grant");
   };
@@ -1474,7 +1276,7 @@ fn ssh_rule_resolves_with_its_key_material() {
 #[test]
 fn transparent_capture_finds_the_ssh_scope_before_the_host_is_known() {
   let cfg = cfg_with_ssh(&["ssh://git.example:2222"], ssh_material("ssh://git.example:2222"));
-  let resolved = resolve(&cfg).unwrap();
+  let resolved = resolve(&cfg, &[]).unwrap();
   let grant = &resolved.grants[0];
   let scope = grant.ssh(None, 2222).expect("the port alone narrows the scope");
   assert!(matches!(&scope.host, HostPat::Exact(host) if host == "git.example"));
@@ -1485,7 +1287,7 @@ fn transparent_capture_finds_the_ssh_scope_before_the_host_is_known() {
 #[test]
 fn ssh_entry_without_key_material_fails_closed() {
   let cfg = cfg_with_ssh(&["ssh://git.example"], BTreeMap::new());
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("no ssh config for this entry"), "{err}");
 }
 
@@ -1494,7 +1296,7 @@ fn ssh_config_missing_a_field_fails_closed() {
   let mut ssh = ssh_material("ssh://git.example");
   ssh.get_mut("ssh://git.example").unwrap().identity = None;
   let cfg = cfg_with_ssh(&["ssh://git.example"], ssh);
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("identity is required"), "{err}");
 }
 
@@ -1509,14 +1311,14 @@ fn ssh_config_naming_an_ungranted_entry_fails_closed() {
     },
   );
   let cfg = cfg_with_ssh(&["ssh://git.example"], ssh);
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("ssh config names entry `ssh://other.example`"), "{err}");
 }
 
 #[test]
 fn ssh_rule_cannot_mix_schemes() {
   let cfg = cfg_with_ssh(&["ssh://git.example", "https://git.example"], BTreeMap::new());
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("ssh entries cannot mix"), "{err}");
 }
 
@@ -1524,7 +1326,7 @@ fn ssh_rule_cannot_mix_schemes() {
 fn ssh_rule_states_no_value() {
   let mut cfg = cfg_with_ssh(&["ssh://git.example"], ssh_material("ssh://git.example"));
   cfg.rules.get_mut("t").unwrap().value = Some(SecretString::from("nothing would swap it"));
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("an ssh rule states no `value`"), "{err}");
 }
 
@@ -1542,7 +1344,7 @@ fn ssh_entry_takes_no_tls_config() {
       guest_key: None,
     },
   );
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("states no `tls` config"), "{err}");
 }
 
@@ -1556,6 +1358,6 @@ fn ssh_material_on_a_non_ssh_rule_fails_closed() {
       guest_key: Some(PathBuf::from("/arkham/grants/rules.d/t.guest_key")),
     },
   );
-  let err = resolve(&cfg).unwrap_err().to_string();
+  let err = resolve(&cfg, &[]).unwrap_err().to_string();
   assert!(err.contains("ssh config on a rule with no ssh entry"), "{err}");
 }

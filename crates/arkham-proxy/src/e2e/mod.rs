@@ -10,6 +10,5 @@ mod ldap;
 mod nats;
 mod plugin;
 mod postgres;
-mod redis;
 mod smtp;
 mod tcp;
