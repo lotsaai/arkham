@@ -304,11 +304,7 @@ impl RuleCfg {
   #[must_use]
   pub fn value_scheme(&self) -> Option<Scheme> {
     let value = self.value.as_ref()?.expose_secret();
-    if value.starts_with("smtps://") {
-      Some(Scheme::Smtps)
-    } else if value.starts_with("smtp://") {
-      Some(Scheme::Smtp)
-    } else if value.starts_with("ldaps://") {
+    if value.starts_with("ldaps://") {
       Some(Scheme::Ldaps)
     } else if value.starts_with("ldap://") {
       Some(Scheme::Ldap)
