@@ -15,8 +15,8 @@ Underneath sits a grant-scoped proxy. A workload can also point its proxy settin
 | HTTP/1 | Headers, basic auth, and bodies rewritten both directions behind a per-domain TLS leaf. |
 | HTTP/2 | Same rewriting over HPACK heads and DATA frames, picked by ALPN. |
 | SSH | Terminates on decoy keys, presents the real identity upstream, never opens forwarding. |
-| PostgreSQL | Negotiation answered here, startup identity swapped, steady state equal-length relay. |
-| Redis | RESP `AUTH` and `HELLO` passwords swapped. A TLS leaf is minted for the scope host when the client sends no SNI. |
+| PostgreSQL | Password and SCRAM-SHA-256 authentication swapped on cleartext the same way as on TLS. The guest picks its own transport; the real string's `sslmode` picks the upstream's. |
+| Redis | RESP `AUTH` and `HELLO` passwords swapped on cleartext the same way as on TLS. A TLS leaf is minted for the scope host when the client sends no SNI. |
 | SMTP | `AUTH PLAIN`, `AUTH LOGIN`, `AUTH XOAUTH2`, and `AUTH OAUTHBEARER` credentials swapped on cleartext the same way as on TLS. `STARTTLS` upgrades the same sockets; `smtps://` is TLS from the first byte. |
 | LDAP | Simple-bind password swapped. StartTLS and LDAPS mint a leaf for the scope host when the client sends no SNI. |
 | NATS | CONNECT `user`/`pass`, `auth_token`, nkey public key, or user JWT swapped on cleartext the same way as on TLS. Nkey and user JWT also need the server INFO nonce and a signature that verifies under the decoy. `tls://` upgrades after the server's INFO line; `handshake_first` is TLS from the first byte. Message payloads are never rewritten. |

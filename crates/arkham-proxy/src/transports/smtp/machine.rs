@@ -22,12 +22,12 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use arkham_config::grants::{Grant, Scheme};
+use arkham_config::{Grant, Scheme};
 use base64::Engine as _;
 use secrecy::ExposeSecret as _;
 use smtp_proto::{AUTH_LOGIN, AUTH_OAUTHBEARER, AUTH_PLAIN, AUTH_XOAUTH2, Request};
 
-use arkham_transport::engine::{Direction, Hit, Location, Raw, Rewritten, Wire};
+use arkham_transport::{Direction, Hit, Location, Raw, Rewritten, Wire};
 
 /// Cap for one buffered AUTH line. A real AUTH command is a few kilobytes;
 /// anything past this is a drip or an attack, never an auth command.
@@ -920,7 +920,7 @@ fn trim_ascii(text: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_config::grants::{Credential, GuestTlsMode, SmtpLeg, SmtpScope};
+  use arkham_config::{Credential, GuestTlsMode, SmtpLeg, SmtpScope};
   use secrecy::SecretString;
 
   const FAKE_USER: &str = "agent@demo.test";

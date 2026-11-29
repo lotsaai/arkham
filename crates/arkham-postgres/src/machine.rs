@@ -1,8 +1,8 @@
 //! Postgres wire format: negotiation, pgwire greeting decode, then raw
 //! equal-length relay.
 //!
-//! Steady state reuses [`Raw`]: pairs stay equal-length, so substitution
-//! never reframes the byte stream. This wire owns the greeting:
+//! Steady state reuses [`Raw`]: the rule's pair stays equal-length, so
+//! substitution never reframes the byte stream. This wire owns the greeting:
 //! negotiation answers, startup identity, and the fail-closed latch.
 //! Parsing is pgwire, never hand-rolled.
 //!
@@ -11,21 +11,36 @@
 //! with the answer is the connection layer's business.
 
 use std::borrow::Cow;
+use std::mem;
+use std::ops::Range;
+use std::time::Duration;
 
-use arkham_config::grants::{Grant, Scheme, SslNegotiation};
-use bytes::BytesMut;
-use pgwire::messages::DecodeContext;
-use pgwire::messages::Message;
-use pgwire::messages::startup::{GssEncRequest, SslRequest, Startup};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-
-use crate::Error;
 use arkham_transport::TLS_RECORD_HANDSHAKE;
-use arkham_transport::engine::{Direction, Hit, Raw, Rewritten, Wire};
+use arkham_transport::{CredentialPair, Direction, Hit, Raw, Rewritten, Wire};
+use bytes::BytesMut;
+use pgwire::messages::startup::{GssEncRequest, SslRequest, Startup};
+use pgwire::messages::{DecodeContext, Message as _};
+use secrecy::ExposeSecret as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::time::timeout;
+
+use crate::config::{PostgresScope, SslNegotiation};
+use crate::{Error, Result};
 
 /// Cap for one greeting message. Real `StartupMessages` are hundreds of
 /// bytes; anything past this is a drip or an attack, never a greeting.
 pub(crate) const MAX_GREETING: usize = 16_384;
+
+/// Length of a Postgres negotiation request: a length word and a magic code.
+const NEGOTIATION_LEN: usize = 8;
+
+/// The 8-byte `SSLRequest` as it goes on the wire: the length word (8, which
+/// is [`NEGOTIATION_LEN`]), then the magic code pgwire names.
+const SSL_REQUEST: [u8; NEGOTIATION_LEN] = {
+  let len = 8_u32.to_be_bytes();
+  let magic = SslRequest::BODY_MAGIC_NUMBER.to_be_bytes();
+  [len[0], len[1], len[2], len[3], magic[0], magic[1], magic[2], magic[3]]
+};
 
 /// Greeting progress. Response legs skip it: servers open with
 /// length-prefixed Authentication messages, already frame-safe.
@@ -51,24 +66,24 @@ pub(crate) struct Postgres {
 }
 
 impl Postgres {
-  /// Fresh leg. Response legs start in [`PgState::Relay`]: no greeting to
-  /// parse server-side.
-  pub(crate) fn new(grants: &[Grant], host: &str, port: u16, dir: Direction) -> Self {
-    let state = match dir {
-      Direction::Downstream => PgState::Greeting { buf: Vec::new() },
-      Direction::Upstream => PgState::Relay,
+  /// Fresh leg for one rule. Response legs start in [`PgState::Relay`]: no
+  /// greeting to parse server-side.
+  pub(crate) fn new(scope: &PostgresScope, label: &str, dir: Direction) -> Self {
+    let fake = scope.downstream.password.expose_secret();
+    let real = scope.upstream.password.expose_secret();
+    let (state, needle, replacement) = match dir {
+      Direction::Downstream => (PgState::Greeting { buf: Vec::new() }, fake, real),
+      Direction::Upstream => (PgState::Relay, real, fake),
     };
     Self {
       state,
-      inner: Raw::new(grants, Scheme::Postgres, host, port, dir),
+      inner: Raw::from_pairs(CredentialPair::equal_length(needle, replacement, label).into_iter().collect()),
       reply: None,
-      user_rewrite: grants.iter().find_map(|grant| grant.postgres(Some(host), port)).and_then(|scope| {
-        if scope.upstream.user.is_some() && scope.upstream.user != scope.downstream.user {
-          scope.upstream.user.clone()
-        } else {
-          None
-        }
-      }),
+      user_rewrite: scope
+        .upstream
+        .user
+        .clone()
+        .filter(|user| scope.downstream.user.as_ref() != Some(user)),
       closed: false,
     }
   }
@@ -94,7 +109,7 @@ impl Postgres {
       let Some(len) = self.greeting_len() else {
         return (Cow::Borrowed(&[]), Vec::new());
       };
-      if len == 8 {
+      if len == NEGOTIATION_LEN {
         if !self.refuse_negotiation() {
           self.closed = true;
           return (Cow::Borrowed(&[]), Vec::new());
@@ -128,15 +143,15 @@ impl Postgres {
     let PgState::Greeting { buf } = &self.state else {
       return Some(0);
     };
-    if buf.len() < 4 {
-      return None;
-    }
-    let len = u32::from_be_bytes(buf[..4].try_into().unwrap_or([0; 4])) as usize;
-    if !(8..=MAX_GREETING).contains(&len) {
+    let word = buf.first_chunk::<4>()?;
+    let Some(len) = usize::try_from(u32::from_be_bytes(*word))
+      .ok()
+      .filter(|len| (NEGOTIATION_LEN..=MAX_GREETING).contains(len))
+    else {
       self.closed = true;
       return Some(0);
-    }
-    if buf.len() < len { None } else { Some(len) }
+    };
+    (buf.len() >= len).then_some(len)
   }
 
   /// Answer one 8-byte negotiation request with `N` and consume it.
@@ -147,20 +162,24 @@ impl Postgres {
     };
     // pgwire identifies both negotiation shapes from the magic code;
     // anything else in this slot is not a greeting message at all.
-    if !SslRequest::is_ssl_request_packet(&buf[..8]) && !GssEncRequest::is_gss_enc_request_packet(&buf[..8]) {
+    let Some(request) = buf.get(..NEGOTIATION_LEN) else {
+      return false;
+    };
+    if !SslRequest::is_ssl_request_packet(request) && !GssEncRequest::is_gss_enc_request_packet(request) {
       return false;
     }
-    buf.drain(..8);
+    buf.drain(..NEGOTIATION_LEN);
     self.reply.get_or_insert_with(Vec::new).extend_from_slice(b"N");
     true
   }
 
-  /// Remove the first `len` greeting bytes for parsing.
+  /// Remove the first `len` greeting bytes for parsing. `len` came from
+  /// [`Self::greeting_len`], which checked it against the buffer.
   fn take_greeting(&mut self, len: usize) -> Vec<u8> {
     let PgState::Greeting { buf } = &mut self.state else {
       return Vec::new();
     };
-    buf.drain(..len).collect()
+    buf.drain(..len.min(buf.len())).collect()
   }
 
   /// Remove pipelined bytes past the greeting for in-order relay.
@@ -168,7 +187,7 @@ impl Postgres {
     let PgState::Greeting { buf } = &mut self.state else {
       return Vec::new();
     };
-    std::mem::take(buf)
+    mem::take(buf)
   }
 
   /// Decode one `StartupMessage` with pgwire; `false` is undecodable, so the
@@ -181,27 +200,44 @@ impl Postgres {
     let mut body = BytesMut::from(tail);
     Startup::decode_body(&mut body, tail.len(), &DecodeContext::default()).is_ok()
   }
+
+  /// Steady-state relay through [`Raw`], mapped onto the Cow shape the
+  /// greeting parser shares.
+  async fn inner_feed<'a>(&mut self, chunk: &'a [u8]) -> (Cow<'a, [u8]>, Vec<Hit>) {
+    match self.inner.feed(chunk).await {
+      (Rewritten::Emit(bytes), hits) => (bytes, hits),
+      (Rewritten::Hold | Rewritten::Close, hits) => (Cow::Borrowed(&[]), hits),
+    }
+  }
 }
 
 /// Replace the startup `user` parameter value, re-framing the message: the
-/// two legs of a database rule may name different users, and the server
-/// expects the real side's spelling. Layout: `[len u32][protocol u32]` then
-/// `key\0value\0` pairs.
+/// two legs of a rule may name different users, and the server expects the
+/// real side's spelling. Layout: `[len u32][protocol u32]` then
+/// `key\0value\0` pairs. A message that does not frame that way is left as is.
 fn rewrite_startup_user(msg: &mut Vec<u8>, user: &str) {
+  let Some(value) = user_value(msg) else {
+    return;
+  };
+  msg.splice(value, user.bytes());
+  let len = u32::try_from(msg.len()).unwrap_or(u32::MAX).to_be_bytes();
+  if let Some(word) = msg.first_chunk_mut::<4>() {
+    *word = len;
+  }
+}
+
+/// Byte range of the `user` parameter's value in a startup message.
+fn user_value(msg: &[u8]) -> Option<Range<usize>> {
   let mut pos = 8;
-  while pos + 5 < msg.len() {
-    let Some(key_end) = msg[pos..].iter().position(|&b| b == 0).map(|at| pos + at) else {
-      break;
-    };
+  loop {
+    let key_end = pos + msg.get(pos..)?.iter().position(|&b| b == 0)?;
     let value_start = key_end + 1;
-    let Some(value_end) = msg[value_start..].iter().position(|&b| b == 0).map(|at| value_start + at) else {
-      break;
-    };
-    if &msg[pos..key_end] == b"user" {
-      msg.splice(value_start..value_end, user.as_bytes().to_vec());
-      let len = u32::try_from(msg.len()).unwrap_or(u32::MAX);
-      msg[..4].copy_from_slice(&len.to_be_bytes());
-      return;
+    let value_end = value_start + msg.get(value_start..)?.iter().position(|&b| b == 0)?;
+    if msg.get(pos..key_end)? == b"user" {
+      return Some(value_start..value_end);
+    }
+    if key_end == pos {
+      return None;
     }
     pos = value_end + 1;
   }
@@ -212,17 +248,6 @@ impl Postgres {
   /// Fail-closed latch state.
   pub(crate) fn must_close(&self) -> bool {
     self.closed
-  }
-}
-
-impl Postgres {
-  /// Steady-state relay through [`Raw`], mapped onto the Cow shape the
-  /// greeting parser shares.
-  async fn inner_feed<'a>(&mut self, chunk: &'a [u8]) -> (Cow<'a, [u8]>, Vec<Hit>) {
-    match self.inner.feed(chunk).await {
-      (Rewritten::Emit(bytes), hits) => (bytes, hits),
-      (Rewritten::Hold | Rewritten::Close, hits) => (Cow::Borrowed(&[]), hits),
-    }
   }
 }
 
@@ -250,15 +275,7 @@ impl Wire for Postgres {
   }
 }
 
-#[cfg(test)]
-async fn cow_feed<'a>(wire: &mut Postgres, chunk: &'a [u8]) -> (std::borrow::Cow<'a, [u8]>, Vec<Hit>) {
-  match wire.feed(chunk).await {
-    (Rewritten::Emit(bytes), hits) => (bytes, hits),
-    (Rewritten::Hold | Rewritten::Close, hits) => (std::borrow::Cow::Borrowed(&[]), hits),
-  }
-}
-
-/// Guest opening bytes on a Postgres scope, read before any framing.
+/// Guest opening bytes, read before any framing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GuestOpening {
   /// TLS follows. The buffer holds whatever arrived past the request, which
@@ -283,17 +300,18 @@ pub(crate) enum GuestOpening {
 pub(crate) async fn read_guest_opening<G: AsyncRead + AsyncWrite + Unpin>(
   guest: &mut G,
   initial: &[u8],
-  budget: std::time::Duration,
-) -> Result<Option<GuestOpening>, Error> {
-  let mut buf = initial.to_vec();
+  budget: Duration,
+) -> Result<Option<GuestOpening>> {
+  timeout(budget, read_opening(guest, initial.to_vec())).await.unwrap_or(Ok(None))
+}
+
+async fn read_opening<G: AsyncRead + AsyncWrite + Unpin>(guest: &mut G, mut buf: Vec<u8>) -> Result<Option<GuestOpening>> {
   let mut chunk = [0u8; 256];
-  let deadline = tokio::time::Instant::now() + budget;
   loop {
     if buf.first() == Some(&TLS_RECORD_HANDSHAKE) {
       return Ok(Some(GuestOpening::Tls(buf)));
     }
-    if buf.len() >= NEGOTIATION_LEN {
-      let request = &buf[..NEGOTIATION_LEN];
+    if let Some(request) = buf.get(..NEGOTIATION_LEN) {
       if SslRequest::is_ssl_request_packet(request) {
         guest.write_all(b"S").await?;
         buf.drain(..NEGOTIATION_LEN);
@@ -308,19 +326,15 @@ pub(crate) async fn read_guest_opening<G: AsyncRead + AsyncWrite + Unpin>(
       // message. Only the greeting machine gets to judge its shape.
       return Ok(Some(GuestOpening::Cleartext(buf)));
     }
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
+    let read = guest.read(&mut chunk).await?;
+    let Some(bytes) = chunk.get(..read).filter(|bytes| !bytes.is_empty()) else {
       return Ok(None);
-    }
-    match tokio::time::timeout(remaining, guest.read(&mut chunk)).await {
-      Ok(Ok(0)) | Err(_) => return Ok(None),
-      Ok(Ok(read)) => buf.extend_from_slice(&chunk[..read]),
-      Ok(Err(err)) => return Err(err.into()),
-    }
+    };
+    buf.extend_from_slice(bytes);
   }
 }
 
-/// Ask the server for TLS the way the entry's URL states: the 8-byte
+/// Ask the server for TLS the way the real string states: the 8-byte
 /// `SSLRequest` and its one-byte answer, or nothing at all for
 /// `sslnegotiation=direct`, where the handshake is the first thing sent.
 ///
@@ -329,63 +343,54 @@ pub(crate) async fn read_guest_opening<G: AsyncRead + AsyncWrite + Unpin>(
 ///
 /// # Errors
 ///
-/// Returns an error when the server stream fails to write or read.
+/// Returns an error when the server stream fails, or never answers inside
+/// the budget.
 pub(crate) async fn request_upstream_tls<S: AsyncRead + AsyncWrite + Unpin>(
   server: &mut S,
   negotiation: SslNegotiation,
-  budget: std::time::Duration,
-) -> Result<bool, Error> {
+  budget: Duration,
+) -> Result<bool> {
   if negotiation == SslNegotiation::Direct {
     return Ok(true);
   }
-  server.write_all(&ssl_request()).await?;
+  server.write_all(&SSL_REQUEST).await?;
   server.flush().await?;
-  let mut answer = [0u8; 1];
   // A peer that accepts TCP and then never answers must fail closed inside
   // the budget, not hold the connection forever.
-  tokio::time::timeout(budget, server.read_exact(&mut answer))
+  let answer = timeout(budget, server.read_u8())
     .await
     .map_err(|_elapsed| Error::TlsRequestUnanswered)??;
-  Ok(answer[0] == b'S')
+  Ok(answer == b'S')
 }
-
-/// The 8-byte `SSLRequest` as it goes on the wire: length, then the magic code
-/// pgwire names.
-fn ssl_request() -> [u8; NEGOTIATION_LEN] {
-  let mut request = [0u8; NEGOTIATION_LEN];
-  request[..4].copy_from_slice(&i32::try_from(NEGOTIATION_LEN).expect("NEGOTIATION_LEN fits an i32").to_be_bytes());
-  request[4..].copy_from_slice(&SslRequest::BODY_MAGIC_NUMBER.to_be_bytes());
-  request
-}
-
-/// Length of a Postgres negotiation request: a length word and a magic code.
-const NEGOTIATION_LEN: usize = 8;
 
 #[cfg(test)]
 mod tests {
-  use super::*;
-  use arkham_config::grants::{Credential, PostgresScope};
   use secrecy::SecretString;
 
-  fn pg_grant() -> Grant {
-    Grant::Postgres {
-      credential: Credential {
-        label: "pg".to_string(),
-        fake: "FAKEFAKE".to_string(),
-        value: SecretString::from("REALREAL"),
-      },
-      scope: Box::new(
-        PostgresScope::from_strings(
-          "postgres://app:FAKEFAKE@db.internal:5432",                 // betterleaks:allow
-          "postgres://app:REALREAL@db.internal:5432?sslmode=disable", // betterleaks:allow
-        )
-        .unwrap(),
+  use super::*;
+  use crate::Leg;
+  use crate::config::PostgresUrl;
+
+  fn scope() -> PostgresScope {
+    PostgresScope::from_urls(
+      &PostgresUrl::new(Leg::Fake, SecretString::from("postgres://app:FAKEFAKE@db.internal:5432")), // betterleaks:allow
+      &PostgresUrl::new(
+        Leg::Real,
+        SecretString::from("postgres://svc:REALREAL@db.internal:5432?sslmode=disable"), // betterleaks:allow
       ),
-    }
+    )
+    .unwrap()
   }
 
   fn request_leg() -> Postgres {
-    Postgres::new(&[pg_grant()], "db.internal", 5432, Direction::Downstream)
+    Postgres::new(&scope(), "pg", Direction::Downstream)
+  }
+
+  async fn cow_feed<'a>(wire: &mut Postgres, chunk: &'a [u8]) -> (Cow<'a, [u8]>, Vec<Hit>) {
+    match wire.feed(chunk).await {
+      (Rewritten::Emit(bytes), hits) => (bytes, hits),
+      (Rewritten::Hold | Rewritten::Close, hits) => (Cow::Borrowed(&[]), hits),
+    }
   }
 
   fn startup(user: &str, database: &str) -> Vec<u8> {
@@ -405,12 +410,25 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn greeting_decodes_and_relays_untouched() {
+  async fn greeting_rewrites_the_user_to_the_real_side() {
     let mut machine = request_leg();
     let msg = startup("app", "main");
     let (out, _) = cow_feed(&mut machine, &msg).await;
-    assert_eq!(out.as_ref(), msg.as_slice());
+    assert_eq!(out.as_ref(), startup("svc", "main").as_slice());
     assert!(!machine.must_close());
+  }
+
+  #[tokio::test]
+  async fn greeting_with_matching_users_relays_untouched() {
+    let scope = PostgresScope::from_urls(
+      &PostgresUrl::new(Leg::Fake, SecretString::from("postgres://app:FAKEFAKE@db.internal:5432")), // betterleaks:allow
+      &PostgresUrl::new(Leg::Real, SecretString::from("postgres://app:REALREAL@db.internal:5432")), // betterleaks:allow
+    )
+    .unwrap();
+    let mut machine = Postgres::new(&scope, "pg", Direction::Downstream);
+    let msg = startup("app", "main");
+    let (out, _) = cow_feed(&mut machine, &msg).await;
+    assert_eq!(out.as_ref(), msg.as_slice());
   }
 
   #[tokio::test]
@@ -421,18 +439,16 @@ mod tests {
     assert!(out.is_empty());
     assert!(!machine.must_close());
     let (out, _) = cow_feed(&mut machine, &msg[5..]).await;
-    assert_eq!(out.as_ref(), msg.as_slice());
+    assert_eq!(out.as_ref(), startup("svc", "main").as_slice());
   }
 
   #[tokio::test]
   async fn ssl_request_gets_refusal_and_greeting_follows() {
     let mut machine = request_leg();
-    let mut hello = 8u32.to_be_bytes().to_vec();
-    hello.extend_from_slice(&80_877_103_u32.to_be_bytes());
-    let greeting = startup("app", "main");
-    hello.extend_from_slice(&greeting);
+    let mut hello = SSL_REQUEST.to_vec();
+    hello.extend_from_slice(&startup("app", "main"));
     let (out, _) = cow_feed(&mut machine, &hello).await;
-    assert_eq!(out.as_ref(), greeting.as_slice());
+    assert_eq!(out.as_ref(), startup("svc", "main").as_slice());
     assert_eq!(machine.take_reply(), Some(b"N".to_vec()));
   }
 
@@ -462,10 +478,9 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn steady_state_substitutes_equal_length_pairs() {
+  async fn steady_state_substitutes_the_rule_pair() {
     let mut machine = request_leg();
-    let msg = startup("app", "main");
-    let (_, _) = cow_feed(&mut machine, &msg).await;
+    let (_, _) = cow_feed(&mut machine, &startup("app", "main")).await;
     let (out, hits) = cow_feed(&mut machine, b"FAKEFAKE").await;
     assert_eq!(out.as_ref(), b"REALREAL");
     assert_eq!(hits.len(), 1);
@@ -473,9 +488,18 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn response_leg_starts_in_relay() {
-    let mut machine = Postgres::new(&[pg_grant()], "db.internal", 5432, Direction::Upstream);
+  async fn response_leg_starts_in_relay_and_redacts() {
+    let mut machine = Postgres::new(&scope(), "pg", Direction::Upstream);
     let (out, _) = cow_feed(&mut machine, b"R................").await;
     assert_eq!(out.as_ref(), b"R................");
+    let (out, _) = cow_feed(&mut machine, b"REALREAL").await;
+    assert_eq!(out.as_ref(), b"FAKEFAKE");
+  }
+
+  #[tokio::test]
+  async fn ssl_request_matches_pgwire() {
+    let mut buf = BytesMut::new();
+    SslRequest::new().encode(&mut buf).unwrap();
+    assert_eq!(buf.as_ref(), SSL_REQUEST.as_slice());
   }
 }

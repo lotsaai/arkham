@@ -15,13 +15,13 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use arkham_config::grants::{Grant, SmtpScope};
+use arkham_config::{Grant, SmtpScope};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
 
-use arkham_transport::engine::{Direction, Rewritten, Wire};
+use arkham_transport::{Direction, Rewritten, Wire};
 use arkham_transport::{Error as TransportError, TlsHalves, log_hits, relay_guarded, within};
 
 use super::machine::{MAX_COMMAND, Smtp, is_opening_command, is_starttls};
@@ -756,7 +756,7 @@ mod tests {
   use std::sync::{Arc, Mutex, PoisonError};
   use std::task::{Context, Poll};
 
-  use arkham_config::grants::{Credential, GuestTlsMode, SmtpLeg, SmtpScope};
+  use arkham_config::{Credential, GuestTlsMode, SmtpLeg, SmtpScope};
   use secrecy::SecretString;
   use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -944,7 +944,7 @@ mod tests {
       client_key: None,
       guest_tls: GuestTlsMode::default(),
     };
-    let grant = arkham_config::grants::Grant::Smtp {
+    let grant = arkham_config::Grant::Smtp {
       credential: Credential {
         label: "smtp".into(),
         fake: FAKE_PASS.into(),
@@ -1216,7 +1216,7 @@ mod tests {
       client_key: None,
       guest_tls: GuestTlsMode::default(),
     };
-    let grant = arkham_config::grants::Grant::Smtp {
+    let grant = arkham_config::Grant::Smtp {
       credential: Credential {
         label: "smtp".into(),
         fake: FAKE_PASS.into(),
@@ -1259,7 +1259,7 @@ mod tests {
       client_key: None,
       guest_tls: GuestTlsMode::default(),
     };
-    let grant = arkham_config::grants::Grant::Smtp {
+    let grant = arkham_config::Grant::Smtp {
       credential: Credential {
         label: "smtp".into(),
         fake: FAKE_PASS.into(),

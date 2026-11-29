@@ -1,3 +1,5 @@
+use std::error::Error as StdError;
+use std::io::{Error as IoError, ErrorKind};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -11,11 +13,11 @@ use pgwire::messages::{DecodeContext, Message as _, PgWireBackendMessage, PgWire
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use arkham_config::grants::PostgresScope;
+use arkham_transport::{Rewritten, Wire as _};
 
-use super::machine::{MAX_GREETING, Postgres};
 use crate::Error;
-use arkham_transport::engine::{Rewritten, Wire as _};
+use crate::config::PostgresScope;
+use crate::machine::{MAX_GREETING, Postgres};
 
 /// Outcome of the authentication prelude.
 pub(super) enum Prelude {
@@ -27,8 +29,8 @@ pub(super) enum Prelude {
 
 /// Finish authentication before the byte relay.
 ///
-/// `scope` is the postgres grant already matched for this connection, so
-/// SCRAM still terminates when the captured host is an address.
+/// `scope` is the route's own rule: SCRAM terminates against its two
+/// passwords whatever name the guest dialed.
 ///
 /// # Errors
 ///
@@ -387,7 +389,7 @@ where
     Ok(Ok(0)) => return Ok(false),
     Ok(Ok(read)) => read,
     Ok(Err(err)) => return Err(err.into()),
-    Err(_elapsed) => return Err(Error::PostgresAuthTimeout),
+    Err(_elapsed) => return Err(Error::AuthTimeout),
   };
   let Some(chunk) = tmp.get(..read) else {
     return Err(scram_err(short("postgres authentication read exceeded its buffer")));
@@ -422,21 +424,20 @@ fn encode_backend(message: &PgWireBackendMessage) -> Result<Vec<u8>, Error> {
   Ok(buf.to_vec())
 }
 
-fn scram_err(err: impl std::error::Error + Send + Sync + 'static) -> Error {
-  Error::PostgresScram { source: Box::new(err) }
+fn scram_err(err: impl StdError + Send + Sync + 'static) -> Error {
+  Error::Scram { source: Box::new(err) }
 }
 
-fn short(message: &str) -> std::io::Error {
-  std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+fn short(message: &str) -> IoError {
+  IoError::new(ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]
 mod tests {
-  use std::sync::{Arc, OnceLock};
+  use std::fmt::Debug;
   use std::time::Instant;
 
-  use arkham_config::grants::{Credential, Grant};
-  use arkham_plugin::Registry;
+  use arkham_transport::Direction;
   use pgwire::api::auth::sasl::SCRAM_SHA_256_PLUS_METHOD;
   use pgwire::messages::response::{NoticeResponse, ReadyForQuery, TransactionStatus};
   use pgwire::messages::startup::NegotiateProtocolVersion;
@@ -444,50 +445,37 @@ mod tests {
   use tokio::io::duplex;
 
   use super::*;
-  use crate::transports::PairCtx;
-  use arkham_transport::engine::Direction;
+  use crate::Leg;
+  use crate::config::PostgresUrl;
 
   const FAKE: &str = "arkham_fake_pg_pass"; // betterleaks:allow
   const REAL: &str = "arkham_real_pg_pass"; // betterleaks:allow
   const LEAK: &str = "upstream-leak-marker";
 
-  fn registry() -> Arc<Registry> {
-    static REGISTRY: OnceLock<Arc<Registry>> = OnceLock::new();
-    Arc::clone(REGISTRY.get_or_init(|| Arc::new(Registry::load(&[]).expect("empty plugin registry"))))
+  fn scope_for(user: &str) -> PostgresScope {
+    PostgresScope::from_urls(
+      &PostgresUrl::new(
+        Leg::Fake,
+        SecretString::from(format!("postgres://{user}:{FAKE}@db.internal:5432/main")), // betterleaks:allow
+      ),
+      &PostgresUrl::new(
+        Leg::Real,
+        SecretString::from(format!("postgres://{user}:{REAL}@db.internal:5432/main?sslmode=disable")), // betterleaks:allow
+      ),
+    )
+    .expect("scope")
   }
 
-  fn grant() -> Grant {
-    Grant::Postgres {
-      credential: Credential {
-        label: "pg".into(),
-        fake: FAKE.into(),
-        value: SecretString::from(REAL),
-      },
-      scope: Box::new(
-        PostgresScope::from_strings(
-          &format!("postgres://app:{FAKE}@db.internal:5432/main"), // betterleaks:allow
-          &format!("postgres://app:{REAL}@db.internal:5432/main?sslmode=disable"), // betterleaks:allow
-        )
-        .expect("grant"),
-      ),
-    }
+  fn scope() -> PostgresScope {
+    scope_for("app")
   }
 
-  fn userless_grant() -> Grant {
-    Grant::Postgres {
-      credential: Credential {
-        label: "pg".into(),
-        fake: FAKE.into(),
-        value: SecretString::from(REAL),
-      },
-      scope: Box::new(
-        PostgresScope::from_strings(
-          &format!("postgres://:{FAKE}@db.internal:5432/main"), // betterleaks:allow
-          &format!("postgres://:{REAL}@db.internal:5432/main?sslmode=disable"), // betterleaks:allow
-        )
-        .expect("userless grant"),
-      ),
-    }
+  fn userless_scope() -> PostgresScope {
+    scope_for("")
+  }
+
+  fn downstream(scope: &PostgresScope) -> Postgres {
+    Postgres::new(scope, "pg", Direction::Downstream)
   }
 
   fn startup_message(user: Option<&str>) -> Vec<u8> {
@@ -531,7 +519,7 @@ mod tests {
   ) -> Option<T>
   where
     R: AsyncRead + Unpin,
-    E: std::fmt::Debug,
+    E: Debug,
   {
     let mut tmp = [0u8; 1024];
     loop {
@@ -615,20 +603,11 @@ mod tests {
       server.write_all(&refusal).await.expect("refusal");
       server.flush().await.expect("refusal flush");
     });
-    let grants = [grant()];
-    let plugins = registry();
-    let ctx = PairCtx {
-      grants: &grants,
-      host: "db.internal",
-      port: 5432,
-      plugins,
-      mint: None,
-    };
-    let scope = matched(&grants);
-    let mut downstream = Postgres::new(&grants, ctx.host, ctx.port, Direction::Downstream);
+    let scope = scope();
+    let mut downstream = downstream(&scope);
     let mut guest_peer = guest_peer;
     let mut server_peer = server_peer;
-    let outcome = settle(&mut guest_peer, &mut server_peer, &mut downstream, scope, Duration::from_secs(2))
+    let outcome = settle(&mut guest_peer, &mut server_peer, &mut downstream, &scope, Duration::from_secs(2))
       .await
       .expect("upstream refusal closes");
     assert!(matches!(outcome, Prelude::Close));
@@ -666,7 +645,7 @@ mod tests {
   async fn sasl_without_scram_sha_256_is_forwarded_unchanged() {
     let mechanisms = vec![SCRAM_SHA_256_PLUS_METHOD.to_owned()];
     let offer = backend(&PgWireBackendMessage::Authentication(Authentication::SASL(mechanisms)));
-    let seen = forwarded_offer(&offer, &[grant()], Some("app")).await;
+    let seen = forwarded_offer(&offer, &scope(), Some("app")).await;
     assert_eq!(seen, offer);
   }
 
@@ -675,12 +654,11 @@ mod tests {
     let offer = backend(&PgWireBackendMessage::Authentication(Authentication::SASL(vec![
       SCRAM_SHA_256_METHOD.to_owned(),
     ])));
-    let grants = [userless_grant()];
-    let seen = forwarded_offer(&offer, &grants, None).await;
+    let seen = forwarded_offer(&offer, &userless_scope(), None).await;
     assert_eq!(seen, offer);
   }
 
-  async fn forwarded_offer(offer: &[u8], grants: &[Grant], user: Option<&str>) -> Vec<u8> {
+  async fn forwarded_offer(offer: &[u8], scope: &PostgresScope, user: Option<&str>) -> Vec<u8> {
     let (guest_peer, mut guest) = duplex(64 * 1024);
     let (server_peer, mut server) = duplex(64 * 1024);
     let startup = startup_message(user);
@@ -698,16 +676,7 @@ mod tests {
       server.flush().await.expect("flush");
       std::future::pending::<()>().await;
     });
-    let plugins = registry();
-    let ctx = PairCtx {
-      grants,
-      host: "db.internal",
-      port: 5432,
-      plugins,
-      mint: None,
-    };
-    let scope = matched(grants);
-    let mut downstream = Postgres::new(grants, ctx.host, ctx.port, Direction::Downstream);
+    let mut downstream = downstream(scope);
     let mut guest_peer = guest_peer;
     let mut server_peer = server_peer;
     let outcome = settle(&mut guest_peer, &mut server_peer, &mut downstream, scope, Duration::from_secs(2))
@@ -739,7 +708,7 @@ mod tests {
         "late authentication waited {elapsed:?}",
         elapsed = started.elapsed()
       );
-      assert!(matches!(err, Error::PostgresScram { .. }), "{err}");
+      assert!(matches!(err, Error::Scram { .. }), "{err}");
     }
   }
 
@@ -780,20 +749,11 @@ mod tests {
       server.flush().await.expect("late flush");
       std::future::pending::<()>().await;
     });
-    let grants = [grant()];
-    let plugins = registry();
-    let ctx = PairCtx {
-      grants: &grants,
-      host: "db.internal",
-      port: 5432,
-      plugins,
-      mint: None,
-    };
-    let scope = matched(&grants);
-    let mut downstream = Postgres::new(&grants, ctx.host, ctx.port, Direction::Downstream);
+    let scope = scope();
+    let mut downstream = downstream(&scope);
     let mut guest_peer = guest_peer;
     let mut server_peer = server_peer;
-    let outcome = settle(&mut guest_peer, &mut server_peer, &mut downstream, scope, Duration::from_secs(2)).await;
+    let outcome = settle(&mut guest_peer, &mut server_peer, &mut downstream, &scope, Duration::from_secs(2)).await;
     guest_task.abort();
     server_task.abort();
     outcome
@@ -910,15 +870,7 @@ mod tests {
     server.flush().await.expect("trailer flush");
   }
 
-  fn matched(grants: &[Grant]) -> &PostgresScope {
-    grants
-      .iter()
-      .find_map(|grant| grant.postgres(Some("db.internal"), 5432))
-      .expect("matched scope")
-  }
-
   async fn settle_script(
-    host: &str,
     preamble: Vec<Vec<u8>>,
     after_first: Vec<Vec<u8>>,
     trailer: Vec<Vec<u8>>,
@@ -928,20 +880,11 @@ mod tests {
     let startup = startup_message(Some("app"));
     let guest_task = tokio::spawn(async move { note_until_ok(&mut guest, &startup).await });
     let server_task = tokio::spawn(async move { play_upstream(&mut server, &preamble, &after_first, &trailer).await });
-    let grants = [grant()];
-    let plugins = registry();
-    let ctx = PairCtx {
-      grants: &grants,
-      host,
-      port: 5432,
-      plugins,
-      mint: None,
-    };
-    let scope = matched(&grants);
-    let mut downstream = Postgres::new(&grants, ctx.host, ctx.port, Direction::Downstream);
+    let scope = scope();
+    let mut downstream = downstream(&scope);
     let mut guest_peer = guest_peer;
     let mut server_peer = server_peer;
-    let outcome = settle(&mut guest_peer, &mut server_peer, &mut downstream, scope, Duration::from_secs(2)).await;
+    let outcome = settle(&mut guest_peer, &mut server_peer, &mut downstream, &scope, Duration::from_secs(2)).await;
     let ready = ready_frame();
     let finished = matches!(&outcome, Ok(Prelude::Relay(tail)) if has_bytes(tail, &ready));
     if !finished {
@@ -965,7 +908,7 @@ mod tests {
       (b'C', "3D000".into()),
       (b'M', "database \"main\" does not exist".into()),
     ])));
-    let outcome = settle_script("db.internal", Vec::new(), Vec::new(), vec![fatal]).await;
+    let outcome = settle_script(Vec::new(), Vec::new(), vec![fatal]).await;
     let Ok((Prelude::Relay(tail), _)) = outcome else {
       panic!("post-auth fatal was reported as an authentication failure");
     };
@@ -988,14 +931,9 @@ mod tests {
       b'M',
       "inside-notice".into(),
     )])));
-    let (outcome, notes) = settle_script(
-      "db.internal",
-      vec![negotiate, startup_notice],
-      vec![mid_notice],
-      vec![ready_frame()],
-    )
-    .await
-    .expect("notices stay inside scram");
+    let (outcome, notes) = settle_script(vec![negotiate, startup_notice], vec![mid_notice], vec![ready_frame()])
+      .await
+      .expect("notices stay inside scram");
     let Prelude::Relay(tail) = outcome else {
       panic!("startup notice closed the session");
     };
@@ -1003,16 +941,5 @@ mod tests {
     assert!(notes.iter().any(|note| note == "negotiate:2"), "{notes:?}");
     assert!(notes.iter().any(|note| note == "startup-notice"), "{notes:?}");
     assert!(notes.iter().any(|note| note == "inside-notice"), "{notes:?}");
-  }
-
-  #[tokio::test]
-  async fn ip_identity_still_terminates_scram() {
-    let (outcome, _) = settle_script("10.202.0.30", Vec::new(), Vec::new(), vec![ready_frame()])
-      .await
-      .expect("captured ip still terminates scram");
-    let Prelude::Relay(tail) = outcome else {
-      panic!("captured ip closed the session");
-    };
-    assert!(has_bytes(&tail, &ready_frame()), "scram did not finish");
   }
 }

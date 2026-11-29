@@ -4,7 +4,7 @@ use super::fixture::*;
 use amq_protocol::frame::{AMQPFrame, WriteContext, gen_frame, parse_frame};
 use amq_protocol::protocol::{AMQPClass, connection};
 use amq_protocol::types::FieldTable;
-use arkham_config::grants::AmqpScope;
+use arkham_config::AmqpScope;
 use arkham_transport::Error as TransportError;
 use fe2o3_amqp::acceptor::sasl_acceptor::SaslServerFrame;
 use fe2o3_amqp::acceptor::{ConnectionAcceptor, SaslAcceptor};
@@ -253,8 +253,8 @@ async fn plaintext_guest_with_mtls_gets_the_real_password() {
 fn mtls_grants(fake: &str, real: &str) -> Result<Vec<Grant>, Box<arkham_config::Error>> {
   use std::collections::BTreeMap;
 
-  use arkham_config::config::{AppConfig, HostTlsCfg, IfMissing, ProxyCfg, WorkspaceCfg};
-  use arkham_config::grants::resolve;
+  use arkham_config::resolve;
+  use arkham_config::{AppConfig, HostTlsCfg, IfMissing, ProxyCfg, WorkspaceCfg};
   use secrecy::SecretString;
 
   let mut tls = BTreeMap::new();

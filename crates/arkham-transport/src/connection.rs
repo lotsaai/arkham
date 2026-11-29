@@ -220,7 +220,7 @@ where
 mod tests {
   use std::path::PathBuf;
 
-  use arkham_pki::ca::{CertAuthority, load_or_generate_client_pair};
+  use arkham_pki::{CertAuthority, load_or_generate_client_pair};
   use base64::Engine as _;
   use tempfile::{TempDir, tempdir};
 

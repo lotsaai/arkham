@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use arkham_config::grants::{Grant, Scheme};
+use arkham_config::{Grant, Scheme};
 use rasn::prelude::OctetString;
 use rasn_ldap::{
   AbandonRequest, AddRequest, AddResponse, BindRequest, BindResponse, CompareRequest, CompareResponse, DelRequest, DelResponse,
@@ -25,7 +25,7 @@ use rasn_ldap::{
 use secrecy::ExposeSecret as _;
 
 use crate::transports::engine::scan_close_hold;
-use arkham_transport::engine::{
+use arkham_transport::{
   CredentialPair, Direction, Hit, LocalUpgrade, Location, PeerFact, Raw, Rewritten, UpgradeNote, Wire, find_new_match, replace_bytes,
 };
 
@@ -1367,7 +1367,7 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_config::grants::{Credential, GuestTlsMode, LdapScope};
+  use arkham_config::{Credential, GuestTlsMode, LdapScope};
   use rasn::types::AsnType as _;
   use rasn_ldap::{AuthenticationChoice, Filter, SearchRequestDerefAliases, SearchRequestScope, UnbindRequest};
   use secrecy::SecretString;

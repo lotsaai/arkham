@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::Path;
 
-use arkham_config::config::{AppConfig, IfMissing, RuleCfg};
-use arkham_config::registry::{Registry, authority_of};
+use arkham_config::{AppConfig, IfMissing, RuleCfg};
+use arkham_config::{Registry, authority_of};
 use fnox_core::env as fnox_env;
 use secrecy::SecretString;
 
@@ -477,8 +477,8 @@ pub async fn resolve(config: &mut AppConfig, registry: &Registry, fnox: Option<F
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_config::config::{ProxyCfg, WorkspaceCfg};
-  use arkham_config::registry::{FlowKind, OAuthFlow};
+  use arkham_config::{FlowKind, OAuthFlow};
+  use arkham_config::{ProxyCfg, WorkspaceCfg};
   use pretty_assertions::assert_eq;
   use secrecy::ExposeSecret as _;
   use std::error::Error as _;
@@ -525,7 +525,7 @@ mod tests {
   }
   #[tokio::test]
   async fn resolve_registry_false_keeps_only_explicit_hosts() {
-    let registry = arkham_config::registry::Registry::load(None).unwrap();
+    let registry = arkham_config::Registry::load(None).unwrap();
     let mut rule = rule("GITHUB_TOKEN");
     rule.registry = Some(false);
     rule.allow = vec!["https://ghe.corp.example".to_string()];

@@ -6,7 +6,7 @@
 //! that runner, draw each case with `Strategy::new_tree`, and await the case
 //! on the `#[tokio::test]` runtime.
 
-use arkham_config::grants::{Grant, NatsSeed};
+use arkham_config::{Grant, NatsSeed};
 use base64::Engine as _;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;

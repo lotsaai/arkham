@@ -1,7 +1,7 @@
 //! Session preparation errors.
 
 use arkham_config::Error as ConfigError;
-use arkham_config::config::RewriteFormat;
+use arkham_config::RewriteFormat;
 use arkham_fnox::Error as FnoxError;
 use std::io::Error as IoError;
 use std::path::PathBuf;

@@ -6,7 +6,6 @@ use strum::EnumIter;
 use url::{Host, Url};
 
 use super::nats::NATS_DEFAULT_PORT;
-use super::postgres::SslNegotiation;
 
 /// Host pattern: exact, `*.`-wildcard (subdomains only), or any.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +68,6 @@ pub enum Scheme {
   Https,
   /// Raw TCP.
   Tcp,
-  /// Postgres wire protocol. TLS comes from the `sslmode` query.
-  Postgres,
   /// Cleartext LDAP. Each connection string states how its leg opens.
   /// A cleartext leg may upgrade with `StartTLS`.
   Ldap,
@@ -103,7 +100,6 @@ impl Scheme {
       Self::Http => "http",
       Self::Https => "https",
       Self::Tcp => "tcp",
-      Self::Postgres => "postgres",
       Self::Ldap => "ldap",
       Self::Ldaps => "ldaps",
       Self::Ssh => "ssh",
@@ -206,9 +202,9 @@ pub(crate) fn connection_entry(entry: &str) -> String {
 /// the parsed host.
 ///
 /// http/https/tcp stay authority-only (default ports 80/443; tcp needs an
-/// explicit port). postgres is not an entry scheme: a database rule states
-/// no allow entries — its connection string is the grant. Entries match,
-/// secrets live in values.
+/// explicit port). A connection-string scheme is not an entry scheme: its
+/// rule states no allow entries — its connection string is the grant.
+/// Entries match, secrets live in values.
 impl FromStr for EndpointScope {
   type Err = String;
 
@@ -228,7 +224,7 @@ impl FromStr for EndpointScope {
       "https" => Scheme::Https,
       "tcp" => Scheme::Tcp,
       "ssh" => Scheme::Ssh,
-      "postgres" | "smtp" | "smtps" | "ldap" | "ldaps" | "nats" | "tls" | "amqp" | "amqps" => {
+      "smtp" | "smtps" | "ldap" | "ldaps" | "nats" | "tls" | "amqp" | "amqps" => {
         return Err(connection_entry(entry));
       }
       other => return Err(format!("unknown scheme `{other}`")),
@@ -261,7 +257,6 @@ impl FromStr for EndpointScope {
       (None, Scheme::Http) => 80,
       (None, Scheme::Https) => 443,
       (None, Scheme::Tcp) => return Err("tcp grant requires an explicit port".to_string()),
-      (None, Scheme::Postgres) => 5432,
       (None, Scheme::Ldap) => 389,
       (None, Scheme::Ldaps) => 636,
       (None, Scheme::Ssh) => 22,
@@ -284,79 +279,19 @@ impl FromStr for EndpointScope {
   }
 }
 
-/// Endpoint entries are identity only. Every libpq query parameter is
-/// rejected, and the rejection names the parameter exactly.
-fn reject_endpoint_query(entry: &str, url: &url::Url) -> Result<(), String> {
-  let mut negotiation = SslNegotiation::Postgres;
-  let mut root_cert = None;
-  let mut client_cert = None;
-  let mut client_key = None;
-  let mut ssl_seen = false;
-  for (key, value) in url.query_pairs() {
-    match key.as_ref() {
-      "sslmode" | "ssl" => {
-        match value.as_ref() {
-          "disable" | "allow" | "prefer" | "require" | "verify-ca" | "verify-full" => {}
-          _ => {
-            return Err(format!(
-              "bad allow entry `{entry}`: sslmode is disable, allow, prefer, require, verify-ca or verify-full"
-            ));
-          }
-        }
-        ssl_seen = true;
-      }
-      "sslnegotiation" => {
-        negotiation = match value.as_ref() {
-          "postgres" => SslNegotiation::Postgres,
-          "direct" => SslNegotiation::Direct,
-          _ => return Err(format!("bad allow entry `{entry}`: sslnegotiation is postgres or direct")),
-        };
-      }
-      "sslrootcert" => {
-        if value.is_empty() {
-          return Err(format!("bad allow entry `{entry}`: sslrootcert needs a path"));
-        }
-        root_cert = Some(if value == "system" {
-          RootCert::System
-        } else {
-          RootCert::Path(PathBuf::from(value.as_ref()))
-        });
-      }
-      "sslcert" => {
-        if value.is_empty() {
-          return Err(format!("bad allow entry `{entry}`: sslcert needs a path"));
-        }
-        client_cert = Some(PathBuf::from(value.as_ref()));
-      }
-      "sslkey" => {
-        if value.is_empty() {
-          return Err(format!("bad allow entry `{entry}`: sslkey needs a path"));
-        }
-        client_key = Some(PathBuf::from(value.as_ref()));
-      }
-      _ => return Err(format!("bad allow entry `{entry}`: unknown query `{key}`")),
-    }
-  }
-  if client_cert.is_some() != client_key.is_some() {
-    return Err(format!("bad allow entry `{entry}`: sslcert and sslkey come together"));
+/// Endpoint entries are identity only: no query, no userinfo, no path. The
+/// rejection names what it found.
+fn reject_endpoint_query(entry: &str, url: &Url) -> Result<(), String> {
+  if let Some((key, _)) = url.query_pairs().next() {
+    return Err(format!("bad allow entry `{entry}`: unknown query `{key}`"));
   }
   if !url.username().is_empty() {
-    return Err(format!("bad allow entry `{entry}`: userinfo is postgres-only"));
+    return Err(format!(
+      "bad allow entry `{entry}`: userinfo lives in values, never in match entries"
+    ));
   }
   if let Some(path) = url.path().strip_prefix('/').filter(|path| !path.is_empty()) {
-    return Err(format!("bad allow entry `{entry}`: paths are postgres-only, found `/{path}`"));
-  }
-  if ssl_seen {
-    return Err(format!("bad allow entry `{entry}`: sslmode is postgres-only"));
-  }
-  if negotiation != SslNegotiation::Postgres {
-    return Err(format!("bad allow entry `{entry}`: sslnegotiation is postgres-only"));
-  }
-  if root_cert.is_some() {
-    return Err(format!("bad allow entry `{entry}`: sslrootcert is postgres-only"));
-  }
-  if client_cert.is_some() || client_key.is_some() {
-    return Err(format!("bad allow entry `{entry}`: sslcert and sslkey are postgres-only"));
+    return Err(format!("bad allow entry `{entry}`: match entries carry no path, found `/{path}`"));
   }
   Ok(())
 }

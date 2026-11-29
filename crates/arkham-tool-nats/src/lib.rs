@@ -13,8 +13,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
-use arkham_config::config::IfMissing;
-use arkham_config::grants::{NatsPlain, NatsScope, NatsSeed, check_user_jwt};
+use arkham_config::IfMissing;
+use arkham_config::{NatsPlain, NatsScope, NatsSeed, check_user_jwt};
 use regex::Regex;
 use secrecy::SecretString;
 use serde_json::{Map, Value};
@@ -567,7 +567,7 @@ fn decoy_context(doc: &Map<String, Value>, dial: &Url, guest: Option<&GuestCred>
 
 #[cfg(test)]
 mod tests {
-  use arkham_config::config::RuleCfg;
+  use arkham_config::RuleCfg;
   use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
   use pretty_assertions::assert_eq;
   use secrecy::ExposeSecret as _;

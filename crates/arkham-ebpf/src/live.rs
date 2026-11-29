@@ -25,8 +25,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arkham_config::config::ProxyCfg;
-use arkham_config::grants::{Credential, EndpointScope, Grant, ResolvedConfig, Scheme};
+use arkham_config::ProxyCfg;
+use arkham_config::{Credential, EndpointScope, Grant, ResolvedConfig, Scheme};
 use arkham_proxy::ProxyState;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -128,7 +128,7 @@ impl Drop for TestCgroup {
 }
 
 /// A `ProxyState` with the given grants.
-fn state_with(grants: Vec<Grant>, ca: &arkham_pki::ca::CertAuthority) -> Arc<ProxyState> {
+fn state_with(grants: Vec<Grant>, ca: &arkham_pki::CertAuthority) -> Arc<ProxyState> {
   Arc::new(
     ProxyState::new(
       ResolvedConfig {
@@ -249,13 +249,13 @@ async fn tcp_mitm(dst: std::net::IpAddr) {
 
   let _live = LIVE_LOCK.lock().await;
 
-  arkham_pki::ca::install_crypto_provider();
-  let ca = arkham_pki::ca::CertAuthority::generate().unwrap();
+  arkham_pki::install_crypto_provider();
+  let ca = arkham_pki::CertAuthority::generate().unwrap();
   let dir = tempfile::tempdir().unwrap();
   let bundle = dir.path().join("arkham-ca.pem");
   std::fs::write(&bundle, ca.cert_pem()).unwrap();
   let ca_der = ca.cert_der().clone();
-  let stub_cert = arkham_pki::ca::generate_domain_cert(SNI, &ca).unwrap();
+  let stub_cert = arkham_pki::generate_domain_cert(SNI, &ca).unwrap();
   let stub_acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&stub_cert.server_config));
   let stub = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
     .await
@@ -276,7 +276,7 @@ async fn tcp_mitm(dst: std::net::IpAddr) {
         client_cert: None,
         client_key: None,
         root_cert: Some(bundle),
-        guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+        guest_tls: arkham_config::GuestTlsMode::Tls,
       }],
       pattern: None,
       oauth2: None,
@@ -381,7 +381,7 @@ fn cgroup_grant(port: u16, bundle: PathBuf) -> Grant {
       client_cert: None,
       client_key: None,
       root_cert: Some(bundle),
-      guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+      guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
     oauth2: None,
@@ -472,13 +472,13 @@ async fn ebpf_live_cgroup_selects_the_project() {
   const DST: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 17);
 
   let _live = LIVE_LOCK.lock().await;
-  arkham_pki::ca::install_crypto_provider();
-  let ca = arkham_pki::ca::CertAuthority::generate().unwrap();
+  arkham_pki::install_crypto_provider();
+  let ca = arkham_pki::CertAuthority::generate().unwrap();
   let dir = tempfile::tempdir().unwrap();
   let bundle = dir.path().join("arkham-ca.pem");
   std::fs::write(&bundle, ca.cert_pem()).unwrap();
   let ca_der = ca.cert_der().clone();
-  let stub_cert = arkham_pki::ca::generate_domain_cert("testcgroup.invalid", &ca).unwrap();
+  let stub_cert = arkham_pki::generate_domain_cert("testcgroup.invalid", &ca).unwrap();
   let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&stub_cert.server_config));
   let stub = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await.unwrap();
   let stub_port = stub.local_addr().unwrap().port();
@@ -550,8 +550,8 @@ async fn ebpf_live_ipv6_udp_relay_roundtrip() {
 async fn udp_roundtrip(dst: std::net::IpAddr) {
   let _live = LIVE_LOCK.lock().await;
 
-  arkham_pki::ca::install_crypto_provider();
-  let ca = arkham_pki::ca::CertAuthority::generate().unwrap();
+  arkham_pki::install_crypto_provider();
+  let ca = arkham_pki::CertAuthority::generate().unwrap();
   // No grants: the UDP leg is a relay, and substitution plays no part in it.
   let state = state_with(Vec::new(), &ca);
 
@@ -689,8 +689,8 @@ async fn tcp_splice(dst: std::net::IpAddr, half_close: bool) {
 
   let _live = LIVE_LOCK.lock().await;
 
-  arkham_pki::ca::install_crypto_provider();
-  let ca = arkham_pki::ca::CertAuthority::generate().unwrap();
+  arkham_pki::install_crypto_provider();
+  let ca = arkham_pki::CertAuthority::generate().unwrap();
   // No grants at all, so nothing can match and the splice path is forced.
   let state = state_with(Vec::new(), &ca);
 
@@ -755,8 +755,8 @@ async fn ebpf_live_unconnected_udp_passes_through() {
 
   let _live = LIVE_LOCK.lock().await;
 
-  arkham_pki::ca::install_crypto_provider();
-  let ca = arkham_pki::ca::CertAuthority::generate().unwrap();
+  arkham_pki::install_crypto_provider();
+  let ca = arkham_pki::CertAuthority::generate().unwrap();
   let state = state_with(Vec::new(), &ca);
 
   // Loopback, and reached without `connect()`: the programs skip loopback
@@ -832,8 +832,8 @@ async fn ebpf_live_nested_netns_connect_is_not_captured() {
 
   let _live = LIVE_LOCK.lock().await;
 
-  arkham_pki::ca::install_crypto_provider();
-  let ca = arkham_pki::ca::CertAuthority::generate().unwrap();
+  arkham_pki::install_crypto_provider();
+  let ca = arkham_pki::CertAuthority::generate().unwrap();
   // No grants: both legs are relays, and substitution plays no part.
   let state = state_with(Vec::new(), &ca);
 
@@ -978,8 +978,8 @@ async fn ebpf_live_bypass_cidr_is_not_captured() {
 
   let _live = LIVE_LOCK.lock().await;
 
-  arkham_pki::ca::install_crypto_provider();
-  let ca = arkham_pki::ca::CertAuthority::generate().unwrap();
+  arkham_pki::install_crypto_provider();
+  let ca = arkham_pki::CertAuthority::generate().unwrap();
   // No grants: both legs are relays, and substitution plays no part.
   let state = state_with(Vec::new(), &ca);
 
@@ -1069,8 +1069,8 @@ async fn ebpf_live_local_address_reaches_listener_directly() {
 
   let _live = LIVE_LOCK.lock().await;
 
-  arkham_pki::ca::install_crypto_provider();
-  let ca = arkham_pki::ca::CertAuthority::generate().unwrap();
+  arkham_pki::install_crypto_provider();
+  let ca = arkham_pki::CertAuthority::generate().unwrap();
   // No grants: a captured dial would take the splice path to the override.
   let state = state_with(Vec::new(), &ca);
 
@@ -1161,8 +1161,8 @@ async fn ebpf_live_bypass_file_update_applies_without_restart() {
 
   let _live = LIVE_LOCK.lock().await;
 
-  arkham_pki::ca::install_crypto_provider();
-  let ca = arkham_pki::ca::CertAuthority::generate().unwrap();
+  arkham_pki::install_crypto_provider();
+  let ca = arkham_pki::CertAuthority::generate().unwrap();
   // No grants: both legs are relays, and substitution plays no part.
   let state = state_with(Vec::new(), &ca);
 

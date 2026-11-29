@@ -4,8 +4,8 @@
 
 use std::path::Path;
 
-use arkham_config::grants::{GuestTlsMode, RootCert};
-use arkham_transport::engine::Direction;
+use arkham_config::{GuestTlsMode, RootCert};
+use arkham_transport::Direction;
 use arkham_transport::{
   Conn, Error as TransportError, FlaggedScope, GuestStream, Settled, TlsCache, TlsHalves, open_flagged, relay_guarded,
 };

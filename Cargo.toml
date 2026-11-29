@@ -78,6 +78,7 @@ arkham-launch-plan = { path = "crates/arkham-launch-plan" }
 arkham-paths = { path = "crates/arkham-paths" }
 arkham-pki = { path = "crates/arkham-pki" }
 arkham-plugin = { path = "crates/arkham-plugin" }
+arkham-postgres = { path = "crates/arkham-postgres" }
 arkham-profiles = { path = "crates/arkham-profiles" }
 arkham-projection = { path = "crates/arkham-projection" }
 arkham-proxy = { path = "crates/arkham-proxy" }
@@ -195,6 +196,7 @@ arkham-config = { workspace = true }
 arkham-fnox = { workspace = true }
 arkham-launch-plan = { workspace = true }
 arkham-pki = { workspace = true }
+arkham-postgres = { workspace = true }
 arkham-proxy = { workspace = true }
 arkham-redis = { workspace = true }
 arkham-sandbox = { workspace = true }
@@ -218,12 +220,17 @@ arkham-ebpf = { workspace = true }
 
 [dev-dependencies]
 arkham-test-support = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+futures = { workspace = true }
+pgwire = { workspace = true, features = ["server-api-aws-lc-rs"] }
 redis = { workspace = true }
 rustls = { workspace = true }
 secrecy = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 test-context = { workspace = true }
+tokio-postgres = { workspace = true }
 tokio-rustls = { workspace = true }
 
 [lints]

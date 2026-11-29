@@ -64,7 +64,7 @@ impl MintStore {
     if let Some(pair) = self.pairs.get(value) {
       return Ok(pair.decoy.clone());
     }
-    let decoy = arkham_config::config::fake_for(value, pattern);
+    let decoy = arkham_config::fake_for(value, pattern);
     // A racing mint of the same value computes the same seed-stable decoy,
     // so last-writer-wins is idempotent, not a conflict.
     self.pairs.insert(

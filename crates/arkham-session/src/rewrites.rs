@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use arkham_config::config::{FileRewrite, RewriteFormat};
-use arkham_pki::ca::CertAuthority;
+use arkham_config::{FileRewrite, RewriteFormat};
+use arkham_pki::CertAuthority;
 use xpanda::Xpanda;
 
 use crate::error::Error;

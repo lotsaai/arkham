@@ -23,11 +23,11 @@ pub fn protected_config_paths(workspace: &Path, binds: &[Bind], ca_source: &Path
   if let Some(home) = dirs::home_dir() {
     candidates.push(home.join(".config/arkham"));
   }
-  candidates.extend(arkham_config::config::user_config_dirs().into_iter().map(|dir| dir.join("arkham")));
+  candidates.extend(arkham_config::user_config_dirs().into_iter().map(|dir| dir.join("arkham")));
   if let Some(path) = std::env::var_os("ARKHAM_CONFIG") {
     candidates.push(PathBuf::from(path));
   }
-  if let Some(path) = arkham_config::config::rules_dir() {
+  if let Some(path) = arkham_config::rules_dir() {
     candidates.push(path);
   }
 

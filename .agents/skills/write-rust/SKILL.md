@@ -26,7 +26,7 @@ New code?
 ├── Async or unbounded data? → §6 (Stream, no collect-before-sink, Send)
 ├── Validating input? → §7 (once, at the boundary that owns it)
 ├── New crate or module outgrowing its home? → §9 (single-responsibility crates, hakari at 2+)
-├── Done? → §10 (mise format, then mise run --force test)
+├── Done? → §10 (mise run verify)
 ```
 
 ## 1. Error boundaries
@@ -137,9 +137,4 @@ fn history(&self, session: &Session) -> impl Stream<Item = Result<Message>> + '_
 
 ## 10. Verification
 
-After changes, always run the repo's mise tasks (never bare toolchain commands when a wrapper exists):
-
-1. `mise format` (check, clippy `-D warnings`, rustfmt, sort — warnings deny the build; fix, never `allow`)
-2. If Rust changed: `mise run --force test` (full suite; never targeted tests)
-
-Read each step's output, not the wrapper's exit code: a green fix pass can mask report-pass findings `--fix` cannot resolve. `dbg!`/debug `println!` never land.
+After changes, run `mise run verify` (check, `--force test`, every `verify:*`). Never bare toolchain commands when a wrapper exists; never targeted tests. Warnings deny the build: fix, never `allow`. `mise run format` only auto-fixes what `check` flags. `dbg!`/debug `println!` never land.

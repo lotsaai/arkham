@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use arkham_config::config::RuleCfg;
-use arkham_config::registry::Registry;
+use arkham_config::Registry;
+use arkham_config::RuleCfg;
 use arkham_fnox::{FNOX_ENV, FnoxSource, selected_envs};
 use arkham_tool_config::Decoy;
 
@@ -261,7 +261,7 @@ mod tests {
     vec![
       Decoy {
         env: "GITHUB_TOKEN".into(),
-        value: arkham_config::config::fake_for("GITHUB_TOKEN", None),
+        value: arkham_config::fake_for("GITHUB_TOKEN", None),
       },
       Decoy {
         env: "ANTHROPIC_API_KEY".into(),
@@ -361,9 +361,9 @@ mod tests {
 
   #[test]
   fn generated_decoys_follow_the_rule_pattern() {
-    let registry = arkham_config::registry::Registry::load(None).unwrap();
+    let registry = arkham_config::Registry::load(None).unwrap();
     let default = registry.decoy("ANTHROPIC_API_KEY", None);
-    let rule: arkham_config::config::RuleCfg =
+    let rule: arkham_config::RuleCfg =
       toml_edit::de::from_str("env = \"ANTHROPIC_API_KEY\"\npattern = \"sk-ant-api03-{hex:8}\"\n").unwrap();
     let rules = BTreeMap::from([("anthropic".to_string(), rule)]);
 

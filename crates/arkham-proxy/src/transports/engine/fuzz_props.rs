@@ -19,7 +19,7 @@ use proptest::prelude::*;
 
 use std::io::Cursor;
 
-use arkham_config::grants::{Credential, Grant, GuestTlsMode, Scheme, SmtpLeg, SmtpScope};
+use arkham_config::{Credential, Grant, GuestTlsMode, Scheme, SmtpLeg, SmtpScope};
 use base64::Engine as _;
 use secrecy::SecretString;
 
@@ -29,8 +29,8 @@ use super::super::amqp::machine::MAX_CREDENTIAL_FRAME;
 use super::harness::{CutPend, block_on, run_split, run_split_h2, run_split_parts};
 use super::{Amqp, Http, Ldap};
 use crate::transports::http::h2::{H2, H2_PREFACE};
-use arkham_transport::engine::{Direction, Raw, Rewritten, Wire};
 use arkham_transport::hello_sni;
+use arkham_transport::{Direction, Raw, Rewritten, Wire};
 
 /// Needle decoy (request-direction needle) and its real value.
 const FAKE: &str = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -434,17 +434,17 @@ proptest! {
   /// cleanly, and a valid entry round-trips through matching.
   #[test]
   fn prop_grant_parse_no_panic(s in ".*") {
-    if let Ok(scope) = s.parse::<arkham_config::grants::EndpointScope>() {
+    if let Ok(scope) = s.parse::<arkham_config::EndpointScope>() {
       let host = match &scope.host {
-        arkham_config::grants::HostPat::Any => "anything.example".to_string(),
-        arkham_config::grants::HostPat::Wildcard(pattern) => {
+        arkham_config::HostPat::Any => "anything.example".to_string(),
+        arkham_config::HostPat::Wildcard(pattern) => {
           let suffix = pattern.strip_prefix("*.").unwrap_or(pattern);
           format!("sub.{suffix}")
         }
-        arkham_config::grants::HostPat::Exact(host) => host.clone(),
+        arkham_config::HostPat::Exact(host) => host.clone(),
       };
       assert!(
-        arkham_config::grants::uri_match(
+        arkham_config::uri_match(
           std::slice::from_ref(&scope),
           scope.scheme,
           &host,
@@ -930,7 +930,7 @@ fn ldap_grants() -> Vec<Grant> {
   let user = LDAP_DN.replace('=', "%3D").replace(' ', "%20").replace(',', "%2C");
   let fake = format!("ldap://{user}:{LDAP_FAKE}@ldap:389");
   let real = format!("ldap://{user}:{LDAP_REAL}@ldap:389");
-  let scope = arkham_config::grants::LdapScope::from_strings(&fake, &real).expect("ldap scope");
+  let scope = arkham_config::LdapScope::from_strings(&fake, &real).expect("ldap scope");
   vec![Grant::Ldap {
     credential: Credential {
       label: "ldap".into(),
@@ -1190,7 +1190,7 @@ enum AmqpLeg {
 
 fn amqp_leg(leg: AmqpLeg) -> Amqp {
   let real_scheme = if matches!(leg, AmqpLeg::DownClear) { "amqp" } else { "amqps" };
-  let scope = arkham_config::grants::AmqpScope::from_strings(
+  let scope = arkham_config::AmqpScope::from_strings(
     &format!("amqp://agent:{AMQP_FAKE}@mq:5672"),
     &format!("{real_scheme}://svc:{AMQP_REAL}@mq:5672"),
   )

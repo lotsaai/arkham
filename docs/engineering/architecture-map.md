@@ -8,7 +8,8 @@ Maps the code as it is on `main`. Locations are file paths and symbol names, not
 |---|---|---|
 | `arkham` (bin, `src/`) | CLI with `serve`, `fake`, `schemes`, `ca`, `rules`, `config`, `registry`, `agent`, `daemon`. No subcommand means `serve`. | `Command` and `serve` in `main.rs`; `with_capture` in `main.rs`; `host::run`, `accept_loop`, `one_client` in `host.rs`; `daemon::systemd` |
 | `arkham-proxy` | MITM core: ingress, protocol pick, TLS legs, substitution. Protocol verticals that have not moved to their own crate live here. It depends on `arkham-transport` and never on a protocol crate. | `ProxyState`, `serve`, `bind_explicit`, `serve_connect_stream`, `serve_transparent_stream`, `serve_captured_stream` (`lib.rs`); `bind_handoff`, `serve_handoff` (`handoff.rs`); `Projects` (`projects.rs`); `Snapshot` (`snapshot.rs`) |
-| `arkham-transport` | Protocol-blind layer shared by the proxy and the protocol crates: contract, TLS legs, dial, relay, needle engine, mint guard | `Protocol`, `Route`, `Conn` (`protocol.rs`); `TlsHalves`, `TlsCache`, `within` (`halves.rs`); `open_flagged`, `FlaggedScope`, `Settled`, `relay_settled!` (`legs.rs`); `relay_guarded`, `relay_stop` (`relay.rs`); `dial_marked`, `guest_tls_opening`, `Prefixed` (`connection.rs`); `MintBucket`, `MintStore` (`mint.rs`); `engine/` |
+| `arkham-transport` | Protocol-blind layer shared by the proxy and the protocol crates: contract, TLS legs, dial, relay, needle engine, mint guard. Every module is private; the crate root re-exports the public items. | `Protocol`, `Route`, `Conn` (`protocol.rs`); `TlsHalves`, `TlsCache`, `within` (`halves.rs`); `open_flagged`, `FlaggedScope`, `Settled`, `relay_settled!` (`legs.rs`); `relay_guarded`, `relay_stop` (`relay.rs`); `dial_marked`, `guest_tls_opening`, `Prefixed` (`connection.rs`); `MintBucket`, `MintStore` (`mint.rs`); `Wire`, `Raw`, `CredentialPair`, `Direction`, `Hit`, `Rewritten` (`engine/`) |
+| `arkham-postgres` | Postgres protocol crate: libpq connection-string config, pgwire greeting and SCRAM swap, transport. It depends on `arkham-transport` and never on `arkham-proxy`. | `Postgres` (`lib.rs`); `PostgresScope`, `PostgresUrl` (`config.rs`) |
 | `arkham-redis` | Redis protocol crate: connection-string config, RESP swap, transport. It depends on `arkham-transport` and never on `arkham-proxy`. | `Redis` (`lib.rs`); `RedisScope` (`config.rs`) |
 | `arkham-config` | Config overlay, rule schema, grants, registry, decoys, OAuth flows | `AppConfig`, `RuleCfg`, `fake_for` (`config.rs`); `Grant`, `resolve`, `uri_match` (`grants/resolve.rs`); `Scheme`, `HostPat`, `EndpointScope` (`grants/scope.rs`); `Registry`, `OAuthFlow` (`registry.rs`); `Cli`, `ProxyBackend` (`cli.rs`) |
 | `arkham-fnox` | Resolves real values from fnox | `FnoxSource`, `resolve`, `export_provider_env` |
@@ -30,16 +31,18 @@ Maps the code as it is on `main`. Locations are file paths and symbol names, not
 | `arkham-ebpf-programs` | Kernel-side programs, bpf target only | `connect4` / `connect6` hooks and map ABI |
 | `arkham-test-support` | Test-only env isolation | `IsolatedHome` |
 
-A protocol crate (`arkham-redis`) holds its whole protocol. The other protocols are still spread across `proxy/transports/<p>/`, `grants/<p>.rs`, and for some protocols an `arkham-tool-*` adapter.
+A protocol crate (`arkham-postgres`, `arkham-redis`) holds its whole protocol. The other protocols are still spread across `proxy/transports/<p>/`, `grants/<p>.rs`, and for some protocols an `arkham-tool-*` adapter.
 
 The crate graph has one shared layer and no edge between the proxy and a protocol crate:
 
 ```mermaid
 flowchart TD
   BIN["arkham (face)"] --> PROXY[arkham-proxy]
+  BIN --> POSTGRES[arkham-postgres]
   BIN --> REDIS[arkham-redis]
   BIN --> TRANSPORT[arkham-transport]
   PROXY --> TRANSPORT
+  POSTGRES --> TRANSPORT
   REDIS --> TRANSPORT
   TRANSPORT --> CONFIG[arkham-config]
   TRANSPORT --> PKI[arkham-pki]
@@ -123,9 +126,9 @@ flowchart TD
 
 ### 2e. Grants: `arkham-config/src/grants/`
 
-- `scope.rs`: `HostPat` (`Exact`, `Wildcard`, `Any`), `Scheme` (12 variants; `arkham schemes` prints them plus the schemes protocol crates claim), `Credential`, `GuestTlsMode`, `EndpointScope` and its `FromStr`, `SshScope`, `RootCert`.
-- `resolve.rs`: `Grant` (`Token`, `Postgres`, `Smtp`, `Ldap`, `Nats`, `Amqp`, `Ssh`); `Grant::matches`, `endpoint`, and one lookup per protocol; `uri_match`; `resolve` into `ResolvedConfig`; `GrantCollector` with `connection_string`, `claimed_connection`, `ssh`, `token`; `ConnectionRule`; `decoy_for_rule` (equal length for `tcp://`).
-- `<p>.rs` for postgres, smtp, ldap, nats, amqp: leg and scope types, `from_strings`, `matches`, `grant`.
+- `scope.rs`: `HostPat` (`Exact`, `Wildcard`, `Any`), `Scheme` (11 variants; `arkham schemes` prints them plus the schemes protocol crates claim), `Credential`, `GuestTlsMode`, `EndpointScope` and its `FromStr`, `SshScope`, `RootCert`.
+- `resolve.rs`: `Grant` (`Token`, `Smtp`, `Ldap`, `Nats`, `Amqp`, `Ssh`); `Grant::matches`, `endpoint`, and one lookup per protocol; `uri_match`; `resolve` into `ResolvedConfig`; `GrantCollector` with `connection_string`, `claimed_connection`, `ssh`, `token`; `ConnectionRule`; `decoy_for_rule` (equal length for `tcp://`).
+- `<p>.rs` for smtp, ldap, nats, amqp: leg and scope types, `from_strings`, `matches`, `grant`.
 - `RuleCfg::value_scheme` in `config.rs` routes connection-string values to `GrantCollector::connection_string`. `RuleCfg::claimed_scheme` routes the schemes protocol crates claim to `ConnectionRule`, unparsed; fnox reads the same split through `RuleCfg::is_connection_string`.
 - `mod.rs` is module declarations and re-exports only.
 
@@ -155,7 +158,7 @@ Each `arkham-tool-*` crate exposes one `adapt` returning `RewriteAdapted` (talos
 | `Conn<'a>` | `{ host, initial, budget, mint, fwmark, tls }`: what a route reads of one guest stream. The proxy builds it from `CandidateParams::conn`; `open_flagged` and the protocol crate's TLS legs read it. |
 | `Snapshot` | Resolved config plus its routes, built in `ProxyState::new` and `register_project` (`proxy/snapshot.rs`) |
 
-The face lists the crates in `PROTOCOLS` (`src/main.rs`) and passes their schemes to `arkham_fnox::resolve`, `arkham_config::resolve`, and `prepare_session`, which classify a rule by them. `expect` checks the routes at Redis's old place, after postgres, so the tie-break order holds. The end-to-end tests that drive a protocol crate through the proxy live in the face (`src/redis_e2e.rs`), the one crate that sees both.
+The face lists the crates in `PROTOCOLS` (`src/main.rs`) and passes their schemes to `arkham_fnox::resolve`, `arkham_config::resolve`, and `prepare_session`, which classify a rule by them. `expect` checks the routes first, in rule order, then the proxy's own protocol lookups. The end-to-end tests that drive a protocol crate through the proxy live in the face (`src/postgres_e2e.rs`, `src/redis_e2e.rs`), the one crate that sees both.
 
 ## 3. Per protocol
 
@@ -165,7 +168,7 @@ The face lists the crates in `PROTOCOLS` (`src/main.rs`) and passes their scheme
 | https | `http/transport.rs`, `http/machine.rs`, `http/h2.rs` | rama/boring, §2c | Mint and plugins |
 | tcp | `tcp/` | `TcpTransport` → `Raw` → `relay_guarded` | Reference implementation |
 | ssh | `ssh/transport.rs`, `ssh/legs.rs` | russh on both legs | No `TlsHalves`, no engine. Own `DashMap` key cache. |
-| postgres | `postgres/` (`transport.rs`, `machine.rs`, `auth.rs`) | Own opening: `read_guest_opening`, `request_upstream_tls`, `auth::settle` | ALPN `postgresql`; `client_builder` uses `EgressCertVerifier` for libpq sslmodes |
+| postgres | `crates/arkham-postgres` | `Route::serve` → `read_guest_opening`, `request_upstream_tls` → `settle` → `auth::settle` → `relay_guarded` | Own crate. ALPN `postgresql`; `client_builder` uses `EgressCertVerifier` for libpq sslmodes |
 | redis | `crates/arkham-redis` | `Route::serve` → `open_flagged` → `settle` → `relay_guarded` | Own crate |
 | smtp | `smtp/` (`session.rs`) | `open_flagged` → `session::run` | STARTTLS inside the session; `Raw::length_changing` for replies |
 | ldap | `ldap/` | `open_flagged` → `relay_stop` → StartTLS | |
@@ -176,7 +179,7 @@ The face lists the crates in `PROTOCOLS` (`src/main.rs`) and passes their scheme
 
 ### Duplication
 
-Each `grants/<p>.rs` (smtp, ldap, amqp, postgres) and `arkham-redis/src/config.rs` defines its own leg and scope struct with the same host, port, password, TLS flag, cert and `guest_tls` fields. No shared type exists.
+Each `grants/<p>.rs` (smtp, ldap, amqp), `arkham-postgres/src/config.rs`, and `arkham-redis/src/config.rs` defines its own leg and scope struct with the same host, port, password, TLS flag, cert and `guest_tls` fields. No shared type exists.
 
 ### Protocol knowledge in shared files
 
@@ -207,12 +210,12 @@ flowchart LR
   E -->|Raw| TCP[TcpTransport]
   E -->|Tls| HTTPS[HttpsTransport]
   E -->|Plain| HTTP[HttpTransport]
-  E -->|"Postgres, Smtp,<br/>Ldap, Nats, Amqp"| P["protocol Transport"]
+  E -->|"Smtp, Ldap,<br/>Nats, Amqp"| P["protocol Transport"]
   E -->|Route| R["protocol crate Route"]
   E -->|Ssh| SSH[SshTransport]
 ```
 
-`expect` checks the protocol lookups first (postgres, protocol-crate routes, smtp, ldap, nats, amqp, ssh), then https, http and tcp endpoints, and otherwise splices. CONNECT with no grant is spliced in `dispatch` before `serve_connect_stream`. `serve_captured_stream` selects the session's snapshot with `Projects::snapshot_for(cgroup)`; cgroup 0 or an unknown id uses the process-level snapshot.
+`expect` checks the protocol lookups first (protocol-crate routes, smtp, ldap, nats, amqp, ssh), then https, http and tcp endpoints, and otherwise splices. CONNECT with no grant is spliced in `dispatch` before `serve_connect_stream`. `serve_captured_stream` selects the session's snapshot with `Projects::snapshot_for(cgroup)`; cgroup 0 or an unknown id uses the process-level snapshot.
 
 A granted HTTPS request captured by eBPF:
 

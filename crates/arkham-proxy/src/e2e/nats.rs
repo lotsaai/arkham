@@ -4,13 +4,13 @@
 
 use std::path::PathBuf;
 
-use arkham_config::grants::NatsSeed;
+use arkham_config::NatsSeed;
 use base64::Engine as _;
 
 use futures::StreamExt;
 
 use super::fixture::*;
-use crate::transports::nats::fixtures::{mint_user, nats_grants};
+use crate::transports::{mint_user, nats_grants};
 
 const FAKE: &str = "arkham_fake_nats_pass"; // betterleaks:allow
 const VALUE: &str = "arkham_real_nats_pass_01"; // betterleaks:allow
@@ -492,8 +492,8 @@ async fn nats_mtls_plaintext_guest_swaps_the_password() {
   let real = format!("tls://agent:{VALUE}@localhost:{port}?sslrootcert={root}");
   let grants = resolve_mtls_grants("NATS_URL", &fake, &real).expect("nats mtls on a cleartext fake still loads");
   let scope = grants.first().and_then(|grant| grant.nats(None, port)).expect("scope");
-  assert_eq!(scope.guest_tls, arkham_config::grants::GuestTlsMode::Mtls);
-  assert!(matches!(scope.upstream_tls, arkham_config::grants::NatsUpstream::Tls { .. }));
+  assert_eq!(scope.guest_tls, arkham_config::GuestTlsMode::Mtls);
+  assert!(matches!(scope.upstream_tls, arkham_config::NatsUpstream::Tls { .. }));
   let state = test_state_with(grants, &stub.ca);
   let snapshot = state.snapshot();
   let NatsStub { listener, acceptor, .. } = stub;

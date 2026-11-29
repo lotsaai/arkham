@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use arkham_config::config::workspace_root;
+use arkham_config::workspace_root;
 use arkham_launch_plan::PRIVATE_SESSION_ROOT;
 use arkham_paths::canonicalize_dir;
 

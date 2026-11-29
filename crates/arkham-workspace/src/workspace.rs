@@ -4,9 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use arkham_config::cli::Cli;
-use arkham_config::config::{AppConfig, load, project_config_file, project_config_write_path, project_rules_dir, rules_dir};
-use arkham_config::registry::Registry;
+use arkham_config::Cli;
+use arkham_config::Registry;
+use arkham_config::{AppConfig, load, project_config_file, project_config_write_path, project_rules_dir, rules_dir};
 use arkham_paths::slug;
 
 use crate::Result;
@@ -46,7 +46,7 @@ impl Workspace {
   /// beside it.
   #[must_use]
   pub fn state_dir(&self) -> PathBuf {
-    arkham_config::config::user_state_dir()
+    arkham_config::user_state_dir()
       .unwrap_or_else(|| PathBuf::from("."))
       .join("arkham")
       .join("ws")

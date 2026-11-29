@@ -126,7 +126,7 @@ dependencies = [
  "console",
  "cookie-factory",
  "ctr 0.10.1",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "hpke",
@@ -180,6 +180,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -391,6 +392,7 @@ dependencies = [
  "arkham-fnox",
  "arkham-launch-plan",
  "arkham-pki",
+ "arkham-postgres",
  "arkham-proxy",
  "arkham-redis",
  "arkham-sandbox",
@@ -399,12 +401,16 @@ dependencies = [
  "arkham-test-support",
  "arkham-transport",
  "arkham-workspace",
+ "async-trait",
+ "base64 0.23.1",
  "clap",
  "confique",
  "dirs 7.0.0",
  "eyre",
+ "futures",
  "libc",
  "mimalloc",
+ "pgwire",
  "redis",
  "rustix",
  "rustls 0.23.46",
@@ -413,6 +419,7 @@ dependencies = [
  "tempfile",
  "test-context",
  "tokio",
+ "tokio-postgres",
  "tokio-rustls 0.26.6",
  "tracing",
  "tracing-subscriber",
@@ -566,6 +573,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkham-postgres"
+version = "0.3.41"
+dependencies = [
+ "arkham-config",
+ "arkham-pki",
+ "arkham-transport",
+ "base64 0.23.1",
+ "bytes",
+ "percent-encoding",
+ "pgwire",
+ "rustls 0.23.46",
+ "secrecy",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "arkham-profiles"
 version = "0.3.41"
 dependencies = [
@@ -604,7 +630,6 @@ dependencies = [
  "arkham-transport",
  "async-compat",
  "async-nats",
- "async-trait",
  "atoi",
  "base64 0.23.1",
  "bytes",
@@ -623,7 +648,6 @@ dependencies = [
  "lettre",
  "memchr",
  "nkeys",
- "pgwire",
  "pretty_assertions",
  "proptest",
  "rama",
@@ -639,7 +663,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-postgres",
  "tokio-rustls 0.26.6",
  "tracing",
  "url",
@@ -2997,9 +3020,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -3461,7 +3484,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519 3.0.0",
  "rand_core 0.10.1",
  "serde",
@@ -8999,7 +9022,7 @@ dependencies = [
  "cipher 0.5.2",
  "crypto-bigint",
  "ctr 0.10.1",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "data-encoding",
  "delegate",
  "der 0.8.3",
@@ -10350,7 +10373,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -12456,7 +12479,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "rand_core 0.10.1",
  "zeroize",
 ]

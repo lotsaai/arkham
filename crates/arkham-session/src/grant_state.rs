@@ -85,7 +85,7 @@ pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_pki::ca::CertAuthority;
+  use arkham_pki::CertAuthority;
 
   #[test]
   fn write_state_prunes_stale_kube_and_talos_blobs() {
@@ -137,7 +137,7 @@ mod tests {
 
   #[tokio::test]
   async fn state_writes_and_stale_ones_prune() {
-    use arkham_tool_config::context::{ContextRef, identities};
+    use arkham_tool_config::{ContextRef, identities};
     use arkham_tool_kube::USER_TAG;
     let source = Path::new("/home/ivan/.kube/k3s.yaml");
     let doc = crate::test_support::KUBE_DOC

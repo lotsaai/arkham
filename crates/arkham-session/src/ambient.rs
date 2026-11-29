@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use crate::error::Error;
 use crate::guest_ca::load_guest_ca;
 use crate::rewrites::{RewriteCollector, RewriteOutputs};
-use arkham_config::config::FileRewrite;
-use arkham_config::config::user_config_dirs;
-use arkham_config::registry::Registry;
+use arkham_config::FileRewrite;
+use arkham_config::Registry;
+use arkham_config::user_config_dirs;
 use arkham_paths::expand;
-use arkham_pki::ca::CertAuthority;
+use arkham_pki::CertAuthority;
 use arkham_tool_config::Decoy;
 use arkham_tool_git as git;
 use arkham_tool_jj as jj;
@@ -325,8 +325,8 @@ fn env_source(env_name: &str, default: &str, host_home: &Path) -> PathBuf {
 mod tests {
   use super::*;
   use crate::test_support::*;
-  use arkham_config::grants::NatsSeed;
-  use arkham_pki::ssh::SshKey;
+  use arkham_config::NatsSeed;
+  use arkham_pki::SshKey;
   use arkham_workspace::*;
   use base64::Engine as _;
   use secrecy::SecretString;

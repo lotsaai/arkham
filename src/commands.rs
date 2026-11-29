@@ -10,12 +10,12 @@ use std::path::PathBuf;
 
 use crate::{ca_path, claimed_schemes, generation_registry, serve};
 use arkham_config::ExposeSecret;
-use arkham_config::cli::{Cli, CliCommand, ProxyBackend};
-use arkham_config::config::{AppConfig, ProxyCfg, cwd_project_rules_dir, load, reference_samples, validate_pattern};
-use arkham_config::grants::{EndpointScope, Scheme, decoy_for_rule};
-use arkham_config::import::{flow_from_oidc, flows_from_openapi, to_toml_fragment};
+use arkham_config::{AppConfig, ProxyCfg, cwd_project_rules_dir, load, reference_samples, validate_pattern};
+use arkham_config::{Cli, CliCommand, ProxyBackend};
+use arkham_config::{EndpointScope, Scheme, decoy_for_rule};
+use arkham_config::{flow_from_oidc, flows_from_openapi, to_toml_fragment};
 use arkham_fnox::{FnoxSource, resolve};
-use arkham_pki::ca::load_or_generate;
+use arkham_pki::load_or_generate;
 use arkham_workspace::rules_command;
 use clap::{Args, Subcommand};
 use confique::Config;

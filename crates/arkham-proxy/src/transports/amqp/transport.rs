@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use arkham_config::grants::{AmqpScope, GuestTlsMode, RootCert};
-use arkham_transport::engine::Direction;
+use arkham_config::{AmqpScope, GuestTlsMode, RootCert};
+use arkham_transport::Direction;
 use arkham_transport::{TlsCache, TlsHalves, matched_host, open_flagged, relay_guarded, relay_settled};
 
 use super::super::PairCtx;
@@ -13,7 +13,7 @@ use crate::Error;
 use crate::transports::engine::Amqp;
 
 #[derive(Debug, Clone)]
-pub(crate) struct AmqpTransport {
+pub struct AmqpTransport {
   tls: TlsCache,
 }
 

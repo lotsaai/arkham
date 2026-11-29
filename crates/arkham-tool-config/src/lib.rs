@@ -1,9 +1,13 @@
 //! Shared types and helpers for tool configuration adaptation.
 
-pub mod context;
+mod context;
 
-use arkham_config::config::{HostSshCfg, HostTlsCfg, IfMissing, RewriteFormat};
-use arkham_config::grants::GuestTlsMode;
+pub use context::{
+  AmbiguousContexts, ContextCollision, ContextIdentity, ContextRef, NameFault, PathFault, Presented, identities, require_distinct,
+};
+
+use arkham_config::GuestTlsMode;
+use arkham_config::{HostSshCfg, HostTlsCfg, IfMissing, RewriteFormat};
 use arkham_paths::slug;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Serialize;
@@ -11,8 +15,6 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-
-use context::{AmbiguousContexts, ContextCollision, NameFault, PathFault};
 
 /// Tool configuration adaptation failure.
 #[derive(Debug, thiserror::Error)]

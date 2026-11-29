@@ -14,7 +14,7 @@ fn localhost_tcp_grant(port: u16, fake: &str, value: &str) -> Vec<Grant> {
       client_cert: None,
       client_key: None,
       root_cert: None,
-      guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+      guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
     oauth2: None,

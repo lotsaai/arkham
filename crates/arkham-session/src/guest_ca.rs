@@ -1,6 +1,6 @@
 use crate::Error;
-use arkham_config::config::config_dir;
-use arkham_pki::ca::{CertAuthority, load_or_generate};
+use arkham_config::config_dir;
+use arkham_pki::{CertAuthority, load_or_generate};
 
 /// Load the guest CA from the arkham config directory, generating it when absent.
 ///

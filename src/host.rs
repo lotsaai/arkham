@@ -7,11 +7,11 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use arkham_config::config::ProxyCfg;
-use arkham_config::grants::ResolvedConfig;
+use arkham_config::ProxyCfg;
+use arkham_config::ResolvedConfig;
 use arkham_config::require_loopback_listen;
 use arkham_launch_plan::{LaunchPlan, PRIVATE_SESSION_ROOT};
-use arkham_pki::ca::{CertAuthority, load_or_generate};
+use arkham_pki::{CertAuthority, load_or_generate};
 use arkham_proxy::{ProxyState, bind_explicit, serve};
 use arkham_sandbox::{cgroup_is_confined, host_cgroup, peer_uid_allowed, read_cgroup, read_starttime, release_session, session_cgroup};
 use arkham_session::{CaPaths, prepare_session};
@@ -278,9 +278,9 @@ mod tests {
   use std::os::unix::net::UnixStream as StdUnixStream;
   use std::sync::{Mutex, PoisonError};
 
-  use arkham_config::config::ProxyCfg;
-  use arkham_config::grants::ResolvedConfig;
-  use arkham_pki::ca::CertAuthority;
+  use arkham_config::ProxyCfg;
+  use arkham_config::ResolvedConfig;
+  use arkham_pki::CertAuthority;
   use arkham_proxy::ProxyState;
   use tokio::io::AsyncWriteExt as _;
   use tokio::net::UnixStream;

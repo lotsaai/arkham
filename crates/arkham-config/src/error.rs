@@ -105,14 +105,6 @@ pub enum Error {
     /// Rule label.
     label: String,
   },
-  /// A postgres connection string does not parse.
-  #[error("rule `{label}`: {detail}")]
-  PostgresScope {
-    /// Rule label.
-    label: String,
-    /// Parse failure.
-    detail: String,
-  },
   /// An LDAP connection string does not parse.
   #[error("rule `{label}`: {source}")]
   LdapScope {
@@ -148,12 +140,6 @@ pub enum Error {
     key: String,
     /// Rule env name.
     env: String,
-  },
-  /// A postgres rule states its identity outside the libpq URL.
-  #[error("rule `{label}`: postgres states the upstream identity in its libpq URL (`sslcert`/`sslkey`), never in the rule table")]
-  PostgresIdentity {
-    /// Rule label.
-    label: String,
   },
   /// A `tls` entry carries only half of the client pair.
   #[error("rule `{label}`: entry `{entry}`: client_cert and client_key come together")]
@@ -416,12 +402,6 @@ pub enum Error {
     name: String,
     /// Missing parent.
     parent: String,
-  },
-  /// A postgres rule states its upstream trust outside the libpq URL.
-  #[error("rule `{label}`: postgres states upstream trust in its libpq URL (`sslrootcert`), never in the rule table")]
-  PostgresTrust {
-    /// Rule label.
-    label: String,
   },
   /// An SMTP connection string does not parse.
   #[error("rule `{label}`: {source}")]

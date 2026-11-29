@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use arkham_config::config::SHARED_PROFILE;
-use arkham_config::config::{ToolCfg, profile_chain, valid_profile};
+use arkham_config::SHARED_PROFILE;
+use arkham_config::{ToolCfg, profile_chain, valid_profile};
 
 use arkham_paths::Mount;
 

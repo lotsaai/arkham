@@ -146,6 +146,20 @@ pub struct CredentialPair {
   pub label: String,
 }
 
+impl CredentialPair {
+  /// The pair for a machine that rewrites a chunk in place. `None` when a
+  /// side is empty or the lengths differ: another length would shift the
+  /// length-prefixed frame around it.
+  #[must_use]
+  pub fn equal_length(needle: &str, replacement: &str, label: &str) -> Option<Self> {
+    (!needle.is_empty() && needle.len() == replacement.len()).then(|| Self {
+      needle: needle.as_bytes().to_vec(),
+      replacement: replacement.as_bytes().to_vec(),
+      label: label.to_string(),
+    })
+  }
+}
+
 impl fmt::Debug for CredentialPair {
   /// The label only: both sides are secret material.
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

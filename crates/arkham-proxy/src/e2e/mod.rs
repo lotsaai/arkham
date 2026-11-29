@@ -9,6 +9,5 @@ mod https;
 mod ldap;
 mod nats;
 mod plugin;
-mod postgres;
 mod smtp;
 mod tcp;

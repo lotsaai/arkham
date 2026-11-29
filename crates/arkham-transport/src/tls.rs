@@ -12,9 +12,9 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::{RootCertStore, ServerConfig};
 
-use arkham_config::grants::RootCert;
-use arkham_pki::ca::CertAuthority;
-use arkham_pki::ca::generate_domain_pair;
+use arkham_config::RootCert;
+use arkham_pki::CertAuthority;
+use arkham_pki::generate_domain_pair;
 
 use crate::{Error, Result};
 

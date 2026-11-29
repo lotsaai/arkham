@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use arkham_config::config::fake_for;
+use arkham_config::fake_for;
 use sha2::{Digest as _, Sha256};
 
 use crate::{Error, Result};
@@ -308,7 +308,7 @@ mod tests {
   use std::os::unix::ffi::OsStrExt;
   use std::path::{Path, PathBuf};
 
-  use arkham_config::config::fake_for;
+  use arkham_config::fake_for;
   use pretty_assertions::assert_eq;
 
   use super::{ContextIdentity, ContextRef, NameFault, PathFault, Presented, ensure_distinct, identities, require_distinct};

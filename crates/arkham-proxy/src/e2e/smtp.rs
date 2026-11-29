@@ -21,7 +21,7 @@ const VALUE: &str = "real-smtp-pass"; // betterleaks:allow
 const USER: &str = "agent@demo.test";
 
 fn smtp_grant(fake: &str, real: &str) -> Grant {
-  let scope = arkham_config::grants::SmtpScope::from_strings(fake, real).unwrap();
+  let scope = arkham_config::SmtpScope::from_strings(fake, real).unwrap();
   Grant::Smtp {
     credential: Credential {
       label: "smtp".into(),
@@ -77,7 +77,7 @@ fn assert_leaf_names_localhost(der: &[u8]) {
 /// `Identity::from_pem` on the rustls backend keeps the certificate argument
 /// as raw bytes and parses only the key as PEM. Callers pass the leaf DER.
 fn client_identity(ca: &CertAuthority) -> Identity {
-  let (chain, key) = arkham_pki::ca::generate_client_pair(ca, "guest").unwrap();
+  let (chain, key) = arkham_pki::generate_client_pair(ca, "guest").unwrap();
   let leaf = chain.first().unwrap();
   Identity::from_pem(leaf.as_ref(), key.to_pem().as_bytes()).unwrap()
 }
@@ -623,7 +623,7 @@ fn smtp_mtls_on_a_cleartext_fake_loads() {
   let real = format!("smtps://agent%40demo.test:{VALUE}@localhost:465");
   let grants = resolve_mtls_grants("SMTP_URL", &fake, &real).expect("mtls on an smtp fake loads");
   let scope = grants.first().and_then(|grant| grant.smtp(None, 587)).expect("scope");
-  assert_eq!(scope.guest_tls, arkham_config::grants::GuestTlsMode::Mtls);
+  assert_eq!(scope.guest_tls, arkham_config::GuestTlsMode::Mtls);
   assert!(!scope.is_downstream_tls);
 }
 

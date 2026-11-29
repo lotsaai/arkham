@@ -1,4 +1,4 @@
-use arkham_config::grants::{AmqpScope, LdapScope, SmtpScope};
+use arkham_config::{AmqpScope, LdapScope, SmtpScope};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -22,8 +22,8 @@ pub struct FlaggedOpen<G> {
   pub server_name: Option<String>,
   /// Dialed upstream.
   pub upstream: TcpStream,
-  /// Whether the upstream leg is TLS. [`open_flagged`] copies the scope flag.
-  /// Postgres stores the negotiated result instead.
+  /// Whether the upstream leg is TLS. [`open_flagged`] copies the scope flag;
+  /// a protocol that negotiates the upgrade stores the negotiated result.
   pub upstream_tls: bool,
 }
 

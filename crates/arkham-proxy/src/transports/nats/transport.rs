@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use arkham_config::grants::{Grant, GuestTlsMode, NatsScope, NatsTlsOrder, NatsTrust, NatsUpstream, RootCert};
+use arkham_config::{Grant, GuestTlsMode, NatsScope, NatsTlsOrder, NatsTrust, NatsUpstream, RootCert};
 
-use arkham_transport::engine::{Rewritten, Wire};
 use arkham_transport::{
   Error as TransportError, MintBucket, Prefixed, TLS_RECORD_HANDSHAKE, TlsCache, TlsHalves, dial_marked, guest_tls_opening, log_hits,
   relay_guarded, within,
 };
+use arkham_transport::{Rewritten, Wire};
 
 use super::super::{ServeStream, Transport};
 use super::machine::Nats;
@@ -22,7 +22,7 @@ const OPENING_READ: usize = 4096;
 
 /// NATS transport.
 #[derive(Debug, Clone)]
-pub(crate) struct NatsTransport {
+pub struct NatsTransport {
   tls: TlsCache,
 }
 
@@ -326,8 +326,8 @@ mod tests {
   use std::task::{Context, Poll};
   use std::time::Duration;
 
-  use arkham_config::grants::{GuestTlsMode, NatsSeed};
-  use arkham_pki::ca::CertAuthority;
+  use arkham_config::{GuestTlsMode, NatsSeed};
+  use arkham_pki::CertAuthority;
   use base64::Engine as _;
   use pretty_assertions::assert_eq;
   use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
@@ -339,7 +339,7 @@ mod tests {
   use super::super::machine::Nats;
   use super::server_info;
   use arkham_transport::MintBucket;
-  use arkham_transport::engine::{Rewritten, Wire};
+  use arkham_transport::{Rewritten, Wire};
 
   #[tokio::test]
   async fn mtls_plaintext_guest_forwards_the_real_password() {

@@ -10,7 +10,7 @@ mod transport;
 #[cfg(test)]
 mod fixture;
 
-use arkham_config::grants::{ConnectionRule, downstream_covers};
+use arkham_config::{ConnectionRule, downstream_covers};
 use arkham_transport::{BoxFuture, Conn, Error as TransportError, GuestStream, Protocol, Route, RuleError};
 
 use config::RedisRoute;

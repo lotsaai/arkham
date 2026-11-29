@@ -16,7 +16,7 @@ use crate::{Error, Result};
 /// FIFO order is the contract: replies and framing facts queued before a
 /// terminal message are applied before it is honored.
 enum ToResponse {
-  /// Guest-bound protocol reply (Postgres negotiation refusals).
+  /// Guest-bound protocol reply (a negotiation refusal the machine owes the guest).
   Reply(Vec<u8>),
   /// Framing fact from the request machine.
   PeerNote(PeerFact),

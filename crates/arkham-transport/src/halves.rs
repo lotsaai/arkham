@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkham_config::grants::{GuestTlsMode, RootCert};
-use arkham_pki::ca::CertAuthority;
+use arkham_config::{GuestTlsMode, RootCert};
+use arkham_pki::CertAuthority;
 use dashmap::DashMap;
 use rama::tls::client::ClientAuth;
 use rustls::client::WantsClientCert;
@@ -182,7 +182,7 @@ pub trait TlsHalves: Send + Sync {
   /// Settle the four `(guest_tls, upstream_tls)` combinations.
   ///
   /// `opened.upstream_tls` is the scope flag [`open_flagged`](crate::open_flagged) copied,
-  /// or the negotiated result Postgres stored. `budget` bounds each handshake
+  /// or the negotiated result the protocol stored. `budget` bounds each handshake
   /// through [`within`]. `None` does not. The timeout word is [`Self::tls_label`].
   ///
   /// # Errors
@@ -286,8 +286,8 @@ mod tests {
   use std::sync::Arc;
   use std::time::Duration;
 
-  use arkham_config::grants::{GuestTlsMode, RootCert};
-  use arkham_pki::ca::{CertAuthority, generate_domain_pair, install_crypto_provider, load_or_generate_client_pair};
+  use arkham_config::{GuestTlsMode, RootCert};
+  use arkham_pki::{CertAuthority, generate_domain_pair, install_crypto_provider, load_or_generate_client_pair};
   use rustls::pki_types::ServerName;
   use rustls::{ClientConfig, RootCertStore, ServerConfig};
   use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

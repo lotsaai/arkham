@@ -7,9 +7,9 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use arkham_config::config::{HostTlsCfg, RuleCfg};
-use arkham_config::grants::GuestTlsMode;
-use arkham_pki::ca::{CertAuthority, load_or_generate_client_pair};
+use arkham_config::GuestTlsMode;
+use arkham_config::{HostTlsCfg, RuleCfg};
+use arkham_pki::{CertAuthority, load_or_generate_client_pair};
 
 use crate::workspace::Workspace;
 use crate::{Error, Result};

@@ -1,6 +1,6 @@
 //! One served config and the routes the protocol crates built from it.
 
-use arkham_config::grants::ResolvedConfig;
+use arkham_config::ResolvedConfig;
 use arkham_transport::{Protocol, Route};
 
 use crate::Error;

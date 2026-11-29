@@ -6,11 +6,13 @@
 //! guest `Err`, trap, out of fuel, epoch deadline — fails the connection
 //! closed: the hook returns [`Verdict::Close`] and the relay drops it.
 
-mod bindings;
 mod error;
+// `bindgen!` emits distinct Rust types per world, so each world gets its own module.
+mod request;
+mod response;
 
-use arkham_config::grants::{Scheme, uri_match};
-use arkham_config::plugins::{PluginDirection, ResolvedPlugin};
+use arkham_config::{PluginDirection, ResolvedPlugin};
+use arkham_config::{Scheme, uri_match};
 pub use error::Error;
 use std::fmt;
 use std::pin::Pin;
@@ -140,7 +142,7 @@ struct LoadedPlugin {
   component: Component,
   /// Parsed allow entries. Plugin matching reads scheme, host and port, so a
   /// database entry just scopes the plugin to that endpoint.
-  allow: Vec<arkham_config::grants::EndpointScope>,
+  allow: Vec<arkham_config::EndpointScope>,
   /// Direction gate from config.
   direction: PluginDirection,
   /// Probed world support.
@@ -233,8 +235,8 @@ fn probe_world(engine: &Engine, component: &Component, name: &str) -> Result<Wor
     name: name.to_string(),
     origin: err,
   })?;
-  let request = bindings::request::Request::instantiate(&mut scratch_store(engine)?, component, &linker);
-  let response = bindings::response::Response::instantiate(&mut scratch_store(engine)?, component, &linker);
+  let request = request::Request::instantiate(&mut scratch_store(engine)?, component, &linker);
+  let response = response::Response::instantiate(&mut scratch_store(engine)?, component, &linker);
   match (&request, &response) {
     (Ok(_), Ok(_)) => Ok(WorldSupport::Both),
     (Ok(_), Err(_)) => Ok(WorldSupport::Request),
@@ -314,9 +316,9 @@ impl Registry {
 }
 
 /// Which world this instance speaks; fixed at selection time.
-type RunningRequest = bindings::request::Request;
+type RunningRequest = request::Request;
 /// Response-world bindings for the running instance.
-type RunningResponse = bindings::response::Response;
+type RunningResponse = response::Response;
 
 /// Live guest: store plus instantiated world bindings.
 enum Running {
@@ -425,29 +427,29 @@ impl PluginInstance {
   }
 }
 
-fn header_from_request(header: &bindings::request::arkham::rewrite::types::Header) -> Header {
+fn header_from_request(header: &request::arkham::rewrite::types::Header) -> Header {
   Header {
     name: header.name.clone(),
     value: header.value.clone(),
   }
 }
 
-fn header_into_request(header: &Header) -> bindings::request::arkham::rewrite::types::Header {
-  bindings::request::arkham::rewrite::types::Header {
+fn header_into_request(header: &Header) -> request::arkham::rewrite::types::Header {
+  request::arkham::rewrite::types::Header {
     name: header.name.clone(),
     value: header.value.clone(),
   }
 }
 
-fn header_from_response(header: &bindings::response::arkham::rewrite::types::Header) -> Header {
+fn header_from_response(header: &response::arkham::rewrite::types::Header) -> Header {
   Header {
     name: header.name.clone(),
     value: header.value.clone(),
   }
 }
 
-fn header_into_response(header: &Header) -> bindings::response::arkham::rewrite::types::Header {
-  bindings::response::arkham::rewrite::types::Header {
+fn header_into_response(header: &Header) -> response::arkham::rewrite::types::Header {
+  response::arkham::rewrite::types::Header {
     name: header.name.clone(),
     value: header.value.clone(),
   }
@@ -477,7 +479,7 @@ impl RewriteHook for PluginInstance {
           if !Self::arm(store) {
             return fail_closed(&name);
           }
-          let guest_head = bindings::request::arkham::rewrite::types::RequestHead {
+          let guest_head = request::arkham::rewrite::types::RequestHead {
             method: method.clone(),
             path_with_query: path_with_query.clone(),
             headers: headers.iter().map(header_into_request).collect(),
@@ -496,7 +498,7 @@ impl RewriteHook for PluginInstance {
           if !Self::arm(store) {
             return fail_closed(&name);
           }
-          let guest_head = bindings::response::arkham::rewrite::types::ResponseHead {
+          let guest_head = response::arkham::rewrite::types::ResponseHead {
             status: *status,
             headers: headers.iter().map(header_into_response).collect(),
           };
@@ -528,7 +530,7 @@ impl RewriteHook for PluginInstance {
           if !Self::arm(store) {
             return fail_closed(&name);
           }
-          let guest: Vec<bindings::request::arkham::rewrite::types::Header> = headers.iter().map(header_into_request).collect();
+          let guest: Vec<request::arkham::rewrite::types::Header> = headers.iter().map(header_into_request).collect();
           match instance.call_rewrite_request_trailers(store, &guest).await {
             Ok(Ok(new)) => {
               *headers = new.iter().map(header_from_request).collect();
@@ -541,7 +543,7 @@ impl RewriteHook for PluginInstance {
           if !Self::arm(store) {
             return fail_closed(&name);
           }
-          let guest: Vec<bindings::response::arkham::rewrite::types::Header> = headers.iter().map(header_into_response).collect();
+          let guest: Vec<response::arkham::rewrite::types::Header> = headers.iter().map(header_into_response).collect();
           match instance.call_rewrite_response_trailers(store, &guest).await {
             Ok(Ok(new)) => {
               *headers = new.iter().map(header_from_response).collect();
@@ -568,7 +570,7 @@ impl RewriteHook for PluginInstance {
           if !Self::arm(store) {
             return fail_closed(&name);
           }
-          let guest = bindings::request::arkham::rewrite::types::BodyChunk {
+          let guest = request::arkham::rewrite::types::BodyChunk {
             data: std::mem::take(data),
             eof,
           };
@@ -584,7 +586,7 @@ impl RewriteHook for PluginInstance {
           if !Self::arm(store) {
             return fail_closed(&name);
           }
-          let guest = bindings::response::arkham::rewrite::types::BodyChunk {
+          let guest = response::arkham::rewrite::types::BodyChunk {
             data: std::mem::take(data),
             eof,
           };
@@ -604,7 +606,7 @@ impl RewriteHook for PluginInstance {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_config::grants::EndpointScope;
+  use arkham_config::EndpointScope;
 
   /// Empty load: no components, no epoch thread.
   fn empty_registry() -> Registry {

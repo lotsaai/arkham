@@ -217,7 +217,7 @@ async fn https_entry_presents_its_client_identity_upstream() {
   install_crypto_provider();
   let ca = CertAuthority::generate().unwrap();
   let dir = tempfile::tempdir().unwrap();
-  let (client_chain, client_key) = arkham_pki::ca::generate_client_pair(&ca, "arkham-client").unwrap();
+  let (client_chain, client_key) = arkham_pki::generate_client_pair(&ca, "arkham-client").unwrap();
   let mut cert_pem = Vec::new();
   for cert in &client_chain {
     cert_pem.extend_from_slice(cert.to_pem().as_bytes());
@@ -229,7 +229,7 @@ async fn https_entry_presents_its_client_identity_upstream() {
   std::fs::write(&key_path, client_key.to_pem()).unwrap();
   std::fs::write(&bundle, ca.cert_pem()).unwrap();
 
-  let (server_chain, server_key) = arkham_pki::ca::generate_domain_pair(&ca, "localhost").unwrap();
+  let (server_chain, server_key) = arkham_pki::generate_domain_pair(&ca, "localhost").unwrap();
   let mut client_roots = rustls::RootCertStore::empty();
   client_roots.add(ca.cert_der().clone()).unwrap();
   let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
@@ -264,7 +264,7 @@ async fn https_entry_presents_its_client_identity_upstream() {
       client_cert: Some(cert_path.clone()),
       client_key: Some(key_path.clone()),
       root_cert: Some(bundle),
-      guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+      guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
     oauth2: None,
@@ -309,7 +309,7 @@ async fn https_entry_root_cert_trusts_private_upstream_ca() {
   let ca = CertAuthority::generate().unwrap();
   let upstream_ca = CertAuthority::generate().unwrap();
 
-  let (server_chain, server_key) = arkham_pki::ca::generate_domain_pair(&upstream_ca, "localhost").unwrap();
+  let (server_chain, server_key) = arkham_pki::generate_domain_pair(&upstream_ca, "localhost").unwrap();
   let server_config = rustls::ServerConfig::builder()
     .with_no_client_auth()
     .with_single_cert(server_chain, server_key)
@@ -343,7 +343,7 @@ async fn https_entry_root_cert_trusts_private_upstream_ca() {
       client_cert: None,
       client_key: None,
       root_cert: Some(bundle),
-      guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+      guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
     oauth2: None,
@@ -388,7 +388,7 @@ async fn https_global_root_certs_trust_private_upstream_ca() {
   let ca = CertAuthority::generate().unwrap();
   let upstream_ca = CertAuthority::generate().unwrap();
 
-  let (server_chain, server_key) = arkham_pki::ca::generate_domain_pair(&upstream_ca, "localhost").unwrap();
+  let (server_chain, server_key) = arkham_pki::generate_domain_pair(&upstream_ca, "localhost").unwrap();
   let server_config = rustls::ServerConfig::builder()
     .with_no_client_auth()
     .with_single_cert(server_chain, server_key)
@@ -422,7 +422,7 @@ async fn https_global_root_certs_trust_private_upstream_ca() {
       client_cert: None,
       client_key: None,
       root_cert: None,
-      guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+      guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
     oauth2: None,
@@ -430,7 +430,7 @@ async fn https_global_root_certs_trust_private_upstream_ca() {
   let state = Arc::new(
     ProxyState::new(
       ResolvedConfig {
-        proxy: arkham_config::config::ProxyCfg {
+        proxy: arkham_config::ProxyCfg {
           listen: "127.0.0.1:0".parse().unwrap(),
           handoff_socket: None,
           handoff_uid: None,
@@ -487,7 +487,7 @@ async fn https_without_root_cert_fails_closed_on_private_upstream_ca() {
   let ca = CertAuthority::generate().unwrap();
   let upstream_ca = CertAuthority::generate().unwrap();
 
-  let (server_chain, server_key) = arkham_pki::ca::generate_domain_pair(&upstream_ca, "localhost").unwrap();
+  let (server_chain, server_key) = arkham_pki::generate_domain_pair(&upstream_ca, "localhost").unwrap();
   let server_config = Arc::new(
     rustls::ServerConfig::builder()
       .with_no_client_auth()
@@ -520,7 +520,7 @@ async fn https_without_root_cert_fails_closed_on_private_upstream_ca() {
       client_cert: None,
       client_key: None,
       root_cert: None,
-      guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+      guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
     oauth2: None,
@@ -611,7 +611,7 @@ async fn https_guest_mtls_admits_only_ca_signed_guests() {
   let bundle = dir.path().join("arkham-ca.pem");
   std::fs::write(&bundle, ca.cert_pem()).unwrap();
 
-  let (server_chain, server_key) = arkham_pki::ca::generate_domain_pair(&ca, "localhost").unwrap();
+  let (server_chain, server_key) = arkham_pki::generate_domain_pair(&ca, "localhost").unwrap();
   let server_config = Arc::new(
     rustls::ServerConfig::builder()
       .with_no_client_auth()
@@ -665,7 +665,7 @@ async fn https_guest_mtls_admits_only_ca_signed_guests() {
       client_cert: None,
       client_key: None,
       root_cert: Some(bundle),
-      guest_tls: arkham_config::grants::GuestTlsMode::Mtls,
+      guest_tls: arkham_config::GuestTlsMode::Mtls,
     }],
     pattern: None,
     oauth2: None,
@@ -674,7 +674,7 @@ async fn https_guest_mtls_admits_only_ca_signed_guests() {
   let (proxy_addr, _proxy) = run_proxy_with(state).await;
 
   // CA-signed guest: full round trip with fake-to-real substitution.
-  let (chain, key) = arkham_pki::ca::generate_client_pair(&ca, "guest").unwrap();
+  let (chain, key) = arkham_pki::generate_client_pair(&ca, "guest").unwrap();
   let mut roots = rustls::RootCertStore::empty();
   roots.add(ca.cert_der().clone()).unwrap();
   let mut config = rustls::ClientConfig::builder()
@@ -695,7 +695,7 @@ async fn https_guest_mtls_admits_only_ca_signed_guests() {
 
   // Guest with a certificate arkham's CA did not sign: refused too.
   let stranger = CertAuthority::generate().unwrap();
-  let (chain, key) = arkham_pki::ca::generate_client_pair(&stranger, "guest").unwrap();
+  let (chain, key) = arkham_pki::generate_client_pair(&stranger, "guest").unwrap();
   let mut roots = rustls::RootCertStore::empty();
   roots.add(ca.cert_der().clone()).unwrap();
   let mut config = rustls::ClientConfig::builder()
@@ -807,7 +807,7 @@ async fn transparent_tls_mitm_substitutes_by_sni_identity() {
       client_cert: None,
       client_key: None,
       root_cert: Some(bundle),
-      guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+      guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
     oauth2: None,
@@ -900,7 +900,7 @@ async fn transparent_tls_mitm_uses_captured_ip_when_hello_has_no_sni() {
       client_cert: None,
       client_key: None,
       root_cert: Some(bundle),
-      guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+      guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
     oauth2: None,

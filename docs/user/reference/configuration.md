@@ -66,7 +66,7 @@ A rule whose `value` states a `postgres://` connection string is a database rule
 
 The connection strings carry the upstream TLS policy as libpq parameters: `sslmode` (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`; default `prefer`), `sslnegotiation` (`postgres`, default, or `direct`), `sslrootcert` (upstream trust anchor, required for a verifying sslmode), and `sslcert`/`sslkey` (upstream client identity). These parameters belong on database connection strings only; endpoint rules state the same capabilities through `[rules.<label>.tls]`.
 
-The guest chooses its own transport. `guest_tls_mode = mtls` stays legal on `postgres://`. A guest that opens in cleartext is closed before arkham dials upstream, so the real credential is not presented. That includes a cleartext `CancelRequest` from a client that already authenticated on another connection. A guest that opens TLS still has to present a client certificate signed by the arkham CA.
+The guest chooses its own transport. Cleartext and TLS guests both get the real credential swapped in upstream. `guest_tls_mode = mtls` stays legal on `postgres://` and applies when the guest opens TLS: the guest then has to present a client certificate signed by the arkham CA. A guest that opens in cleartext, including a cleartext `CancelRequest`, still reaches the upstream.
 
 ```toml
 [rules.db]
@@ -192,7 +192,7 @@ Per-entry TLS, keyed by the exact `allow` entry string. All keys optional.
 | --- | --- |
 | `client_cert` / `client_key` | Upstream client identity the proxy presents to this entry. Come together. |
 | `root_cert` | Upstream CA bundle trusting this entry's host, additive to webpki roots plus global `root_certs`. |
-| `guest_tls_mode` | `tls` (default) or `mtls`: demand a guest client certificate signed by the arkham CA. `mtls` on a `redis://` fake is rejected at load. `mtls` on an `smtp://` or `ldap://` fake is rejected only when the real string is `smtps://` or `ldaps://`. Postgres keeps `mtls` and closes a guest that opens in cleartext, including a cleartext `CancelRequest`. |
+| `guest_tls_mode` | `tls` (default) or `mtls`: demand a guest client certificate signed by the arkham CA. On a connection-string rule, `mtls` loads whatever scheme either string states, and applies when the guest opens TLS. A cleartext guest still gets the real credential swapped in. |
 | `guest_cert` / `guest_key` | Paths where the guest's minted certificate and key are made available. Set these when the client reads its pair from a fixed location. |
 
 ## `[workspace]`
