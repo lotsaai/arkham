@@ -4,7 +4,7 @@
 
 ## Sub-features
 
-- `schemes-list` prints `http https tcp postgres redis rediss ldap ldaps ssh smtp smtps nats amqp amqps` and exits 0.
+- `schemes-list` prints the core schemes `http https tcp ldap ldaps ssh smtp smtps nats amqp amqps`, then the protocol-crate schemes `postgres redis rediss`, and exits 0.
 
 ## How to get to it (user POV)
 

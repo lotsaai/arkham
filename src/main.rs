@@ -9,10 +9,6 @@ mod commands;
 mod daemon;
 #[cfg(target_os = "linux")]
 mod host;
-#[cfg(test)]
-mod postgres_e2e;
-#[cfg(test)]
-mod redis_e2e;
 
 use std::io::{IsTerminal as _, stderr};
 use std::path::{Path, PathBuf};
@@ -23,6 +19,7 @@ use arkham_fnox::FnoxSource;
 use arkham_postgres::Postgres;
 use arkham_proxy::ProxyState;
 use arkham_redis::Redis;
+use arkham_smtp::Smtp;
 use arkham_transport::Protocol;
 use clap::{Parser, Subcommand};
 
@@ -79,7 +76,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Protocol crates this binary serves. The scheme a rule's connection string
 /// states picks one.
-const PROTOCOLS: &[&dyn Protocol] = &[&Postgres, &Redis];
+const PROTOCOLS: &[&dyn Protocol] = &[&Postgres, &Redis, &Smtp];
 
 /// Schemes the protocol crates claim.
 fn claimed_schemes() -> Vec<&'static str> {

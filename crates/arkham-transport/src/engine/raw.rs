@@ -1,8 +1,8 @@
 //! Raw wire: no format. [`Raw::new`] keeps equal-length pairs so a TCP
-//! stream is never reframed. [`Raw::length_changing`] keeps every pair;
-//! SMTP replies use it, because a reply is a CRLF line and a shorter
-//! decoy does not shift a length prefix. Both hold back the longest
-//! needle minus one so a match split across chunks is substituted whole.
+//! stream is never reframed. [`Raw::from_pairs`] keeps the pairs a caller
+//! chose, at any length: an SMTP reply is a CRLF line, so a shorter decoy
+//! shifts no length prefix. Both hold back the longest needle minus one so a
+//! match split across chunks is substituted whole.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -43,14 +43,6 @@ impl Raw {
       .filter(|pair| pair.needle.len() == pair.replacement.len())
       .collect();
     Self::from_pairs(pairs)
-  }
-
-  /// Like [`Self::new`], including pairs whose replacement differs in
-  /// length. The hold-back is still the longest needle minus one. The
-  /// emitted prefix carries the shorter or longer replacement.
-  #[must_use]
-  pub fn length_changing(grants: &[Grant], scheme: Scheme, host: &str, port: u16, dir: Direction) -> Self {
-    Self::from_pairs(eligible_pairs(grants, scheme, host, port, dir))
   }
 
   /// Build from pairs the caller already chose. The hold-back is the longest needle minus one.
@@ -298,17 +290,11 @@ mod tests {
   async fn held_prefix_is_emitted_when_the_next_chunk_misses() {
     const NEEDLE: &str = "real-smtp-pass-extended"; // betterleaks:allow
     const REPLACEMENT: &str = "fake-smtp-pass"; // betterleaks:allow
-    let grants = vec![Grant::Token {
-      credential: Credential {
-        label: "smtp".into(),
-        fake: REPLACEMENT.into(),
-        value: secrecy::SecretString::from(NEEDLE),
-      },
-      allow: vec!["tcp://10.0.0.8:5432".parse().unwrap()],
-      pattern: None,
-      oauth2: None,
-    }];
-    let mut raw = Raw::length_changing(&grants, Scheme::Tcp, "10.0.0.8", 5432, Direction::Upstream);
+    let mut raw = Raw::from_pairs(vec![CredentialPair {
+      needle: NEEDLE.as_bytes().to_vec(),
+      replacement: REPLACEMENT.as_bytes().to_vec(),
+      label: "smtp".into(),
+    }]);
     let first = format!("535 {}", &NEEDLE[..5]);
     let second = format!(" missed {}", &NEEDLE[..2]);
     let (head, head_hits) = match raw.feed(first.as_bytes()).await {

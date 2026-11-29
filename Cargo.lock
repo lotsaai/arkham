@@ -398,6 +398,7 @@ dependencies = [
  "arkham-sandbox",
  "arkham-session",
  "arkham-session-protocol",
+ "arkham-smtp",
  "arkham-test-support",
  "arkham-transport",
  "arkham-workspace",
@@ -408,6 +409,7 @@ dependencies = [
  "dirs 7.0.0",
  "eyre",
  "futures",
+ "lettre",
  "libc",
  "mimalloc",
  "pgwire",
@@ -627,6 +629,7 @@ dependencies = [
  "arkham-config",
  "arkham-pki",
  "arkham-plugin",
+ "arkham-test-support",
  "arkham-transport",
  "async-compat",
  "async-nats",
@@ -645,7 +648,6 @@ dependencies = [
  "hyper-util",
  "lapin",
  "ldap3",
- "lettre",
  "memchr",
  "nkeys",
  "pretty_assertions",
@@ -658,7 +660,6 @@ dependencies = [
  "secrecy",
  "serde_amqp",
  "serde_json",
- "smtp-proto",
  "strum 0.28.0",
  "tempfile",
  "thiserror 2.0.21",
@@ -753,11 +754,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkham-smtp"
+version = "0.3.41"
+dependencies = [
+ "arkham-config",
+ "arkham-test-support",
+ "arkham-transport",
+ "base64 0.23.1",
+ "percent-encoding",
+ "pretty_assertions",
+ "proptest",
+ "secrecy",
+ "smtp-proto",
+ "strum 0.28.0",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls 0.26.6",
+ "url",
+]
+
+[[package]]
 name = "arkham-test-support"
 version = "0.3.41"
 dependencies = [
+ "arkham-transport",
  "tempfile",
  "test-context",
+ "tokio",
 ]
 
 [[package]]

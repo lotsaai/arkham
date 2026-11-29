@@ -9,5 +9,4 @@ mod https;
 mod ldap;
 mod nats;
 mod plugin;
-mod smtp;
 mod tcp;

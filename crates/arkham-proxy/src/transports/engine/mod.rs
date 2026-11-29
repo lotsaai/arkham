@@ -3,9 +3,6 @@
 //! exports.
 
 #[cfg(test)]
-pub(crate) mod harness;
-
-#[cfg(test)]
 mod fuzz_props;
 
 mod hold;

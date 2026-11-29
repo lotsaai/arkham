@@ -76,12 +76,6 @@ pub enum Scheme {
   /// SSH. The proxy terminates the protocol on both legs; port defaults
   /// to 22 the way ssh itself defaults it.
   Ssh,
-  /// Cleartext SMTP. `STARTTLS` upgrades the session when the peer asks,
-  /// or when the real string says `starttls=required`. Port defaults to 587,
-  /// the submission port.
-  Smtp,
-  /// Implicit TLS SMTP from the first byte. Port defaults to 465.
-  Smtps,
   /// NATS, spelled `nats://` or `tls://` in a connection string. The real
   /// string's spelling states the upstream TLS. Port defaults to 4222.
   Nats,
@@ -103,8 +97,6 @@ impl Scheme {
       Self::Ldap => "ldap",
       Self::Ldaps => "ldaps",
       Self::Ssh => "ssh",
-      Self::Smtp => "smtp",
-      Self::Smtps => "smtps",
       Self::Nats => "nats",
       Self::Amqp => "amqp",
       Self::Amqps => "amqps",
@@ -224,7 +216,7 @@ impl FromStr for EndpointScope {
       "https" => Scheme::Https,
       "tcp" => Scheme::Tcp,
       "ssh" => Scheme::Ssh,
-      "smtp" | "smtps" | "ldap" | "ldaps" | "nats" | "tls" | "amqp" | "amqps" => {
+      "ldap" | "ldaps" | "nats" | "tls" | "amqp" | "amqps" => {
         return Err(connection_entry(entry));
       }
       other => return Err(format!("unknown scheme `{other}`")),
@@ -260,8 +252,6 @@ impl FromStr for EndpointScope {
       (None, Scheme::Ldap) => 389,
       (None, Scheme::Ldaps) => 636,
       (None, Scheme::Ssh) => 22,
-      (None, Scheme::Smtp) => 587,
-      (None, Scheme::Smtps) => 465,
       (None, Scheme::Nats) => NATS_DEFAULT_PORT,
       (None, Scheme::Amqp) => 5672,
       (None, Scheme::Amqps) => 5671,

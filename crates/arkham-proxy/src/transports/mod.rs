@@ -11,7 +11,6 @@ mod engine;
 mod http;
 mod ldap;
 mod nats;
-mod smtp;
 mod ssh;
 mod tcp;
 
@@ -23,7 +22,6 @@ pub use ldap::transport::LdapTransport;
 #[cfg(test)]
 pub use nats::fixtures::{mint_user, nats_grants};
 pub use nats::transport::NatsTransport;
-pub use smtp::transport::SmtpTransport;
 pub use ssh::transport::SshTransport;
 pub use tcp::transport::{TcpTransport, splice};
 

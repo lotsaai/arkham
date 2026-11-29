@@ -8,7 +8,6 @@ use super::amqp::AmqpScope;
 use super::ldap::LdapScope;
 use super::nats::NatsScope;
 use super::scope::{Credential, EndpointScope, GuestTlsMode, HostPat, Scheme, SshScope, connection_entry};
-use super::smtp::SmtpScope;
 
 /// One secret and the endpoints it may be presented at. A rule is one kind,
 /// so the variants carry only the fields their kind can use.
@@ -24,15 +23,6 @@ pub enum Grant {
     pattern: Option<String>,
     /// `OAuth2` token-issuer flow, when this grant's rule declares one.
     oauth2: Option<crate::registry::OAuthFlow>,
-  },
-  /// One SMTP connection-string mapping: fake string to real, 1:1. Each
-  /// string states its own leg's transport in its scheme. `starttls=required`
-  /// on the real `smtp://` string upgrades that leg; AUTH swaps either way.
-  Smtp {
-    /// The wire needles: the fake password and the real password.
-    credential: Credential,
-    /// The one scope this rule maps, carrying both legs' facts.
-    scope: Box<SmtpScope>,
   },
   /// One LDAP connection-string mapping: fake string to real, 1:1. Each
   /// string states how its leg opens. A cleartext leg may `StartTLS`.
@@ -73,7 +63,6 @@ impl Grant {
   pub fn credential(&self) -> Option<&Credential> {
     match self {
       Grant::Token { credential, .. }
-      | Grant::Smtp { credential, .. }
       | Grant::Ldap { credential, .. }
       | Grant::Nats { credential, .. }
       | Grant::Amqp { credential, .. } => Some(credential),
@@ -86,7 +75,6 @@ impl Grant {
   pub fn matches(&self, scheme: Scheme, host: &str, port: u16) -> bool {
     match self {
       Grant::Token { allow, .. } => allow.iter().any(|entry| endpoint_match(entry, scheme, host, port)),
-      Grant::Smtp { scope, .. } => SmtpScope::matches(scope, scheme, host, port),
       Grant::Ldap { scope, .. } => LdapScope::matches(scope, scheme, host, port),
       Grant::Nats { scope, .. } => NatsScope::matches(scope, scheme, host, port),
       Grant::Amqp { scope, .. } => AmqpScope::matches(scope, scheme, host, port),
@@ -105,13 +93,6 @@ impl Grant {
     allow
       .iter()
       .find(|entry| entry.scheme == scheme && entry.port == port && host.is_none_or(|host| entry.host.matches(host)))
-  }
-
-  /// SMTP scope covering this downstream destination.
-  #[must_use]
-  pub fn smtp(&self, host: Option<&str>, port: u16) -> Option<&SmtpScope> {
-    let Grant::Smtp { scope, .. } = self else { return None };
-    downstream_covers(&scope.downstream.host, scope.downstream.port, host, port).then(|| scope.as_ref())
   }
 
   /// LDAP scope covering this downstream destination.
@@ -382,7 +363,6 @@ impl GrantCollector<'_> {
       return Ok(());
     };
     let grant = match scheme {
-      Scheme::Smtp | Scheme::Smtps => super::smtp::grant(label, rule, real.expose_secret()),
       Scheme::Ldap | Scheme::Ldaps => super::ldap::grant(label, rule, real.expose_secret()),
       Scheme::Nats => super::nats::grant(label, rule, real.expose_secret()),
       Scheme::Amqp | Scheme::Amqps => super::amqp::grant(label, rule, real.expose_secret()),

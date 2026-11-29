@@ -19,7 +19,7 @@ Nothing to launch by hand. Each `verify:*` task depends on `build:debug` and sto
 
 | Task | Feature | Proves |
 |---|---|---|
-| `mise run verify` | all of the below | runs each `verify:*` in turn |
+| `mise run verify` | all of the below | `check`, `--force test`, then each `verify:*` in turn |
 | `mise run verify:fake` | [fake](features/fake.md) | stable, distinct, `--pattern` |
 | `mise run verify:schemes` | [schemes](features/schemes.md) | every served scheme listed |
 | `mise run verify:ca` | [ca](features/ca.md) | `ca.pem`/`ca.crt`/`ca.key`, key never on stdout |

@@ -86,6 +86,7 @@ arkham-redis = { path = "crates/arkham-redis" }
 arkham-sandbox = { path = "crates/arkham-sandbox" }
 arkham-session = { path = "crates/arkham-session" }
 arkham-session-protocol = { path = "crates/arkham-session-protocol" }
+arkham-smtp = { path = "crates/arkham-smtp" }
 arkham-test-support = { path = "crates/arkham-test-support" }
 arkham-tool-config = { path = "crates/arkham-tool-config" }
 arkham-tool-git = { path = "crates/arkham-tool-git" }
@@ -202,6 +203,7 @@ arkham-redis = { workspace = true }
 arkham-sandbox = { workspace = true }
 arkham-session = { workspace = true }
 arkham-session-protocol = { workspace = true }
+arkham-smtp = { workspace = true }
 arkham-transport = { workspace = true }
 arkham-workspace = { workspace = true }
 clap = { workspace = true }
@@ -223,6 +225,7 @@ arkham-test-support = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 futures = { workspace = true }
+lettre = { workspace = true }
 pgwire = { workspace = true, features = ["server-api-aws-lc-rs"] }
 redis = { workspace = true }
 rustls = { workspace = true }

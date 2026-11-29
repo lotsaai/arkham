@@ -143,9 +143,6 @@ pub enum Error {
     /// Carry-map entries.
     entries: usize,
   },
-  /// An SMTP leg was asked to start TLS when it was already in TLS.
-  #[error("smtp leg is already TLS")]
-  SmtpLegAlreadyTls,
   /// An LDAP message this proxy built could not be encoded.
   #[error("ldap encode: {source}")]
   LdapEncode {

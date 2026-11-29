@@ -2,88 +2,29 @@
 //! no-SNI `ClientHello`, through the whole proxy. The guest holds the decoy.
 //! The in-process stub records the upstream AUTH.
 
-use std::collections::BTreeMap;
 use std::fs;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use arkham_config::resolve;
-use arkham_config::{AppConfig, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg};
 use arkham_pki::{CertAuthority, install_crypto_provider};
-use arkham_proxy::{ProxyState, bind_explicit, serve, serve_connect_stream, serve_transparent_stream};
+use arkham_proxy::{ProxyState, serve_connect_stream, serve_transparent_stream};
 use arkham_redis::Redis;
 use arkham_transport::Protocol as _;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncCommands as _, AsyncConnectionConfig, RedisConnectionInfo, cmd};
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
-use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, duplex};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::net::TcpListener;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::PROTOCOLS;
+use crate::support::{cfg_with_db, connect_through_proxy, run_proxy_with, state_with, trusting};
 
 const FAKE: &str = "arkham_fake_redis_pass"; // betterleaks:allow
 const VALUE: &str = "arkham_real_redis_pass_01"; // betterleaks:allow
-
-/// One connection-string rule labelled `t` with env `DATABASE_URL`: the
-/// stated fake string plus the secret-source real string.
-fn cfg_with_db(fake: &str, real: &str) -> AppConfig {
-  let mut rules = BTreeMap::new();
-  rules.insert(
-    "t".to_string(),
-    RuleCfg {
-      env: "DATABASE_URL".into(),
-      value: Some(SecretString::from(fake)),
-      real: Some(SecretString::from(real)),
-      generated: false,
-      fnox_key: None,
-      allow: vec![],
-      pattern: None,
-      registry: None,
-      oauth2: None,
-      tls: BTreeMap::new(),
-      ssh: BTreeMap::new(),
-      if_missing: IfMissing::default(),
-    },
-  );
-  AppConfig {
-    proxy: ProxyCfg {
-      listen: "127.0.0.1:8080".parse().unwrap(),
-      handoff_socket: None,
-      handoff_uid: None,
-      ca_file: None,
-      root_certs: Vec::new(),
-      handshake_timeout_secs: 10,
-      ssh_host_key: None,
-      ssh_known_hosts: None,
-    },
-    workspace: WorkspaceCfg::default(),
-    rules,
-    plugins: BTreeMap::new(),
-    tools: BTreeMap::new(),
-  }
-}
-
-/// Proxy state for one redis rule, resolved and parsed exactly as serve does.
-fn state_with(fake: &str, real: &str, ca: &CertAuthority) -> Arc<ProxyState> {
-  install_crypto_provider();
-  let resolved = resolve(&cfg_with_db(fake, real), Redis.schemes()).unwrap();
-  Arc::new(ProxyState::new(resolved, ca, PROTOCOLS).unwrap())
-}
-
-/// Serve the explicit listener on an ephemeral port.
-async fn run_proxy_with(state: Arc<ProxyState>) -> (SocketAddr, JoinHandle<()>) {
-  let listener = bind_explicit("127.0.0.1:0".parse().unwrap()).await.unwrap();
-  let addr = listener.local_addr().unwrap();
-  let handle = tokio::spawn(async move { serve(listener, state).await });
-  (addr, handle)
-}
 
 /// Serve one redis connection: AUTH then PING, recording every byte.
 async fn serve_redis<S>(mut conn: S, seen: Arc<Mutex<Vec<u8>>>)
@@ -93,7 +34,7 @@ where
   let expected = cmd("AUTH").arg(VALUE).get_packed_command();
   let mut buf = vec![0u8; expected.len()];
   conn.read_exact(&mut buf).await.unwrap();
-  *seen.lock().unwrap_or_else(PoisonError::into_inner) = buf.clone();
+  seen.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&buf);
   assert_eq!(buf, expected, "upstream must see the real, reframed AUTH");
   conn.write_all(b"+OK\r\n").await.unwrap();
   let ping = cmd("PING").get_packed_command();
@@ -101,18 +42,6 @@ where
   conn.read_exact(&mut got).await.unwrap();
   assert_eq!(got, ping);
   conn.write_all(b"+PONG\r\n").await.unwrap();
-}
-
-async fn connect_through_proxy(proxy_addr: SocketAddr, stub_port: u16) -> TcpStream {
-  let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
-  stream
-    .write_all(format!("CONNECT localhost:{stub_port} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-    .await
-    .unwrap();
-  let mut head = [0u8; 19];
-  stream.read_exact(&mut head).await.unwrap();
-  assert_eq!(&head, b"HTTP/1.1 200 OK\r\n\r\n");
-  stream
 }
 
 /// AUTH with the decoy, then PING, on a stream the test already connected.
@@ -134,21 +63,16 @@ fn recorded(seen: &Mutex<Vec<u8>>) -> Vec<u8> {
   seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// Guest client config trusting the arkham CA.
-fn trusting(ca: &CertAuthority) -> ClientConfig {
-  let mut roots = RootCertStore::empty();
-  roots.add(ca.cert_der().clone()).unwrap();
-  ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
-}
-
 #[tokio::test]
 async fn redis_auth_swaps_over_cleartext() {
   let ca = CertAuthority::generate().unwrap();
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let stub_port = stub.local_addr().unwrap().port();
   let state = state_with(
-    &format!("redis://app:{FAKE}@localhost:{stub_port}/0"),
-    &format!("redis://app:{VALUE}@localhost:{stub_port}/0"),
+    &cfg_with_db(
+      &format!("redis://app:{FAKE}@localhost:{stub_port}/0"),
+      &format!("redis://app:{VALUE}@localhost:{stub_port}/0"),
+    ),
     &ca,
   );
   let (proxy_addr, proxy) = run_proxy_with(state).await;
@@ -184,8 +108,10 @@ async fn redis_auth_swaps_over_tls_both_legs() {
   let bundle = bundle_dir.path().join("ca.pem");
   fs::write(&bundle, ca.cert_pem()).unwrap();
   let state = state_with(
-    &format!("rediss://app:{FAKE}@localhost:{stub_port}/0"),
-    &format!("rediss://app:{VALUE}@localhost:{stub_port}/0?sslrootcert={}", bundle.display()),
+    &cfg_with_db(
+      &format!("rediss://app:{FAKE}@localhost:{stub_port}/0"),
+      &format!("rediss://app:{VALUE}@localhost:{stub_port}/0?sslrootcert={}", bundle.display()),
+    ),
     &ca,
   );
   let (proxy_addr, proxy) = run_proxy_with(state).await;
@@ -219,8 +145,10 @@ async fn redis_tls_without_sni_mints_for_the_grant_host() {
   let bundle = bundle_dir.path().join("ca.pem");
   fs::write(&bundle, ca.cert_pem()).unwrap();
   let state = state_with(
-    &format!("rediss://app:{FAKE}@localhost:{stub_port}/0"),
-    &format!("rediss://app:{VALUE}@localhost:{stub_port}/0?sslrootcert={}", bundle.display()),
+    &cfg_with_db(
+      &format!("rediss://app:{FAKE}@localhost:{stub_port}/0"),
+      &format!("rediss://app:{VALUE}@localhost:{stub_port}/0?sslrootcert={}", bundle.display()),
+    ),
     &ca,
   );
   let snapshot = state.snapshot();
@@ -272,8 +200,10 @@ async fn cleartext_redis_tls_record_still_dials() {
     }
   });
   let state = state_with(
-    &format!("redis://app:{FAKE}@localhost:{port}/0"),
-    &format!("redis://app:{VALUE}@localhost:{port}/0"),
+    &cfg_with_db(
+      &format!("redis://app:{FAKE}@localhost:{port}/0"),
+      &format!("redis://app:{VALUE}@localhost:{port}/0"),
+    ),
     &ca,
   );
   let snapshot = state.snapshot();

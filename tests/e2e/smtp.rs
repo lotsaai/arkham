@@ -1,39 +1,50 @@
-//! SMTP AUTH through the MITM. The peer is scripted so the test can read
-//! the AUTH line the proxy forwarded.
+//! SMTP AUTH through the whole proxy, every rule claimed by
+//! `arkham_smtp::Smtp`. The peer is scripted so the test can read the AUTH
+//! line the proxy forwarded.
 
+use std::fs;
+use std::io::Result as IoResult;
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::str::from_utf8;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
-use super::fixture::*;
+use arkham_pki::{CertAuthority, generate_client_pair, install_crypto_provider};
+use arkham_proxy::{Error as ProxyError, serve_transparent_stream};
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, CertificateStore, Identity, TlsParameters};
 use lettre::transport::smtp::commands::{Expn, Help, Starttls, Vrfy};
 use lettre::transport::smtp::extension::ClientId;
-use rama::crypto::pem::PemEncode as _;
-use secrecy::ExposeSecret as _;
-use tokio::io::ReadBuf;
+use rustls::client::verify_server_name;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::server::ParsedCertificate;
+use tempfile::{TempDir, tempdir};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::channel;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+
+use crate::support::{cfg_with_db, connect_through_proxy, pem, run_proxy_with, state_with, with_guest_mtls};
 
 const FAKE: &str = "fake-smtp-pass"; // betterleaks:allow
 const VALUE: &str = "real-smtp-pass"; // betterleaks:allow
 const USER: &str = "agent@demo.test";
 
-fn smtp_grant(fake: &str, real: &str) -> Grant {
-  let scope = arkham_config::SmtpScope::from_strings(fake, real).unwrap();
-  Grant::Smtp {
-    credential: Credential {
-      label: "smtp".into(),
-      fake: scope.downstream.password.expose_secret().to_string(),
-      value: scope.upstream.password.clone(),
-    },
-    scope: Box::new(scope),
-  }
+type Recorded = Arc<Mutex<Vec<String>>>;
+
+fn recorded(seen: &Mutex<Vec<String>>) -> Vec<String> {
+  seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 fn plain_initial(user: &str, pass: &str) -> String {
-  base64::engine::general_purpose::STANDARD.encode(format!("\0{user}\0{pass}"))
+  STANDARD.encode(format!("\0{user}\0{pass}"))
 }
 
 fn hello() -> ClientId {
@@ -68,18 +79,18 @@ fn tls_without_sni(ca_pem: &[u8], identity: Option<Identity>) -> TlsParameters {
 }
 
 fn assert_leaf_names_localhost(der: &[u8]) {
-  let cert = rustls::pki_types::CertificateDer::from(der.to_vec());
-  let parsed = rustls::server::ParsedCertificate::try_from(&cert).unwrap();
+  let cert = CertificateDer::from(der.to_vec());
+  let parsed = ParsedCertificate::try_from(&cert).unwrap();
   let name = ServerName::try_from("localhost".to_owned()).unwrap();
-  rustls::client::verify_server_name(&parsed, &name).unwrap();
+  verify_server_name(&parsed, &name).unwrap();
 }
 
 /// `Identity::from_pem` on the rustls backend keeps the certificate argument
 /// as raw bytes and parses only the key as PEM. Callers pass the leaf DER.
 fn client_identity(ca: &CertAuthority) -> Identity {
-  let (chain, key) = arkham_pki::generate_client_pair(ca, "guest").unwrap();
+  let (chain, key) = generate_client_pair(ca, "guest").unwrap();
   let leaf = chain.first().unwrap();
-  Identity::from_pem(leaf.as_ref(), key.to_pem().as_bytes()).unwrap()
+  Identity::from_pem(leaf.as_ref(), pem("PRIVATE KEY", key.secret_der()).as_bytes()).unwrap()
 }
 
 async fn lettre_session(stream: TcpStream) -> AsyncSmtpConnection {
@@ -120,54 +131,32 @@ where
   stream.flush().await.unwrap();
 }
 
-/// One scripted submission server. `starttls` upgrades after the
-/// command and records every AUTH line, cleartext then TLS.
-async fn serve_submission<S>(mut conn: S, acceptor: Option<TlsAcceptor>, seen: Arc<Mutex<Vec<String>>>)
+fn is_hello(line: &str) -> bool {
+  let upper = line.to_ascii_uppercase();
+  upper.starts_with("EHLO") || upper.starts_with("HELO")
+}
+
+/// One scripted submission server that records the AUTH line.
+async fn serve_submission<S>(mut conn: S, seen: Recorded)
 where
   S: AsyncRead + AsyncWrite + Unpin,
 {
   write_cmd(&mut conn, "220 mail.demo.test ESMTP\r\n").await;
-  loop {
-    let line = read_reply(&mut conn).await;
-    if line.to_ascii_uppercase().starts_with("EHLO") || line.to_ascii_uppercase().starts_with("HELO") {
-      write_cmd(&mut conn, "250-mail.demo.test\r\n250 AUTH PLAIN LOGIN\r\n").await;
-      continue;
-    }
-    if line.to_ascii_uppercase().starts_with("STARTTLS") {
-      write_cmd(&mut conn, "220 2.0.0 Ready to start TLS\r\n").await;
-      let Some(acceptor) = acceptor else {
-        return;
-      };
-      let tls = acceptor.accept(conn).await.unwrap();
-      serve_authed(tls, seen).await;
-      return;
-    }
-    if line.to_ascii_uppercase().starts_with("AUTH ") {
-      seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
-      write_cmd(&mut conn, "235 2.7.0 Authentication successful\r\n").await;
-      return;
-    }
-    write_cmd(&mut conn, "502 5.5.2 unimplemented\r\n").await;
-  }
+  serve_authed(conn, seen).await;
 }
 
-async fn serve_authed<S>(mut conn: S, seen: Arc<Mutex<Vec<String>>>)
+async fn serve_authed<S>(mut conn: S, seen: Recorded)
 where
   S: AsyncRead + AsyncWrite + Unpin,
 {
   loop {
     let line = read_reply(&mut conn).await;
-    if line.to_ascii_uppercase().starts_with("EHLO") || line.to_ascii_uppercase().starts_with("HELO") {
+    if is_hello(&line) {
       write_cmd(&mut conn, "250-mail.demo.test\r\n250 AUTH PLAIN LOGIN\r\n").await;
       continue;
     }
     if line.to_ascii_uppercase().starts_with("AUTH ") {
-      seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
-      // Before STARTTLS the proxy must have forwarded the decoy, and the
-      // server refuses it. After the upgrade the real password is the
-      // only one that authenticates. The caller decides which reply by
-      // how many AUTH lines it has already seen: the first is the
-      // pre-upgrade refusal when this function is the post-upgrade half.
+      seen.lock().unwrap_or_else(PoisonError::into_inner).push(line);
       write_cmd(&mut conn, "235 2.7.0 Authentication successful\r\n").await;
       return;
     }
@@ -176,10 +165,10 @@ where
 }
 
 /// Submission dialogue that refuses AUTH until STARTTLS, recording both
-/// AUTH lines so the test can see the decoy and then the real password.
+/// AUTH lines so the test can see the cleartext AUTH and the TLS one.
 /// `refuse_once` answers the first STARTTLS with `454` and the next with
 /// `220`. `HELP`, `VRFY`, and `EXPN` stay in the cleartext loop.
-async fn serve_starttls<S>(mut conn: S, acceptor: TlsAcceptor, seen: Arc<Mutex<Vec<String>>>, mut refuse_once: bool)
+async fn serve_starttls<S>(mut conn: S, acceptor: TlsAcceptor, seen: Recorded, mut refuse_once: bool)
 where
   S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -187,7 +176,7 @@ where
   loop {
     let line = read_reply(&mut conn).await;
     let upper = line.to_ascii_uppercase();
-    if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+    if is_hello(&line) {
       write_cmd(&mut conn, "250-mail.demo.test\r\n250-STARTTLS\r\n250 AUTH PLAIN LOGIN\r\n").await;
       continue;
     }
@@ -196,7 +185,7 @@ where
       continue;
     }
     if upper.starts_with("AUTH ") {
-      seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
+      seen.lock().unwrap_or_else(PoisonError::into_inner).push(line);
       write_cmd(&mut conn, "530 5.7.0 Must issue a STARTTLS command first\r\n").await;
       continue;
     }
@@ -215,18 +204,66 @@ where
   }
 }
 
+fn assert_real_auth(line: &str) {
+  assert!(
+    line.contains(&plain_initial(USER, VALUE)),
+    "AUTH must carry the real password: {line}"
+  );
+  assert!(!line.contains(&plain_initial(USER, FAKE)), "AUTH must not carry the decoy: {line}");
+}
+
+struct StarttlsFixture {
+  proxy_addr: SocketAddr,
+  proxy: JoinHandle<()>,
+  stub: JoinHandle<()>,
+  stub_port: u16,
+  proxy_ca_pem: Vec<u8>,
+  seen: Recorded,
+  _stub_ca_dir: TempDir,
+}
+
+/// A `starttls=required` rule in front of a stub that runs the STARTTLS
+/// dialogue on its one connection.
+async fn starttls_fixture(refuse_once: bool) -> StarttlsFixture {
+  install_crypto_provider();
+  let proxy_ca = CertAuthority::generate().unwrap();
+  let stub_ca = CertAuthority::generate().unwrap();
+  let stub_cert = stub_ca.generate_domain_cert("localhost").unwrap();
+  let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
+  let bundle = tempdir().unwrap();
+  let bundle_path = bundle.path().join("ca.pem");
+  fs::write(&bundle_path, stub_ca.cert_pem()).unwrap();
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let stub_port = listener.local_addr().unwrap().port();
+  let cfg = cfg_with_db(
+    &format!("smtp://agent%40demo.test:{FAKE}@localhost:{stub_port}"),
+    &format!(
+      "smtp://agent%40demo.test:{VALUE}@localhost:{stub_port}?starttls=required&sslrootcert={}",
+      bundle_path.display()
+    ),
+  );
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &proxy_ca)).await;
+  let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
+  let stub_seen = Arc::clone(&seen);
+  let stub = tokio::spawn(async move {
+    let (conn, _) = listener.accept().await.unwrap();
+    serve_starttls(conn, acceptor, stub_seen, refuse_once).await;
+  });
+  StarttlsFixture {
+    proxy_addr,
+    proxy,
+    stub,
+    stub_port,
+    proxy_ca_pem: proxy_ca.cert_pem(),
+    seen,
+    _stub_ca_dir: bundle,
+  }
+}
+
 #[tokio::test]
 async fn smtp_auth_swaps_before_and_after_starttls() {
-  let fx = starttls_fixture().await;
-  let stub_seen = Arc::clone(&fx.seen);
-  let acceptor = fx.acceptor.clone();
-  let stub_task = tokio::spawn(async move {
-    let (conn, _) = fx.stub.accept().await.unwrap();
-    serve_starttls(conn, acceptor, stub_seen, false).await;
-  });
-
-  let stream = tunnel(fx.proxy_addr, fx.stub_port).await;
-  let mut conn = lettre_session(stream).await;
+  let fx = starttls_fixture(false).await;
+  let mut conn = lettre_session(connect_through_proxy(fx.proxy_addr, fx.stub_port).await).await;
   let refused = conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.unwrap_err();
   assert_eq!(refused.status().map(u16::from), Some(530), "{refused}");
   assert!(!refused.to_string().contains(VALUE), "{refused}");
@@ -235,24 +272,12 @@ async fn smtp_auth_swaps_before_and_after_starttls() {
   assert!(ok.has_code(235), "{ok:?}");
   assert!(!format!("{ok:?}").contains(VALUE), "{ok:?}");
   drop(conn);
-  let _ = tokio::time::timeout(Duration::from_secs(10), stub_task).await;
-  let recorded = fx.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+  let _ = timeout(Duration::from_secs(10), fx.stub).await;
+  let recorded = recorded(&fx.seen);
   assert_eq!(recorded.len(), 2, "{recorded:?}");
-  assert!(
-    recorded[0].contains(&plain_initial(USER, VALUE)),
-    "pre-upgrade AUTH must carry the real password: {}",
-    recorded[0]
-  );
-  assert!(
-    !recorded[0].contains(&plain_initial(USER, FAKE)),
-    "pre-upgrade AUTH must not carry the decoy"
-  );
-  assert!(
-    recorded[1].contains(&plain_initial(USER, VALUE)),
-    "post-upgrade AUTH must carry the real password: {}",
-    recorded[1]
-  );
-  assert!(!recorded[1].contains(&plain_initial(USER, FAKE)));
+  for line in &recorded {
+    assert_real_auth(line);
+  }
   fx.proxy.abort();
 }
 
@@ -260,14 +285,8 @@ async fn smtp_auth_swaps_before_and_after_starttls() {
 /// the AUTH that follows carries the real password.
 #[tokio::test]
 async fn help_then_starttls_still_swaps_auth() {
-  let fx = starttls_fixture().await;
-  let stub_seen = Arc::clone(&fx.seen);
-  let acceptor = fx.acceptor.clone();
-  let stub_task = tokio::spawn(async move {
-    let (conn, _) = fx.stub.accept().await.unwrap();
-    serve_starttls(conn, acceptor, stub_seen, false).await;
-  });
-  let mut conn = lettre_session(tunnel(fx.proxy_addr, fx.stub_port).await).await;
+  let fx = starttls_fixture(false).await;
+  let mut conn = lettre_session(connect_through_proxy(fx.proxy_addr, fx.stub_port).await).await;
   let help = conn.command(Help::new(None)).await.unwrap();
   assert!(help.has_code(250), "{help:?}");
   let vrfy = conn.command(Vrfy::new(USER.to_owned())).await.unwrap();
@@ -279,28 +298,18 @@ async fn help_then_starttls_still_swaps_auth() {
   assert!(ok.has_code(235), "{ok:?}");
   assert!(!format!("{ok:?}").contains(VALUE), "{ok:?}");
   drop(conn);
-  let _ = tokio::time::timeout(Duration::from_secs(10), stub_task).await;
-  let recorded = fx.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+  let _ = timeout(Duration::from_secs(10), fx.stub).await;
+  let recorded = recorded(&fx.seen);
   assert_eq!(recorded.len(), 1, "{recorded:?}");
-  assert!(
-    recorded[0].contains(&plain_initial(USER, VALUE)),
-    "post-upgrade AUTH must carry the real password: {}",
-    recorded[0]
-  );
+  assert_real_auth(&recorded[0]);
   fx.proxy.abort();
 }
 
 /// A `454` leaves the session in the opening. The next `STARTTLS` upgrades.
 #[tokio::test]
 async fn refused_starttls_then_retry_still_swaps_auth() {
-  let fx = starttls_fixture().await;
-  let stub_seen = Arc::clone(&fx.seen);
-  let acceptor = fx.acceptor.clone();
-  let stub_task = tokio::spawn(async move {
-    let (conn, _) = fx.stub.accept().await.unwrap();
-    serve_starttls(conn, acceptor, stub_seen, true).await;
-  });
-  let mut conn = lettre_session(tunnel(fx.proxy_addr, fx.stub_port).await).await;
+  let fx = starttls_fixture(true).await;
+  let mut conn = lettre_session(connect_through_proxy(fx.proxy_addr, fx.stub_port).await).await;
   let refused = conn.command(Starttls).await.unwrap_err();
   assert_eq!(refused.status().map(u16::from), Some(454), "{refused}");
   conn.starttls(tls_trusting(&fx.proxy_ca_pem, None), &hello()).await.unwrap();
@@ -308,69 +317,24 @@ async fn refused_starttls_then_retry_still_swaps_auth() {
   assert!(ok.has_code(235), "{ok:?}");
   assert!(!format!("{ok:?}").contains(VALUE), "{ok:?}");
   drop(conn);
-  let _ = tokio::time::timeout(Duration::from_secs(10), stub_task).await;
-  let recorded = fx.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+  let _ = timeout(Duration::from_secs(10), fx.stub).await;
+  let recorded = recorded(&fx.seen);
   assert_eq!(recorded.len(), 1, "{recorded:?}");
-  assert!(
-    recorded[0].contains(&plain_initial(USER, VALUE)),
-    "post-upgrade AUTH must carry the real password: {}",
-    recorded[0]
-  );
+  assert_real_auth(&recorded[0]);
   fx.proxy.abort();
 }
 
-struct StarttlsFixture {
-  proxy_addr: SocketAddr,
-  proxy: tokio::task::JoinHandle<()>,
-  stub: TcpListener,
-  stub_port: u16,
-  proxy_ca_pem: Vec<u8>,
-  acceptor: TlsAcceptor,
-  seen: Arc<Mutex<Vec<String>>>,
-  _stub_ca_dir: tempfile::TempDir,
-}
-
-async fn starttls_fixture() -> StarttlsFixture {
-  install_crypto_provider();
-  let proxy_ca = CertAuthority::generate().unwrap();
-  let stub_ca = CertAuthority::generate().unwrap();
-  let stub_cert = stub_ca.generate_domain_cert("localhost").unwrap();
-  let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
-  let bundle = tempfile::tempdir().unwrap();
-  let bundle_path = bundle.path().join("ca.pem");
-  std::fs::write(&bundle_path, stub_ca.cert_pem()).unwrap();
+/// Proxy for a cleartext `smtp://` rule in front of a raw stub listener.
+async fn cleartext_fixture() -> (TcpListener, u16, SocketAddr, JoinHandle<()>) {
+  let ca = CertAuthority::generate().unwrap();
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
-  let grants = vec![smtp_grant(
+  let stub_port = stub.local_addr().unwrap().port();
+  let cfg = cfg_with_db(
     &format!("smtp://agent%40demo.test:{FAKE}@localhost:{stub_port}"),
-    &format!(
-      "smtp://agent%40demo.test:{VALUE}@localhost:{stub_port}?starttls=required&sslrootcert={}",
-      bundle_path.display()
-    ),
-  )];
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(grants, &proxy_ca)).await;
-  StarttlsFixture {
-    proxy_addr,
-    proxy,
-    stub,
-    stub_port,
-    proxy_ca_pem: proxy_ca.cert_pem(),
-    acceptor,
-    seen: Arc::new(Mutex::new(Vec::new())),
-    _stub_ca_dir: bundle,
-  }
-}
-
-async fn tunnel(proxy_addr: SocketAddr, stub_port: u16) -> TcpStream {
-  let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
-  stream
-    .write_all(format!("CONNECT localhost:{stub_port} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-    .await
-    .unwrap();
-  let mut head = [0u8; 19];
-  stream.read_exact(&mut head).await.unwrap();
-  assert_eq!(&head, b"HTTP/1.1 200 OK\r\n\r\n");
-  stream
+    &format!("smtp://agent%40demo.test:{VALUE}@localhost:{stub_port}"),
+  );
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
+  (stub, stub_port, proxy_addr, proxy)
 }
 
 /// Server that advertises CHUNKING and accepts `BDAT` chunks. Records
@@ -383,7 +347,7 @@ where
   loop {
     let line = read_reply(&mut conn).await;
     let upper = line.to_ascii_uppercase();
-    if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+    if is_hello(&line) {
       write_cmd(&mut conn, "250-mail.demo.test\r\n250-PIPELINING\r\n250 CHUNKING\r\n").await;
       continue;
     }
@@ -396,7 +360,7 @@ where
       if n > 0 {
         conn.read_exact(&mut payload).await.unwrap();
       }
-      seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(payload);
+      seen.lock().unwrap_or_else(PoisonError::into_inner).push(payload);
       write_cmd(&mut conn, "250 2.0.0 chunk accepted\r\n").await;
       continue;
     }
@@ -415,7 +379,7 @@ fn bdat_size(line: &[u8]) -> Option<usize> {
   if !verb.eq_ignore_ascii_case(b"BDAT") {
     return None;
   }
-  let size = std::str::from_utf8(parts.next()?).ok()?;
+  let size = from_utf8(parts.next()?).ok()?;
   size.parse().ok()
 }
 
@@ -424,28 +388,15 @@ fn bdat_size(line: &[u8]) -> Option<usize> {
 #[tokio::test]
 async fn bdat_payload_is_passed_exactly() {
   let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-  let fx = mitm_fixture(|port| {
-    vec![smtp_grant(
-      &format!("smtp://agent%40demo.test:{FAKE}@localhost:{port}"),
-      &format!("smtp://agent%40demo.test:{VALUE}@localhost:{port}"),
-    )]
-  })
-  .await;
+  let (stub, stub_port, proxy_addr, proxy) = cleartext_fixture().await;
   let stub_seen = Arc::clone(&seen);
   let stub_task = tokio::spawn(async move {
-    let (conn, _) = fx.stub.accept().await.unwrap();
+    let (conn, _) = stub.accept().await.unwrap();
     serve_bdat(conn, stub_seen).await;
   });
 
-  let result = tokio::time::timeout(Duration::from_secs(5), async {
-    let mut stream = TcpStream::connect(fx.proxy_addr).await.unwrap();
-    stream
-      .write_all(format!("CONNECT localhost:{} HTTP/1.1\r\nHost: localhost\r\n\r\n", fx.stub_port).as_bytes())
-      .await
-      .unwrap();
-    let mut head = [0u8; 19];
-    stream.read_exact(&mut head).await.unwrap();
-    assert_eq!(&head, b"HTTP/1.1 200 OK\r\n\r\n");
+  let result = timeout(Duration::from_secs(5), async {
+    let mut stream = connect_through_proxy(proxy_addr, stub_port).await;
     let greeting = read_reply(&mut stream).await;
     assert!(greeting.starts_with("220"), "{greeting}");
     write_cmd(&mut stream, "EHLO client\r\n").await;
@@ -465,57 +416,43 @@ async fn bdat_payload_is_passed_exactly() {
     write_cmd(&mut stream, "QUIT\r\n").await;
   })
   .await;
-  fx.proxy.abort();
+  proxy.abort();
   result.expect("BDAT splice timed out");
-  let _ = tokio::time::timeout(Duration::from_secs(2), stub_task).await;
-  let recorded = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+  let _ = timeout(Duration::from_secs(2), stub_task).await;
+  let recorded = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
   assert_eq!(recorded, vec![b"hello".to_vec(), Vec::new()]);
 }
 
 /// A session that never upgrades stays cleartext upstream and still swaps.
 #[tokio::test]
 async fn smtp_cleartext_session_swaps_the_password() {
-  let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-  let fx = mitm_fixture(|port| {
-    vec![smtp_grant(
-      &format!("smtp://agent%40demo.test:{FAKE}@localhost:{port}"),
-      &format!("smtp://agent%40demo.test:{VALUE}@localhost:{port}"),
-    )]
-  })
-  .await;
+  let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
+  let (stub, stub_port, proxy_addr, proxy) = cleartext_fixture().await;
   let stub_seen = Arc::clone(&seen);
   let stub_task = tokio::spawn(async move {
-    let (conn, _) = fx.stub.accept().await.unwrap();
-    serve_submission(conn, None, stub_seen).await;
+    let (conn, _) = stub.accept().await.unwrap();
+    serve_submission(conn, stub_seen).await;
   });
 
-  let mut conn = lettre_session(tunnel(fx.proxy_addr, fx.stub_port).await).await;
+  let mut conn = lettre_session(connect_through_proxy(proxy_addr, stub_port).await).await;
   let ok = conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.unwrap();
   assert!(ok.has_code(235), "{ok:?}");
   assert!(!format!("{ok:?}").contains(VALUE), "{ok:?}");
   drop(conn);
-  let _ = tokio::time::timeout(Duration::from_secs(10), stub_task).await;
-  let recorded = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+  let _ = timeout(Duration::from_secs(10), stub_task).await;
+  let recorded = recorded(&seen);
   assert_eq!(recorded.len(), 1, "{recorded:?}");
-  assert!(
-    recorded[0].contains(&plain_initial(USER, VALUE)),
-    "cleartext AUTH must carry the real password: {}",
-    recorded[0]
-  );
-  assert!(
-    !recorded[0].contains(&plain_initial(USER, FAKE)),
-    "cleartext AUTH must not carry the decoy"
-  );
-  fx.proxy.abort();
+  assert_real_auth(&recorded[0]);
+  proxy.abort();
 }
 
 struct ImplicitTls {
   ca_pem: Vec<u8>,
   guest_port: u16,
-  seen: Arc<Mutex<Vec<String>>>,
-  stub: tokio::task::JoinHandle<()>,
-  serve: tokio::task::JoinHandle<Result<(), crate::Error>>,
-  _bundle: tempfile::TempDir,
+  seen: Recorded,
+  stub: JoinHandle<()>,
+  serve: JoinHandle<Result<(), ProxyError>>,
+  _bundle: TempDir,
 }
 
 async fn implicit_tls() -> ImplicitTls {
@@ -524,35 +461,31 @@ async fn implicit_tls() -> ImplicitTls {
   let stub_cert = ca.generate_domain_cert("localhost").unwrap();
   let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
-  let bundle = tempfile::tempdir().unwrap();
+  let stub_port = stub.local_addr().unwrap().port();
+  let bundle = tempdir().unwrap();
   let bundle_path = bundle.path().join("ca.pem");
-  std::fs::write(&bundle_path, ca.cert_pem()).unwrap();
-  let grants = vec![smtp_grant(
+  fs::write(&bundle_path, ca.cert_pem()).unwrap();
+  let cfg = cfg_with_db(
     &format!("smtps://agent%40demo.test:{FAKE}@localhost:{stub_port}"),
     &format!(
       "smtps://agent%40demo.test:{VALUE}@localhost:{stub_port}?sslrootcert={}",
       bundle_path.display()
     ),
-  )];
-  let state = test_state_with(grants, &ca);
+  );
+  let state = state_with(&cfg, &ca);
   let snapshot = state.snapshot();
-  let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
   let stub_seen = Arc::clone(&seen);
   let stub_task = tokio::spawn(async move {
     let (conn, _) = stub.accept().await.unwrap();
     let tls = acceptor.accept(conn).await.unwrap();
-    serve_submission(tls, None, stub_seen).await;
+    serve_submission(tls, stub_seen).await;
   });
   let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let guest_port = local_addr(&guest_listener).port();
-  let serve = tokio::spawn({
-    let state = Arc::clone(&state);
-    let snapshot = Arc::clone(&snapshot);
-    async move {
-      let (guest, _) = guest_listener.accept().await.unwrap();
-      serve_transparent_stream(guest, &state, snapshot.as_ref(), "127.0.0.1", stub_port, "127.0.0.1").await
-    }
+  let guest_port = guest_listener.local_addr().unwrap().port();
+  let serve = tokio::spawn(async move {
+    let (guest, _) = guest_listener.accept().await.unwrap();
+    serve_transparent_stream(guest, &state, snapshot.as_ref(), "127.0.0.1", stub_port, "127.0.0.1").await
   });
   ImplicitTls {
     ca_pem: ca.cert_pem(),
@@ -564,67 +497,40 @@ async fn implicit_tls() -> ImplicitTls {
   }
 }
 
-async fn implicit_session(fx: &ImplicitTls, tls: TlsParameters) -> AsyncSmtpConnection {
-  AsyncSmtpConnection::connect_tokio1(
+/// AUTH over implicit TLS against the transparent path. `tls` builds the
+/// guest's parameters from the CA; the proxy mints the leaf for the rule
+/// host whatever name the guest sends.
+async fn implicit_auth_swaps(tls: fn(&[u8], Option<Identity>) -> TlsParameters) {
+  let fx = implicit_tls().await;
+  let mut conn = AsyncSmtpConnection::connect_tokio1(
     ("127.0.0.1", fx.guest_port),
     Some(Duration::from_secs(10)),
     &hello(),
-    Some(tls),
+    Some(tls(&fx.ca_pem, None)),
     None,
   )
   .await
-  .unwrap()
-}
-
-fn assert_implicit_swapped(recorded: &[String]) {
-  assert_eq!(recorded.len(), 1, "{recorded:?}");
-  assert!(
-    recorded[0].contains(&plain_initial(USER, VALUE)),
-    "implicit TLS AUTH must carry the real password: {recorded:?}"
-  );
-  assert!(
-    !recorded[0].contains(&plain_initial(USER, FAKE)),
-    "implicit TLS AUTH must not carry the decoy"
-  );
-}
-
-#[tokio::test]
-async fn smtps_implicit_tls_swaps_the_password() {
-  let fx = implicit_tls().await;
-  let mut conn = implicit_session(&fx, tls_trusting(&fx.ca_pem, None)).await;
-  let ok = conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.unwrap();
-  assert!(ok.has_code(235), "{ok:?}");
-  assert!(!format!("{ok:?}").contains(VALUE), "{ok:?}");
-  drop(conn);
-  let _ = tokio::time::timeout(Duration::from_secs(10), fx.stub).await;
-  let recorded = fx.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-  assert_implicit_swapped(&recorded);
-  fx.serve.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn smtps_without_sni_mints_for_the_grant_host() {
-  let fx = implicit_tls().await;
-  let mut conn = implicit_session(&fx, tls_without_sni(&fx.ca_pem, None)).await;
+  .unwrap();
   assert_leaf_names_localhost(&conn.peer_certificate().unwrap());
   let ok = conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.unwrap();
   assert!(ok.has_code(235), "{ok:?}");
   assert!(!format!("{ok:?}").contains(VALUE), "{ok:?}");
   drop(conn);
-  let _ = tokio::time::timeout(Duration::from_secs(10), fx.stub).await;
-  let recorded = fx.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-  assert_implicit_swapped(&recorded);
+  let _ = timeout(Duration::from_secs(10), fx.stub).await;
+  let recorded = recorded(&fx.seen);
+  assert_eq!(recorded.len(), 1, "{recorded:?}");
+  assert_real_auth(&recorded[0]);
   fx.serve.await.unwrap().unwrap();
 }
 
-#[test]
-fn smtp_mtls_on_a_cleartext_fake_loads() {
-  let fake = format!("smtp://agent%40demo.test:{FAKE}@localhost:587");
-  let real = format!("smtps://agent%40demo.test:{VALUE}@localhost:465");
-  let grants = resolve_mtls_grants("SMTP_URL", &fake, &real).expect("mtls on an smtp fake loads");
-  let scope = grants.first().and_then(|grant| grant.smtp(None, 587)).expect("scope");
-  assert_eq!(scope.guest_tls, arkham_config::GuestTlsMode::Mtls);
-  assert!(!scope.is_downstream_tls);
+#[tokio::test]
+async fn smtps_implicit_tls_swaps_the_password() {
+  implicit_auth_swaps(tls_trusting).await;
+}
+
+#[tokio::test]
+async fn smtps_without_sni_mints_for_the_grant_host() {
+  implicit_auth_swaps(tls_without_sni).await;
 }
 
 /// Read one SMTP line, or `None` when the peer closes or the budget ends.
@@ -635,7 +541,7 @@ where
   let mut line = Vec::new();
   let mut buf = [0u8; 1];
   loop {
-    match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+    match timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
       Ok(Ok(1)) => {
         line.push(buf[0]);
         if buf[0] == b'\n' {
@@ -656,28 +562,27 @@ struct Counted<S> {
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
-  fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+  fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<IoResult<()>> {
     let before = buf.filled().len();
     let this = self.get_mut();
     let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
     if matches!(poll, Poll::Ready(Ok(()))) {
-      let n = buf.filled().len().saturating_sub(before);
-      let _ = this.read.fetch_add(n, Ordering::Relaxed);
+      this.read.fetch_add(buf.filled().len() - before, Ordering::Relaxed);
     }
     poll
   }
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
-  fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+  fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<IoResult<usize>> {
     Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
   }
 
-  fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+  fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
     Pin::new(&mut self.get_mut().inner).poll_flush(cx)
   }
 
-  fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+  fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
     Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
   }
 }
@@ -700,32 +605,30 @@ async fn accept_starttls_upstream(mut conn: TcpStream, acceptor: TlsAcceptor) ->
         auth: Vec::new(),
       };
     };
-    let upper = line.to_ascii_uppercase();
-    if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+    if is_hello(&line) {
       write_cmd(&mut conn, "250-mail.demo.test\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n").await;
       continue;
     }
-    if upper.starts_with("STARTTLS") {
+    if line.to_ascii_uppercase().starts_with("STARTTLS") {
       write_cmd(&mut conn, "220 2.0.0 Ready to start TLS\r\n").await;
       let read = Arc::new(AtomicUsize::new(0));
       let counted = Counted {
         inner: conn,
         read: Arc::clone(&read),
       };
-      let accepted = tokio::time::timeout(Duration::from_secs(5), acceptor.accept(counted)).await;
-      let Ok(Ok(tls)) = accepted else {
+      let Ok(Ok(tls)) = timeout(Duration::from_secs(5), acceptor.accept(counted)).await else {
         return StarttlsUpstream {
           tls: false,
           bytes: read.load(Ordering::Relaxed),
           auth: Vec::new(),
         };
       };
-      let auth = Arc::new(Mutex::new(Vec::new()));
+      let auth: Recorded = Arc::new(Mutex::new(Vec::new()));
       serve_authed(tls, Arc::clone(&auth)).await;
       return StarttlsUpstream {
         tls: true,
         bytes: read.load(Ordering::Relaxed),
-        auth: auth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+        auth: recorded(&auth),
       };
     }
     write_cmd(&mut conn, "502 5.5.2 unimplemented\r\n").await;
@@ -733,16 +636,10 @@ async fn accept_starttls_upstream(mut conn: TcpStream, acceptor: TlsAcceptor) ->
 }
 
 async fn guest_starttls_auth(proxy_addr: SocketAddr, stub_port: u16, tls: TlsParameters) -> Option<Vec<u8>> {
-  let stream = tunnel(proxy_addr, stub_port).await;
-  let Ok(mut conn) = AsyncSmtpConnection::connect_with_transport(Box::new(stream), &hello()).await else {
-    return None;
-  };
-  if conn.starttls(tls, &hello()).await.is_err() {
-    return None;
-  }
-  if conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.is_err() {
-    return None;
-  }
+  let stream = connect_through_proxy(proxy_addr, stub_port).await;
+  let mut conn = AsyncSmtpConnection::connect_with_transport(Box::new(stream), &hello()).await.ok()?;
+  conn.starttls(tls, &hello()).await.ok()?;
+  conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.ok()?;
   Some(conn.peer_certificate().unwrap())
 }
 
@@ -756,26 +653,26 @@ async fn smtp_mtls_starttls_without_a_client_certificate_sends_no_auth_upstream(
   let ca = CertAuthority::generate().unwrap();
   let stub_cert = ca.generate_domain_cert("localhost").unwrap();
   let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
-  let bundle_dir = tempfile::tempdir().unwrap();
+  let bundle_dir = tempdir().unwrap();
   let bundle = bundle_dir.path().join("ca.pem");
-  std::fs::write(&bundle, ca.cert_pem()).unwrap();
+  fs::write(&bundle, ca.cert_pem()).unwrap();
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
-  let fake = format!("smtp://agent%40demo.test:{FAKE}@localhost:{stub_port}");
-  let real = format!(
-    "smtp://agent%40demo.test:{VALUE}@localhost:{stub_port}?starttls=required&sslrootcert={}",
-    bundle.display()
-  );
-  let grants = resolve_mtls_grants("SMTP_URL", &fake, &real).expect("smtp starttls with mtls still loads");
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(grants, &ca)).await;
-  let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+  let stub_port = stub.local_addr().unwrap().port();
+  let cfg = with_guest_mtls(cfg_with_db(
+    &format!("smtp://agent%40demo.test:{FAKE}@localhost:{stub_port}"),
+    &format!(
+      "smtp://agent%40demo.test:{VALUE}@localhost:{stub_port}?starttls=required&sslrootcert={}",
+      bundle.display()
+    ),
+  ));
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
+  let (tx, mut rx) = channel(2);
   let stub_task = tokio::spawn(async move {
     for _ in 0..2 {
-      let Ok(Ok((conn, _))) = tokio::time::timeout(Duration::from_secs(10), stub.accept()).await else {
+      let Ok(Ok((conn, _))) = timeout(Duration::from_secs(10), stub.accept()).await else {
         return;
       };
-      let report = accept_starttls_upstream(conn, acceptor.clone()).await;
-      if tx.send(report).await.is_err() {
+      if tx.send(accept_starttls_upstream(conn, acceptor.clone()).await).await.is_err() {
         return;
       }
     }
@@ -788,14 +685,8 @@ async fn smtp_mtls_starttls_without_a_client_certificate_sends_no_auth_upstream(
   let control = rx.recv().await.unwrap();
   assert!(control.tls, "client certificate did not open upstream TLS");
   assert!(control.bytes > 0, "client certificate did not reach the upstream TLS handshake");
-  assert!(
-    control.auth.iter().any(|line| line.contains(&plain_initial(USER, VALUE))),
-    "client certificate did not deliver the real credential upstream"
-  );
-  assert!(
-    control.auth.iter().all(|line| !line.contains(&plain_initial(USER, FAKE))),
-    "client certificate delivered the decoy upstream"
-  );
+  assert_eq!(control.auth.len(), 1, "{:?}", control.auth);
+  assert_real_auth(&control.auth[0]);
 
   let authed = guest_starttls_auth(proxy_addr, stub_port, tls_without_sni(&ca_pem, None)).await;
   assert!(authed.is_none(), "certless guest completed STARTTLS");

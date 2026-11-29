@@ -1,5 +1,11 @@
-//! Test-only environment isolation: a [`test_context`] context that points the
-//! process at a private home directory so tests never read or write the real one.
+//! Test-only harnesses. [`IsolatedHome`] is a [`test_context`] context that
+//! points the process at a private home directory so tests never read or
+//! write the real one. The wire drivers ([`run_split`], [`feed_parts`],
+//! [`CutPend`]) feed a substitution machine across arbitrary chunk cuts.
+
+mod wire;
+
+pub use wire::{CutPend, block_on, feed_parts, run_split, run_split_h2, run_split_parts};
 
 use std::{
   env,

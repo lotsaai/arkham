@@ -22,12 +22,13 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use arkham_config::{Grant, Scheme};
 use base64::Engine as _;
 use secrecy::ExposeSecret as _;
 use smtp_proto::{AUTH_LOGIN, AUTH_OAUTHBEARER, AUTH_PLAIN, AUTH_XOAUTH2, Request};
 
-use arkham_transport::{Direction, Hit, Location, Raw, Rewritten, Wire};
+use arkham_transport::{CredentialPair, Hit, Location, Raw, Rewritten, Wire};
+
+use crate::config::SmtpScope;
 
 /// Cap for one buffered AUTH line. A real AUTH command is a few kilobytes;
 /// anything past this is a drip or an attack, never an auth command.
@@ -45,7 +46,7 @@ const DATA_END: &[u8] = b"\r\n.\r\n";
 const SASL_SEP: u8 = 0x01;
 
 /// One SMTP direction leg.
-pub(crate) struct Smtp {
+pub(crate) struct SmtpWire {
   /// Parse state. `None` on the response leg.
   down: Option<Down>,
   /// Reply redaction. `None` on the request leg.
@@ -63,9 +64,7 @@ struct Down {
   /// Suffix of a `DATA` body that may still grow into [`DATA_END`].
   tail: Vec<u8>,
   phase: Phase,
-  /// AUTH payloads are rewritten when this is set. Cleartext and TLS both set it.
-  protected: bool,
-  creds: Option<Creds>,
+  creds: Creds,
   /// Guest-bound bytes queued for [`Wire::take_reply`].
   reply: Option<Vec<u8>>,
   closed: bool,
@@ -179,7 +178,7 @@ enum Phase {
   },
 }
 
-/// The credential pair one grant contributes to this connection.
+/// The credential pair one rule contributes to this connection.
 struct Creds {
   fake_user: Vec<u8>,
   real_user: Vec<u8>,
@@ -188,57 +187,46 @@ struct Creds {
   label: String,
 }
 
-impl Smtp {
-  /// Fresh leg. A direction with no covering grant still frames `DATA` and
-  /// `BDAT`; it just has nothing to swap. Upstream is always [`Raw`].
-  pub(crate) fn new(grants: &[Grant], host: &str, port: u16, dir: Direction) -> Self {
-    let creds = grants.iter().find_map(|grant| {
-      let scope = grant.smtp(Some(host), port)?;
-      Some(Creds {
-        fake_user: scope.downstream.user.as_bytes().to_vec(),
-        real_user: scope.upstream.user.as_bytes().to_vec(),
-        fake_pass: scope.downstream.password.expose_secret().as_bytes().to_vec(),
-        real_pass: scope.upstream.password.expose_secret().as_bytes().to_vec(),
-        label: grant.credential().map_or_default(|credential| credential.label.clone()),
-      })
-    });
+impl SmtpWire {
+  /// Both legs of one rule. They share one [`DataGate`]: the downstream leg
+  /// counts commands, and the upstream leg reads the reply that answers
+  /// `DATA` and redacts the real password through [`Raw`] at any length.
+  pub(crate) fn pair(scope: &SmtpScope, label: &str) -> (Self, Self) {
+    let fake_pass = scope.downstream.password.expose_secret().as_bytes();
+    let real_pass = scope.upstream.password.expose_secret().as_bytes();
     let gate = Arc::new(DataGate::new());
-    match dir {
-      Direction::Downstream => Self {
-        down: Some(Down {
-          buf: Vec::new(),
-          tail: Vec::new(),
-          phase: Phase::Command,
-          protected: false,
-          creds,
-          reply: None,
-          closed: false,
-          gate: Arc::clone(&gate),
-        }),
-        raw: None,
-        gate,
-        scan: ReplyScan::default(),
-      },
-      Direction::Upstream => Self {
-        down: None,
-        raw: Some(Raw::length_changing(grants, Scheme::Smtp, host, port, Direction::Upstream)),
-        gate,
-        scan: ReplyScan::default(),
-      },
-    }
-  }
-
-  /// Both legs share one [`DataGate`]. The downstream leg counts
-  /// commands; the upstream leg reads the reply that answers `DATA`.
-  pub(crate) fn share_data_gate(downstream: &Smtp, upstream: &mut Smtp) {
-    upstream.gate = Arc::clone(&downstream.gate);
-  }
-
-  /// Allow AUTH rewriting for the rest of the session.
-  pub(crate) fn set_protected(&mut self, protected: bool) {
-    if let Some(down) = self.down.as_mut() {
-      down.protected = protected;
-    }
+    let down = Self {
+      down: Some(Down {
+        buf: Vec::new(),
+        tail: Vec::new(),
+        phase: Phase::Command,
+        creds: Creds {
+          fake_user: scope.downstream.user.as_bytes().to_vec(),
+          real_user: scope.upstream.user.as_bytes().to_vec(),
+          fake_pass: fake_pass.to_vec(),
+          real_pass: real_pass.to_vec(),
+          label: label.to_string(),
+        },
+        reply: None,
+        closed: false,
+        gate: Arc::clone(&gate),
+      }),
+      raw: None,
+      gate: Arc::clone(&gate),
+      scan: ReplyScan::default(),
+    };
+    let redact = CredentialPair {
+      needle: real_pass.to_vec(),
+      replacement: fake_pass.to_vec(),
+      label: label.to_string(),
+    };
+    let up = Self {
+      down: None,
+      raw: Some(Raw::from_pairs(vec![redact])),
+      gate,
+      scan: ReplyScan::default(),
+    };
+    (down, up)
   }
 
   /// True while the next guest line is an AUTH continuation, not a verb.
@@ -289,7 +277,7 @@ impl Smtp {
   }
 }
 
-impl Wire for Smtp {
+impl Wire for SmtpWire {
   async fn feed<'a>(&mut self, chunk: &'a [u8]) -> (Rewritten<'a>, Vec<Hit>) {
     if self.down.is_some() {
       let (out, hits) = self.feed_down(chunk);
@@ -532,35 +520,22 @@ fn rewrite_down_line(line: &[u8], down: &mut Down) -> (Vec<u8>, Vec<Hit>) {
   if down.phase != Phase::Command && is_command(line) {
     down.phase = Phase::Command;
   }
-  let protected = down.protected;
   match down.phase {
     Phase::Plain => {
       down.phase = Phase::Command;
-      let Some(creds) = down.creds.as_ref() else {
-        return (line.to_vec(), Vec::new());
-      };
-      rewrite_plain_line(line, creds, protected)
+      rewrite_plain_line(line, &down.creds)
     }
     Phase::LoginUser => {
       down.phase = Phase::LoginPass;
-      let Some(creds) = down.creds.as_ref() else {
-        return (line.to_vec(), Vec::new());
-      };
-      rewrite_token_line(line, &creds.fake_user, &creds.real_user, creds, protected)
+      rewrite_token_line(line, &down.creds.fake_user, &down.creds.real_user, &down.creds)
     }
     Phase::LoginPass => {
       down.phase = Phase::Command;
-      let Some(creds) = down.creds.as_ref() else {
-        return (line.to_vec(), Vec::new());
-      };
-      rewrite_token_line(line, &creds.fake_pass, &creds.real_pass, creds, protected)
+      rewrite_token_line(line, &down.creds.fake_pass, &down.creds.real_pass, &down.creds)
     }
     Phase::Bearer => {
       down.phase = Phase::Command;
-      let Some(creds) = down.creds.as_ref() else {
-        return (line.to_vec(), Vec::new());
-      };
-      rewrite_bearer_line(line, creds, protected)
+      rewrite_bearer_line(line, &down.creds)
     }
     Phase::Command => rewrite_command(line, down, cmd),
     Phase::Data { .. } | Phase::Bdat { .. } => (line.to_vec(), Vec::new()),
@@ -606,22 +581,15 @@ fn rewrite_auth(line: &[u8], down: &mut Down, mechanism: u64, initial: &str) -> 
         down.phase = Phase::Plain;
         return (line.to_vec(), Vec::new());
       };
-      let protected = down.protected;
-      let Some(creds) = down.creds.as_ref() else {
-        return (line.to_vec(), Vec::new());
-      };
-      rewrite_auth_arg(line, b"PLAIN", arg, ending, creds, protected, rewrite_plain_raw)
+      rewrite_auth_arg(line, b"PLAIN", arg, ending, &down.creds, rewrite_plain_raw)
     }
     AUTH_LOGIN => {
       let Some(arg) = initial else {
         down.phase = Phase::LoginUser;
         return (line.to_vec(), Vec::new());
       };
-      let protected = down.protected;
-      let Some(creds) = down.creds.as_ref() else {
-        return (line.to_vec(), Vec::new());
-      };
-      let (rewritten, hits) = rewrite_token_line(&join_line(arg, ending), &creds.fake_user, &creds.real_user, creds, protected);
+      let creds = &down.creds;
+      let (rewritten, hits) = rewrite_token_line(&join_line(arg, ending), &creds.fake_user, &creds.real_user, creds);
       down.phase = Phase::LoginPass;
       let arg_body = line_body(&rewritten);
       (join_auth(b"LOGIN", Some(arg_body), ending), hits)
@@ -638,11 +606,7 @@ fn rewrite_bearer(line: &[u8], down: &mut Down, mech: &[u8], initial: Option<&[u
     down.phase = Phase::Bearer;
     return (line.to_vec(), Vec::new());
   };
-  let protected = down.protected;
-  let Some(creds) = down.creds.as_ref() else {
-    return (line.to_vec(), Vec::new());
-  };
-  rewrite_auth_arg(line, mech, arg, ending, creds, protected, rewrite_bearer_raw)
+  rewrite_auth_arg(line, mech, arg, ending, &down.creds, rewrite_bearer_raw)
 }
 
 /// Size on `BDAT <n> [LAST]`. A line the parser rejects is `None`.
@@ -664,13 +628,13 @@ fn parse_command(line: &[u8]) -> Option<Request<Cow<'_, str>>> {
 }
 
 /// `STARTTLS`, as the parser names it.
-pub(super) fn is_starttls(line: &[u8]) -> bool {
+pub(crate) fn is_starttls(line: &[u8]) -> bool {
   matches!(parse_command(line), Some(Request::StartTls))
 }
 
 /// Pre-transaction commands the cleartext opening still forwards itself.
 /// Transaction commands belong to the relay.
-pub(super) fn is_opening_command(line: &[u8]) -> bool {
+pub(crate) fn is_opening_command(line: &[u8]) -> bool {
   matches!(
     parse_command(line),
     Some(
@@ -694,25 +658,24 @@ fn rewrite_auth_arg(
   arg: &[u8],
   ending: &[u8],
   creds: &Creds,
-  protected: bool,
-  rewrite: fn(&[u8], &Creds, bool) -> Option<Vec<u8>>,
+  rewrite: fn(&[u8], &Creds) -> Option<Vec<u8>>,
 ) -> (Vec<u8>, Vec<Hit>) {
   let Some(raw) = b64_decode(arg) else {
     return (line.to_vec(), Vec::new());
   };
-  let Some(rewritten) = rewrite(&raw, creds, protected) else {
+  let Some(rewritten) = rewrite(&raw, creds) else {
     return (line.to_vec(), Vec::new());
   };
   (join_auth(mech, Some(&b64_encode(&rewritten)), ending), vec![hit(creds)])
 }
 
 /// A continuation line carrying a SASL PLAIN payload.
-fn rewrite_plain_line(line: &[u8], creds: &Creds, protected: bool) -> (Vec<u8>, Vec<Hit>) {
+fn rewrite_plain_line(line: &[u8], creds: &Creds) -> (Vec<u8>, Vec<Hit>) {
   let body = line_body(line);
   let Some(raw) = b64_decode(body) else {
     return (line.to_vec(), Vec::new());
   };
-  let Some(rewritten) = rewrite_plain_raw(&raw, creds, protected) else {
+  let Some(rewritten) = rewrite_plain_raw(&raw, creds) else {
     return (line.to_vec(), Vec::new());
   };
   let mut out = b64_encode(&rewritten);
@@ -721,8 +684,8 @@ fn rewrite_plain_line(line: &[u8], creds: &Creds, protected: bool) -> (Vec<u8>, 
 }
 
 /// A continuation line whose whole payload is one token (LOGIN user or password).
-fn rewrite_token_line(line: &[u8], from: &[u8], to: &[u8], creds: &Creds, protected: bool) -> (Vec<u8>, Vec<Hit>) {
-  if !protected || from == to {
+fn rewrite_token_line(line: &[u8], from: &[u8], to: &[u8], creds: &Creds) -> (Vec<u8>, Vec<Hit>) {
+  if from == to {
     return (line.to_vec(), Vec::new());
   }
   let Some(raw) = b64_decode(line_body(line)) else {
@@ -737,11 +700,11 @@ fn rewrite_token_line(line: &[u8], from: &[u8], to: &[u8], creds: &Creds, protec
 }
 
 /// A continuation line carrying an XOAUTH2 or OAUTHBEARER payload.
-fn rewrite_bearer_line(line: &[u8], creds: &Creds, protected: bool) -> (Vec<u8>, Vec<Hit>) {
+fn rewrite_bearer_line(line: &[u8], creds: &Creds) -> (Vec<u8>, Vec<Hit>) {
   let Some(raw) = b64_decode(line_body(line)) else {
     return (line.to_vec(), Vec::new());
   };
-  let Some(rewritten) = rewrite_bearer_raw(&raw, creds, protected) else {
+  let Some(rewritten) = rewrite_bearer_raw(&raw, creds) else {
     return (line.to_vec(), Vec::new());
   };
   let mut out = b64_encode(&rewritten);
@@ -750,10 +713,7 @@ fn rewrite_bearer_line(line: &[u8], creds: &Creds, protected: bool) -> (Vec<u8>,
 }
 
 /// SASL PLAIN: `authzid NUL authcid NUL password`.
-fn rewrite_plain_raw(raw: &[u8], creds: &Creds, protected: bool) -> Option<Vec<u8>> {
-  if !protected {
-    return None;
-  }
+fn rewrite_plain_raw(raw: &[u8], creds: &Creds) -> Option<Vec<u8>> {
   let (zid, cid, pass) = split_plain(raw)?;
   let mut cid_out = cid.to_vec();
   let mut pass_out = pass.to_vec();
@@ -786,10 +746,7 @@ fn rewrite_plain_raw(raw: &[u8], creds: &Creds, protected: bool) -> Option<Vec<u
 
 /// XOAUTH2 (`user=…\x01auth=Bearer …\x01\x01`) and OAUTHBEARER
 /// (`n,a=…,\x01…auth=Bearer …\x01\x01`). The bearer token is the password.
-fn rewrite_bearer_raw(raw: &[u8], creds: &Creds, protected: bool) -> Option<Vec<u8>> {
-  if !protected {
-    return None;
-  }
+fn rewrite_bearer_raw(raw: &[u8], creds: &Creds) -> Option<Vec<u8>> {
   let mut spans: Vec<(usize, usize, Vec<u8>)> = Vec::new();
   if creds.fake_pass != creds.real_pass
     && let Some((start, end)) = marked_span(raw, b"auth=Bearer ", |byte| byte == SASL_SEP)
@@ -920,72 +877,31 @@ fn trim_ascii(text: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_config::{Credential, GuestTlsMode, SmtpLeg, SmtpScope};
-  use secrecy::SecretString;
+  use crate::fixture::scope;
 
   const FAKE_USER: &str = "agent@demo.test";
   const REAL_USER: &str = "agent@demo.test";
   const FAKE_PASS: &str = "fake-smtp-pass"; // betterleaks:allow
   const REAL_PASS: &str = "real-smtp-pass"; // betterleaks:allow
 
-  fn scope(fake_user: &str, real_user: &str, fake_pass: &str, real_pass: &str) -> SmtpScope {
-    SmtpScope {
-      downstream: SmtpLeg {
-        host: "mail".into(),
-        port: 587,
-        user: fake_user.into(),
-        password: SecretString::from(fake_pass),
-      },
-      is_downstream_tls: false,
-      upstream: SmtpLeg {
-        host: "mail".into(),
-        port: 587,
-        user: real_user.into(),
-        password: SecretString::from(real_pass),
-      },
-      is_upstream_tls: false,
-      starttls_required: true,
-      root_cert: None,
-      client_cert: None,
-      client_key: None,
-      guest_tls: GuestTlsMode::default(),
-    }
+  /// Both legs of one rule, sharing the `DATA` reply permit.
+  fn legs(fake_user: &str, real_user: &str, fake_pass: &str, real_pass: &str) -> (SmtpWire, SmtpWire) {
+    SmtpWire::pair(&scope(fake_user, real_user, fake_pass, real_pass), "smtp")
   }
 
-  fn grant(fake_user: &str, real_user: &str) -> Vec<Grant> {
-    grant_pass(fake_user, real_user, FAKE_PASS, REAL_PASS)
+  fn pair() -> (SmtpWire, SmtpWire) {
+    legs(FAKE_USER, REAL_USER, FAKE_PASS, REAL_PASS)
   }
 
-  fn grant_pass(fake_user: &str, real_user: &str, fake_pass: &str, real_pass: &str) -> Vec<Grant> {
-    vec![Grant::Smtp {
-      credential: Credential {
-        label: "smtp".into(),
-        fake: fake_pass.into(),
-        value: SecretString::from(real_pass),
-      },
-      scope: Box::new(scope(fake_user, real_user, fake_pass, real_pass)),
-    }]
+  fn down() -> SmtpWire {
+    pair().0
   }
 
-  fn down() -> Smtp {
-    let mut machine = Smtp::new(&grant(FAKE_USER, REAL_USER), "mail", 587, Direction::Downstream);
-    machine.set_protected(true);
-    machine
+  fn up() -> SmtpWire {
+    pair().1
   }
 
-  fn up() -> Smtp {
-    Smtp::new(&grant(FAKE_USER, REAL_USER), "mail", 587, Direction::Upstream)
-  }
-
-  /// Downstream and upstream legs that share the `DATA` reply permit.
-  fn pair() -> (Smtp, Smtp) {
-    let down_leg = down();
-    let mut up_leg = up();
-    Smtp::share_data_gate(&down_leg, &mut up_leg);
-    (down_leg, up_leg)
-  }
-
-  async fn emit(machine: &mut Smtp, chunk: &[u8]) -> (Vec<u8>, usize) {
+  async fn emit(machine: &mut SmtpWire, chunk: &[u8]) -> (Vec<u8>, usize) {
     match machine.feed(chunk).await {
       (Rewritten::Emit(bytes), hits) => (bytes.into_owned(), hits.len()),
       (Rewritten::Hold, hits) => (Vec::new(), hits.len()),
@@ -995,7 +911,7 @@ mod tests {
 
   /// Downstream tests use [`emit`]. Upstream [`Raw`] may hold a suffix; this
   /// flushes it so a complete reply is asserted whole.
-  async fn emit_flushed(machine: &mut Smtp, chunk: &[u8]) -> (Vec<u8>, usize) {
+  async fn emit_flushed(machine: &mut SmtpWire, chunk: &[u8]) -> (Vec<u8>, usize) {
     let (mut out, hits) = emit(machine, chunk).await;
     let (rest, more) = emit(machine, &[]).await;
     out.extend_from_slice(&rest);
@@ -1017,8 +933,7 @@ mod tests {
 
   #[tokio::test]
   async fn plain_inline_swaps_a_different_user() {
-    let mut machine = Smtp::new(&grant("guest@demo.test", "real@demo.test"), "mail", 587, Direction::Downstream);
-    machine.set_protected(true);
+    let mut machine = legs("guest@demo.test", "real@demo.test", FAKE_PASS, REAL_PASS).0;
     let line = format!("AUTH PLAIN {}\r\n", plain("guest@demo.test", FAKE_PASS));
     let (out, hits) = emit(&mut machine, line.as_bytes()).await;
     assert_eq!(hits, 1);
@@ -1035,16 +950,6 @@ mod tests {
     let (out, hits) = emit(&mut machine, payload.as_bytes()).await;
     assert_eq!(hits, 1);
     assert_eq!(out, format!("{}\r\n", plain(REAL_USER, REAL_PASS)).into_bytes());
-  }
-
-  #[tokio::test]
-  async fn plain_before_protect_is_forwarded_unchanged() {
-    let mut machine = Smtp::new(&grant(FAKE_USER, REAL_USER), "mail", 587, Direction::Downstream);
-    machine.set_protected(false);
-    let line = format!("AUTH PLAIN {}\r\n", plain(FAKE_USER, FAKE_PASS));
-    let (out, hits) = emit(&mut machine, line.as_bytes()).await;
-    assert_eq!(hits, 0);
-    assert_eq!(out, line.as_bytes());
   }
 
   #[tokio::test]
@@ -1090,8 +995,7 @@ mod tests {
 
   #[tokio::test]
   async fn oauthbearer_swaps_the_bearer() {
-    let mut machine = Smtp::new(&grant("guest@demo.test", "real@demo.test"), "mail", 587, Direction::Downstream);
-    machine.set_protected(true);
+    let mut machine = legs("guest@demo.test", "real@demo.test", FAKE_PASS, REAL_PASS).0;
     let raw = format!("n,a=guest@demo.test,\x01host=mail\x01auth=Bearer {FAKE_PASS}\x01\x01");
     let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
     let (out, hits) = emit(&mut machine, format!("AUTH OAUTHBEARER {encoded}\r\n").as_bytes()).await;
@@ -1143,7 +1047,7 @@ mod tests {
 
   #[tokio::test]
   async fn response_redacts_the_password_and_leaves_the_username() {
-    let mut machine = Smtp::new(&grant("guest@demo.test", "a"), "mail", 587, Direction::Upstream);
+    let mut machine = legs("guest@demo.test", "a", FAKE_PASS, REAL_PASS).1;
     let line = format!("535 5.7.8 a rejected {REAL_PASS}\r\n");
     let (out, hits) = emit_flushed(&mut machine, line.as_bytes()).await;
     assert_eq!(hits, 1);
@@ -1249,12 +1153,7 @@ mod tests {
   #[tokio::test]
   async fn response_redacts_a_longer_real_password() {
     const LONG_REAL: &str = "real-smtp-pass-extended"; // betterleaks:allow
-    let mut machine = Smtp::new(
-      &grant_pass(FAKE_USER, REAL_USER, FAKE_PASS, LONG_REAL),
-      "mail",
-      587,
-      Direction::Upstream,
-    );
+    let mut machine = legs(FAKE_USER, REAL_USER, FAKE_PASS, LONG_REAL).1;
     let line = format!("535 5.7.8 authentication failed for {LONG_REAL}\r\n");
     let split = line.find(LONG_REAL).unwrap().saturating_add(4);
     let (head, head_hits) = emit(&mut machine, line.as_bytes().get(..split).unwrap_or(&[])).await;
@@ -1308,10 +1207,7 @@ mod tests {
       fn arbitrary_bytes_do_not_panic(chunks in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..80), 0..6)) {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-          let mut down = Smtp::new(&grant(FAKE_USER, REAL_USER), "mail", 587, Direction::Downstream);
-          down.set_protected(true);
-          let mut up_leg = Smtp::new(&grant(FAKE_USER, REAL_USER), "mail", 587, Direction::Upstream);
-          Smtp::share_data_gate(&down, &mut up_leg);
+          let (mut down, mut up_leg) = pair();
           for chunk in &chunks {
             let _ = down.feed(chunk).await;
             let _ = up_leg.feed(chunk).await;

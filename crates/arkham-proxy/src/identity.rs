@@ -9,7 +9,7 @@
 //! `match` on the picked protocol in the crate; every arm lives in its
 //! vertical under `transports/` or in a protocol crate behind [`Route`].
 
-use arkham_config::{AmqpScope, Grant, LdapScope, NatsScope, ResolvedConfig, Scheme, SmtpScope, SshScope};
+use arkham_config::{AmqpScope, Grant, LdapScope, NatsScope, ResolvedConfig, Scheme, SshScope};
 use arkham_transport::{Conn, Route};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
@@ -72,9 +72,6 @@ pub(crate) enum Expect<'a> {
   Raw,
   /// A connection-string rule a protocol crate parsed: that crate serves it.
   Route(&'a dyn Route),
-  /// An `smtp://` or `smtps://` scope: SMTP framing. Implicit TLS settles
-  /// before the dialogue; `STARTTLS` upgrades the same sockets mid-session.
-  Smtp(&'a SmtpScope),
   /// An `ldap://` or `ldaps://` scope: BER LDAP, each string stating how
   /// its leg opens. A cleartext leg may upgrade with `StartTLS`.
   Ldap(&'a LdapScope),
@@ -101,7 +98,6 @@ impl PartialEq for Expect<'_> {
   fn eq(&self, other: &Self) -> bool {
     match (self, other) {
       (Expect::Route(a), Expect::Route(b)) => std::ptr::addr_eq(*a, *b),
-      (Expect::Smtp(a), Expect::Smtp(b)) => std::ptr::eq(*a, *b),
       (Expect::Ldap(a), Expect::Ldap(b)) => std::ptr::eq(*a, *b),
       (Expect::Nats(a), Expect::Nats(b)) => std::ptr::eq(*a, *b),
       (Expect::Amqp(a), Expect::Amqp(b)) => std::ptr::eq(*a, *b),
@@ -118,9 +114,6 @@ impl Eq for Expect<'_> {}
 pub(crate) fn expect<'a>(grants: &'a [Grant], routes: &'a [Box<dyn Route>], host: Option<&str>, port: u16) -> Expect<'a> {
   if let Some(route) = routes.iter().find(|route| route.covers(host, port)) {
     return Expect::Route(route.as_ref());
-  }
-  if let Some(scope) = grants.iter().find_map(|grant| grant.smtp(host, port)) {
-    return Expect::Smtp(scope);
   }
   if let Some(scope) = grants.iter().find_map(|grant| grant.ldap(host, port)) {
     return Expect::Ldap(scope);
@@ -174,8 +167,6 @@ impl<'a> Expect<'a> {
       Expect::Tls => state.https.serve(ServeStream { guest, params, scope: &() }).await,
       // Declared by a protocol crate: it settles both legs and relays.
       Expect::Route(route) => route.serve(Box::new(guest), params.conn()).await.map_err(Error::from),
-      // Declared SMTP: implicit TLS settles first; STARTTLS upgrades later.
-      Expect::Smtp(scope) => state.smtp.serve(ServeStream { guest, params, scope }).await,
       // Declared LDAP: cleartext may StartTLS; LDAPS settles both legs first.
       Expect::Ldap(scope) => state.ldap.serve(ServeStream { guest, params, scope }).await,
       // Declared NATS: INFO stays cleartext unless the real string asks for TLS first.
@@ -324,36 +315,6 @@ mod tests {
       "another host does not"
     );
   }
-  #[test]
-  fn an_smtp_grant_routes_to_the_smtp_arm_and_only_its_port() {
-    let scope = SmtpScope::from_strings(
-      "smtp://agent:fake@mail.internal:587",                   // betterleaks:allow
-      "smtp://agent:real@mail.internal:587?starttls=required", // betterleaks:allow
-    )
-    .unwrap();
-    let grants = vec![Grant::Smtp {
-      credential: Credential {
-        label: "smtp".into(),
-        fake: "fake".into(),
-        value: SecretString::from("real"),
-      },
-      scope: Box::new(scope),
-    }];
-    let Expect::Smtp(found) = expect(&grants, &[], Some("mail.internal"), 587) else {
-      panic!("an smtp grant resolves to the smtp arm")
-    };
-    assert!(found.starttls_required);
-    assert!(
-      matches!(expect(&grants, &[], None, 587), Expect::Smtp(other) if std::ptr::eq(other, found)),
-      "port alone routes"
-    );
-    assert_eq!(
-      expect(&grants, &[], Some("mail.internal"), 25),
-      Expect::Splice,
-      "another port does not"
-    );
-  }
-
   #[test]
   fn a_nats_grant_routes_to_the_nats_arm_and_only_its_port() {
     let grants = crate::transports::nats_grants(

@@ -2,14 +2,16 @@
 name = "arkham-test-support"
 version = "0.3.41"
 edition = "2024"
-description = "Test-only environment isolation harness"
+description = "Test-only harnesses: environment isolation and the wire-machine split drivers"
 license = "Apache-2.0"
 repository = "https://github.com/casualjim/arkham"
 publish = false
 
 [dependencies]
+arkham-transport = { workspace = true }
 tempfile = { workspace = true }
 test-context = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true
