@@ -93,21 +93,6 @@ fn assert_mtls_loads(fake: &str, real: &str) {
   assert_eq!(mode, GuestTlsMode::Mtls);
 }
 
-/// A resolved postgres scope, through [`resolve`] exactly as serve does.
-fn postgres_scope(fake: &str, real: &str) -> PostgresScope {
-  let resolved = resolve(&cfg_with_db(fake, real), &[]).unwrap();
-  let Some(Grant::Postgres { scope, .. }) = resolved.grants.first() else {
-    panic!("a postgres rule resolves to a postgres grant");
-  };
-  (**scope).clone()
-}
-
-/// A resolved postgres grant.
-fn postgres_grant(fake: &str, real: &str) -> Grant {
-  let resolved = resolve(&cfg_with_db(fake, real), &[]).unwrap();
-  resolved.grants.into_iter().next().unwrap()
-}
-
 #[test]
 fn ldap_grant_answers_for_ldap_schemes() {
   let grant = connection_grant(
@@ -912,7 +897,6 @@ fn a_tcp_scope_is_not_an_https_scope() {
 fn bad_entries_error() {
   "gopher://h".parse::<EndpointScope>().unwrap_err();
   "tcp://h".parse::<EndpointScope>().unwrap_err();
-  "postgres://*:5432".parse::<EndpointScope>().unwrap_err();
   "https://".parse::<EndpointScope>().unwrap_err();
   "https://:443".parse::<EndpointScope>().unwrap_err();
   "https://h:abc".parse::<EndpointScope>().unwrap_err();
@@ -922,38 +906,14 @@ fn bad_entries_error() {
   "https://user@h".parse::<EndpointScope>().unwrap_err();
   "https://h/path".parse::<EndpointScope>().unwrap_err();
   "https://h?q=1".parse::<EndpointScope>().unwrap_err();
-  "postgres://h:5432?sslmode=maybe".parse::<EndpointScope>().unwrap_err();
-  "postgres://h:5432?sslnegotiation=maybe".parse::<EndpointScope>().unwrap_err();
-  "postgres://h:5432?sslmode=verify-ca".parse::<EndpointScope>().unwrap_err();
-  "postgres://h:5432?sslmode=verify-full".parse::<EndpointScope>().unwrap_err();
-  "postgres://h:5432?sslmode=require&sslrootcert="
-    .parse::<EndpointScope>()
-    .unwrap_err();
   "https://h?sslnegotiation=direct".parse::<EndpointScope>().unwrap_err();
   "https://h?sslrootcert=/ca.pem".parse::<EndpointScope>().unwrap_err();
-  "postgres://h:5432/a/b?sslmode=disable".parse::<EndpointScope>().unwrap_err();
   "https://h:443?sslcert=/c.pem&sslkey=/c.key".parse::<EndpointScope>().unwrap_err();
   "https://h?sslcert=/c.pem".parse::<EndpointScope>().unwrap_err();
   "https://h?sslkey=/c.key".parse::<EndpointScope>().unwrap_err();
   "https://h?sslcert=&sslkey=/c.key".parse::<EndpointScope>().unwrap_err();
   "tcp://h:443?sslcert=/c.pem&sslkey=/c.key".parse::<EndpointScope>().unwrap_err();
   "http://h?sslcert=/c.pem&sslkey=/c.key".parse::<EndpointScope>().unwrap_err();
-}
-
-#[test]
-fn client_identity_is_stated_by_the_real_string() {
-  // libpq's own grammar carries the client identity on the real string —
-  // the upstream leg's policy; endpoint URLs carry nothing of the kind.
-  let pg = postgres_scope(
-    "postgres://app:fake@db.internal:5432/main", // betterleaks:allow
-    "postgres://app:real@db.internal:5432/main?sslmode=require&sslcert=/c.pem&sslkey=/c.key", // betterleaks:allow
-  );
-  assert_eq!(pg.client_cert, Some(PathBuf::from("/c.pem")));
-  assert_eq!(pg.client_key, Some(PathBuf::from("/c.key")));
-  let bare = endpoint_scope("https://api.internal");
-  assert_eq!(bare.client_cert, None);
-  assert_eq!(bare.client_key, None);
-  assert_eq!(bare.guest_tls, GuestTlsMode::default());
 }
 
 #[test]
@@ -981,61 +941,6 @@ fn rule_table_states_arkham_own_tls_configuration() {
 }
 
 #[test]
-fn rule_table_for_a_database_rule_keys_by_its_env() {
-  let mut cfg = cfg_with_db(
-    "postgres://app:fake@db.internal:5432/main",                 // betterleaks:allow
-    "postgres://app:real@db.internal:5432/main?sslmode=require", // betterleaks:allow
-  );
-  let entry = || HostTlsCfg {
-    client_cert: None,
-    client_key: None,
-    root_cert: None,
-    guest_tls_mode: GuestTlsMode::Mtls,
-    guest_cert: Some(PathBuf::from("/in/cert.pem")),
-    guest_key: Some(PathBuf::from("/in/key.pem")),
-  };
-  // A wrong key names nothing; the rule's env is the key.
-  let mut tls = BTreeMap::new();
-  tls.insert("PGPASSWORD".to_string(), entry());
-  cfg.rules.get_mut("t").unwrap().tls = tls;
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
-  assert!(err.contains("the rule's env is `DATABASE_URL`"), "{err}");
-  // The table states the guest leg, never the upstream identity — libpq's
-  // URL already owns that (`sslcert`/`sslkey`).
-  let mut tls = BTreeMap::new();
-  let mut e = entry();
-  e.client_cert = Some(PathBuf::from("/c.pem"));
-  e.client_key = Some(PathBuf::from("/c.key"));
-  tls.insert("DATABASE_URL".to_string(), e);
-  cfg.rules.get_mut("t").unwrap().tls = tls;
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
-  assert!(err.contains("never in the rule table"), "{err}");
-  // Keyed correctly, the guest-leg mode lands on the scope.
-  let mut tls = BTreeMap::new();
-  tls.insert("DATABASE_URL".to_string(), entry());
-  cfg.rules.get_mut("t").unwrap().tls = tls;
-  let resolved = resolve(&cfg, &[]).unwrap();
-  let Some(Grant::Postgres { scope, .. }) = resolved.grants.first() else {
-    panic!("a database rule");
-  };
-  assert_eq!(scope.guest_tls, GuestTlsMode::Mtls);
-}
-
-#[test]
-fn postgres_mtls_stays_when_the_guest_picks_tls() {
-  let mut cfg = cfg_with_db(
-    "postgres://app:arkham_fake_pg_pass@db.internal:5432/main", // betterleaks:allow
-    "postgres://app:arkham_real_pg_pass_01@db.internal:5432/main?sslmode=require", // betterleaks:allow
-  );
-  mtls_on(&mut cfg);
-  let resolved = resolve(&cfg, &[]).expect("postgres mtls stays, the guest picks the transport");
-  let Some(Grant::Postgres { scope, .. }) = resolved.grants.first() else {
-    panic!("a database rule");
-  };
-  assert_eq!(scope.guest_tls, GuestTlsMode::Mtls);
-}
-
-#[test]
 fn rule_table_keys_must_name_allowed_entries() {
   let mut tls = BTreeMap::new();
   tls.insert(
@@ -1051,20 +956,6 @@ fn rule_table_keys_must_name_allowed_entries() {
   );
   let cfg = cfg_with_tls(&["https://api.internal:443"], tls);
   assert!(resolve(&cfg, &[]).unwrap_err().to_string().contains("the rule does not allow"));
-}
-
-#[test]
-fn system_names_the_platform_trust_store() {
-  let pg = postgres_scope(
-    "postgres://app:fake@db.internal:5432/main",                         // betterleaks:allow
-    "postgres://app:real@h:5432?sslmode=verify-full&sslrootcert=system", // betterleaks:allow
-  );
-  assert_eq!(pg.root_cert, Some(RootCert::System));
-  let path = postgres_scope(
-    "postgres://app:fake@db.internal:5432/main",                          // betterleaks:allow
-    "postgres://app:real@h:5432?sslmode=verify-full&sslrootcert=/ca.pem", // betterleaks:allow
-  );
-  assert_eq!(path.root_cert, Some(RootCert::Path(PathBuf::from("/ca.pem"))));
 }
 
 #[test]
@@ -1086,109 +977,12 @@ fn scope_lookup_answers_by_scheme_and_by_port() {
 }
 
 #[test]
-fn a_database_rule_maps_two_connection_strings() {
-  let scope = postgres_scope(
-    "postgres://app:fake@fake.internal:5433/main", // betterleaks:allow
-    "postgres://app:real@db.internal:5432/main?sslmode=verify-full&sslrootcert=/ca.pem", // betterleaks:allow
-  );
-  // The fake string states the guest's leg; its port is the match key.
-  assert_eq!(scope.downstream.host, "fake.internal");
-  assert_eq!(scope.downstream.port, 5433);
-  assert_eq!(scope.downstream.user.as_deref(), Some("app"));
-  assert_eq!(scope.downstream.password.expose_secret(), "fake");
-  let encoded = postgres_scope(
-    "postgres://app:fake%3Apass@db.internal:5432/main", // betterleaks:allow
-    "postgres://app:real%3Apass@db.internal:5432/main", // betterleaks:allow
-  );
-  assert_eq!(encoded.downstream.password.expose_secret(), "fake:pass");
-  assert_eq!(encoded.upstream.password.expose_secret(), "real:pass");
-  assert_eq!(scope.downstream.database.as_deref(), Some("main"));
-  // The real string states the server's leg and the upstream policy.
-  assert_eq!(scope.upstream.host, "db.internal");
-  assert_eq!(scope.upstream.port, 5432);
-  assert_eq!(scope.upstream.user.as_deref(), Some("app"));
-  assert_eq!(scope.upstream.password.expose_secret(), "real");
-  assert_eq!(scope.upstream.database.as_deref(), Some("main"));
-  assert_eq!(scope.ssl, SslMode::VerifyFull);
-  assert_eq!(scope.root_cert, Some(RootCert::Path(PathBuf::from("/ca.pem"))));
-}
-
-#[test]
-fn postgres_grant_answers_only_for_postgres() {
-  let grant = postgres_grant(
-    "postgres://app:fake@db.internal:5432/main",                 // betterleaks:allow
-    "postgres://app:real@db.internal:5432/main?sslmode=require", // betterleaks:allow
-  );
-  assert!(grant.matches(Scheme::Postgres, "db.internal", 5432));
-  assert!(!grant.matches(Scheme::Https, "db.internal", 5432));
-  assert!(grant.postgres(Some("db.internal"), 5432).is_some());
-  assert!(grant.postgres(None, 5432).is_some());
-  assert!(grant.postgres(Some("db.internal"), 5433).is_none());
-  // The wire needles are the two passwords: fake in, real out.
-  let Grant::Postgres { credential, .. } = &grant else {
-    panic!("a postgres grant");
-  };
-  assert_eq!(credential.fake, "fake");
-  assert_eq!(credential.value.expose_secret(), "real");
-}
-
-#[test]
 fn the_kind_comes_from_the_stated_value() {
   let cfg = cfg_with_rule(&["https://api.github.com"]);
   let resolved = resolve(&cfg, &[]).unwrap();
   assert!(matches!(resolved.grants[0], Grant::Token { .. }));
   let credential = resolved.grants[0].credential().expect("an endpoint rule carries a credential");
   assert_eq!(credential.label, "t");
-
-  let cfg = cfg_with_db(
-    "postgres://app:fake@db.internal:5432/main",                 // betterleaks:allow
-    "postgres://app:real@db.internal:5432/main?sslmode=disable", // betterleaks:allow
-  );
-  let resolved = resolve(&cfg, &[]).unwrap();
-  let Grant::Postgres { scope, .. } = &resolved.grants[0] else {
-    panic!("database rule must resolve to a database grant");
-  };
-  // The real string states the upstream policy.
-  assert_eq!(scope.ssl, SslMode::Disable);
-  assert_eq!(scope.upstream.database.as_deref(), Some("main"));
-}
-
-#[test]
-fn a_database_rule_states_no_allow_entries() {
-  let mut cfg = cfg_with_db(
-    "postgres://app:fake@db.internal:5432/main",                 // betterleaks:allow
-    "postgres://app:real@db.internal:5432/main?sslmode=require", // betterleaks:allow
-  );
-  cfg.rules.get_mut("t").unwrap().allow = vec!["https://api.github.com".to_string()];
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
-  assert!(err.contains("no allow entries"), "{err}");
-  assert!(err.contains("the connection string is the grant"), "{err}");
-}
-
-#[test]
-fn database_strings_need_their_credentials() {
-  // Both strings carry a password: a string with no credential maps
-  // nothing.
-  let cfg = cfg_with_db("postgres://app@db.internal:5432/main", "postgres://app:real@db.internal:5432/main"); // betterleaks:allow
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
-  assert!(err.contains("the password is required"), "{err}");
-  let cfg = cfg_with_db("postgres://app:fake@db.internal:5432/main", "postgres://app@db.internal:5432/main"); // betterleaks:allow
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
-  assert!(err.contains("the password is required"), "{err}");
-  // A schemed value that is not a connection string fails: the URL
-  // mandate is enforced at parse. A bare token is a different kind of
-  // rule, not a database rule at all.
-  let cfg = cfg_with_db("postgres://app:fake@/main", "postgres://app:real@db.internal:5432/main"); // betterleaks:allow
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
-  assert!(err.contains("empty host"), "{err}");
-  // Without the secret-source real string there is no grant at all.
-  let mut cfg = cfg_with_db(
-    "postgres://app:fake@db.internal:5432/main", // betterleaks:allow
-    "postgres://app:real@db.internal:5432/main", // betterleaks:allow
-  );
-  cfg.rules.get_mut("t").unwrap().real = None;
-  let resolved = resolve(&cfg, &[]).unwrap();
-  assert!(resolved.grants.is_empty());
 }
 
 /// One ssh rule: entries plus per-entry key material, no value.
@@ -1251,9 +1045,9 @@ fn ssh_entry_defaults_to_port_22() {
   assert_eq!(scope.port, 2222);
 
   let err = "ssh://user@git.example".parse::<EndpointScope>().unwrap_err();
-  assert!(err.contains("userinfo is postgres-only"), "{err}");
+  assert!(err.contains("userinfo lives in values"), "{err}");
   let err = "ssh://git.example?sslmode=require".parse::<EndpointScope>().unwrap_err();
-  assert!(err.contains("postgres-only"), "{err}");
+  assert!(err.contains("unknown query `sslmode`"), "{err}");
 }
 
 #[test]

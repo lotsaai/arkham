@@ -43,6 +43,13 @@ local rust_steps = new Mapping<String, Step> {
     check_first = true
   }
 
+  // Small single-purpose crates export their items from the root, never their
+  // module layout. A `pub mod` needs a `//` justification on the line above.
+  ["no-pub-mod"] = new Step {
+    glob = List("**/*.rs")
+    check = #"awk 'FNR == 1 { prev = "" } /^[[:space:]]*pub mod / && prev !~ /^[[:space:]]*\/\/([^\/!]|$)/ { print FILENAME ":" FNR ": pub mod without a justification comment"; bad = 1 } { prev = $0 } END { exit bad }' {{files}}"#
+  }
+
 }
 
 local project_steps = new Mapping<String, Step> {

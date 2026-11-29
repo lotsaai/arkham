@@ -97,7 +97,7 @@ pub(crate) struct DerivedHome {
 }
 
 pub(crate) async fn derive_home(host: &Path) -> DerivedHome {
-  use arkham_config::registry::Registry;
+  use arkham_config::Registry;
   use std::collections::HashMap;
 
   let work = tempdir().unwrap();

@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use arkham_config::grants::{Credential, Grant, LdapScope};
-use arkham_transport::engine::Direction;
+use arkham_config::{Credential, Grant, LdapScope};
+use arkham_transport::Direction;
 use arkham_transport::{RelayEnd, relay_stop};
 use rasn_ldap::{ExtendedRequest, LdapMessage, ProtocolOp, ResultCode};
 use secrecy::SecretString;

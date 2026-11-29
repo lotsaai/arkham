@@ -10,14 +10,17 @@ mod daemon;
 #[cfg(target_os = "linux")]
 mod host;
 #[cfg(test)]
+mod postgres_e2e;
+#[cfg(test)]
 mod redis_e2e;
 
 use std::io::{IsTerminal as _, stderr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arkham_config::cli::{Cli, CliCommand, ProxyBackend};
+use arkham_config::{Cli, CliCommand, ProxyBackend};
 use arkham_fnox::FnoxSource;
+use arkham_postgres::Postgres;
 use arkham_proxy::ProxyState;
 use arkham_redis::Redis;
 use arkham_transport::Protocol;
@@ -76,7 +79,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Protocol crates this binary serves. The scheme a rule's connection string
 /// states picks one.
-const PROTOCOLS: &[&dyn Protocol] = &[&Redis];
+const PROTOCOLS: &[&dyn Protocol] = &[&Postgres, &Redis];
 
 /// Schemes the protocol crates claim.
 fn claimed_schemes() -> Vec<&'static str> {
@@ -86,7 +89,7 @@ fn claimed_schemes() -> Vec<&'static str> {
 /// Resolve the CA file path: config `ca_file` if set, else `/certs/ca.pem`
 /// when the generated stack mounted it there, else the default
 /// `<config-dir>/arkham/ca.pem`.
-fn ca_path(proxy: &arkham_config::config::ProxyCfg) -> eyre::Result<PathBuf> {
+fn ca_path(proxy: &arkham_config::ProxyCfg) -> eyre::Result<PathBuf> {
   if let Some(path) = proxy.ca_file.clone() {
     return Ok(path);
   }
@@ -94,8 +97,7 @@ fn ca_path(proxy: &arkham_config::config::ProxyCfg) -> eyre::Result<PathBuf> {
   if mounted.is_file() {
     return Ok(mounted.to_path_buf());
   }
-  arkham_config::config::user_config_file(Path::new("arkham").join("ca.pem"))
-    .ok_or_else(|| eyre::eyre!("unable to resolve user config directory"))
+  arkham_config::user_config_file(Path::new("arkham").join("ca.pem")).ok_or_else(|| eyre::eyre!("unable to resolve user config directory"))
 }
 
 fn main() -> eyre::Result<()> {
@@ -135,7 +137,7 @@ fn run_landlock_exec(args: &[std::ffi::OsString]) -> Result<(), arkham_sandbox::
 
 #[tokio::main]
 async fn runtime_main() -> eyre::Result<()> {
-  arkham_pki::ca::install_crypto_provider();
+  arkham_pki::install_crypto_provider();
   tracing_subscriber::fmt()
     .pretty()
     .with_ansi(stderr().is_terminal())
@@ -163,10 +165,10 @@ async fn runtime_main() -> eyre::Result<()> {
 /// The registry the value-resolving commands run with: the bundled table,
 /// the global `rules.d`, then the workspace's own when one encloses the
 /// working directory.
-fn generation_registry() -> eyre::Result<arkham_config::registry::Registry> {
-  Ok(arkham_config::registry::Registry::load_union(
-    arkham_config::config::rules_dir().as_deref(),
-    arkham_config::config::cwd_project_rules_dir().as_deref(),
+fn generation_registry() -> eyre::Result<arkham_config::Registry> {
+  Ok(arkham_config::Registry::load_union(
+    arkham_config::rules_dir().as_deref(),
+    arkham_config::cwd_project_rules_dir().as_deref(),
   )?)
 }
 
@@ -182,7 +184,7 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
   if args.proxy_backend == ProxyBackend::Ebpf && args.ebpf_cgroup.is_none() {
     eyre::bail!("--ebpf-cgroup is required for --proxy-backend ebpf");
   }
-  let (mut config, workspace) = arkham_config::config::load(cli, Some(&args.proxy))?;
+  let (mut config, workspace) = arkham_config::load(cli, Some(&args.proxy))?;
   let registry = generation_registry()?;
   // fnox always opens: it is the value source and the rule catalog —
   // derivation needs the declared names even with no config rule — and
@@ -197,7 +199,7 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
   }
   let claimed = claimed_schemes();
   arkham_fnox::resolve(&mut config, &registry, fnox, &claimed).await?;
-  let resolved = arkham_config::grants::resolve(&config, &claimed)?;
+  let resolved = arkham_config::resolve(&config, &claimed)?;
   if let Some(ws) = &workspace {
     tracing::info!(
       root = %ws.root().display(),
@@ -208,7 +210,7 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
   } else {
     tracing::debug!("no workspace root, global config only");
   }
-  let ca = arkham_pki::ca::load_or_generate(&ca_path(&resolved.proxy)?)?;
+  let ca = arkham_pki::load_or_generate(&ca_path(&resolved.proxy)?)?;
   let listen_addr = resolved.proxy.listen;
   let (handoff_path, handoff_uid) = resolve_handoff_endpoint(&resolved.proxy)?;
   let grant_count = resolved.grants.len() + resolved.connections.len();
@@ -263,11 +265,11 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
   Ok(())
 }
 
-fn resolve_handoff_endpoint(proxy: &arkham_config::config::ProxyCfg) -> eyre::Result<(PathBuf, u32)> {
+fn resolve_handoff_endpoint(proxy: &arkham_config::ProxyCfg) -> eyre::Result<(PathBuf, u32)> {
   let path = proxy
     .handoff_socket
     .clone()
-    .or_else(|| arkham_config::config::user_config_file(Path::new("arkham").join("handoff.sock")))
+    .or_else(|| arkham_config::user_config_file(Path::new("arkham").join("handoff.sock")))
     .ok_or_else(|| eyre::eyre!("unable to resolve handoff socket path"))?;
   let uid = proxy.handoff_uid.unwrap_or_else(|| rustix::process::getuid().as_raw());
   Ok((path, uid))
@@ -327,7 +329,7 @@ where
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-  use arkham_config::cli::{Cli, ProxyBackend};
+  use arkham_config::{Cli, ProxyBackend};
 
   use super::{ServeArgs, serve};
 
@@ -352,7 +354,7 @@ mod serve_handoff_tests {
   use std::path::{Path, PathBuf};
   use std::time::Duration;
 
-  use arkham_config::cli::Cli;
+  use arkham_config::Cli;
   use arkham_test_support::IsolatedHome;
   use test_context::test_context;
   use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -404,7 +406,7 @@ mod serve_handoff_tests {
   #[test_context(IsolatedHome)]
   #[tokio::test]
   async fn serve_binds_the_configured_handoff_socket_and_relays_proxy_v1(_ctx: &mut IsolatedHome) {
-    arkham_pki::ca::install_crypto_provider();
+    arkham_pki::install_crypto_provider();
     let work = tempfile::tempdir().unwrap();
     let handoff = work.path().join("handoff.sock");
     let config = write_serve_config(work.path(), "127.0.0.1:0");

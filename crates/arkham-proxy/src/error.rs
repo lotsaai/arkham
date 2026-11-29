@@ -118,9 +118,6 @@ pub enum Error {
     #[source]
     source: Box<dyn StdError + Send + Sync>,
   },
-  /// The upstream never answers the TLS request.
-  #[error("upstream never answered the TLS request")]
-  TlsRequestUnanswered,
   /// A secret does not fit the smallest frame either peer can negotiate.
   #[error("amqp secret of {len} bytes exceeds the minimum frame")]
   AmqpSecretTooLong {
@@ -155,16 +152,6 @@ pub enum Error {
     /// Underlying encoder failure.
     #[source]
     source: rasn::error::EncodeError,
-  },
-  /// Postgres authentication did not finish inside the handshake budget.
-  #[error("postgres authentication timed out")]
-  PostgresAuthTimeout,
-  /// Postgres SCRAM framing failed after the server offered SASL.
-  #[error("postgres scram authentication: {source}")]
-  PostgresScram {
-    /// Underlying protocol failure.
-    #[source]
-    source: Box<dyn StdError + Send + Sync>,
   },
   /// An egress client identity does not build.
   #[error("client identity: {source}")]

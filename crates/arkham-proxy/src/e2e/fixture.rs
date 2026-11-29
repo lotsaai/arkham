@@ -3,13 +3,11 @@ pub(super) use std::net::{IpAddr, SocketAddr};
 pub(super) use std::sync::Arc;
 pub(super) use std::time::Duration;
 
-use arkham_config::config::{AppConfig, HostTlsCfg, IfMissing, ProxyCfg, WorkspaceCfg};
-use arkham_config::grants::resolve;
-pub(super) use arkham_config::grants::{
-  Credential, EndpointScope, Grant, GuestTlsMode, PostgresLeg, PostgresScope, ResolvedConfig, Scheme, SslMode, SslNegotiation,
-};
+use arkham_config::resolve;
+use arkham_config::{AppConfig, HostTlsCfg, IfMissing, ProxyCfg, WorkspaceCfg};
+pub(super) use arkham_config::{Credential, EndpointScope, Grant, GuestTlsMode, ResolvedConfig, Scheme};
 pub(super) use arkham_config::{PluginDirection, ResolvedPlugin};
-pub(super) use arkham_pki::ca::{CertAuthority, install_crypto_provider};
+pub(super) use arkham_pki::{CertAuthority, install_crypto_provider};
 pub(super) use rustls::pki_types::ServerName;
 use secrecy::SecretString;
 pub(super) use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -17,9 +15,9 @@ pub(super) use tokio::net::{TcpListener, TcpStream};
 pub(super) use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 pub(super) use super::super::{Error, ProxyState, bind_explicit, parse_authority, serve, serve_connect_stream, serve_transparent_stream};
-pub(super) use crate::transports::engine::Http;
-pub(super) use arkham_transport::engine::{Direction, Rewritten, Wire};
+pub(super) use crate::transports::Http;
 pub(super) use arkham_transport::relay_guarded;
+pub(super) use arkham_transport::{Direction, Rewritten, Wire};
 
 /// Test helper: bound address of a listener.
 pub(super) fn local_addr(listener: &TcpListener) -> SocketAddr {
@@ -109,7 +107,7 @@ pub(super) fn test_state_with_budget(
   Arc::new(
     ProxyState::new(
       ResolvedConfig {
-        proxy: arkham_config::config::ProxyCfg {
+        proxy: arkham_config::ProxyCfg {
           listen: "127.0.0.1:0".parse().unwrap(),
           handoff_socket: None,
           handoff_uid: None,
@@ -294,7 +292,7 @@ pub(super) fn localhost_grant(port: u16, fake: &str, value: &str) -> Vec<Grant> 
       client_cert: None,
       client_key: None,
       root_cert: None,
-      guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+      guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
     oauth2: None,

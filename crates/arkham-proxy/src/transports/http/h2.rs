@@ -6,11 +6,11 @@ use std::collections::{HashMap, HashSet};
 use base64::Engine as _;
 use httlib_hpack::{Decoder, Encoder};
 
-use arkham_config::grants::{Grant, Scheme};
+use arkham_config::{Grant, Scheme};
 use arkham_plugin::{Head as PluginHead, Header as PluginHeader, RewriteHook, Verdict};
 
 use arkham_transport::MintStore;
-use arkham_transport::engine::{
+use arkham_transport::{
   CredentialPair, Direction, Hit, Location, MAX_MINT_BODY, MintPlan, PeerFact, Rewritten, Wire, eligible_pairs, max_tail_size,
   mint_and_redact, mint_plan_for, minted_pairs, needle_safe_emit_len, replace_bytes, replace_in, response_has_no_body, scan_with_tail,
 };
@@ -887,7 +887,7 @@ fn append_frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream_id: u32, payload:
 #[cfg(test)]
 mod h2_tests {
   use super::*;
-  use arkham_config::grants::Credential;
+  use arkham_config::Credential;
 
   const FAKE: &str = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const VALUE: &str = "ghp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -916,8 +916,8 @@ mod h2_tests {
       },
       allow: vec!["https://auth.example.com".parse().unwrap()],
       pattern: None,
-      oauth2: Some(arkham_config::registry::OAuthFlow {
-        flow: arkham_config::registry::FlowKind::ClientCredentials,
+      oauth2: Some(arkham_config::OAuthFlow {
+        flow: arkham_config::FlowKind::ClientCredentials,
         token_url: "https://auth.example.com/oauth/token".into(),
         authorize_url: None,
         refresh_url: None,

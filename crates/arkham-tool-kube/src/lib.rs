@@ -16,10 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 use std::path::Path;
 
-use arkham_config::config::{RewriteFormat, fake_for};
-use arkham_config::grants::{EndpointScope, GuestTlsMode, HostPat, Scheme, decoy_for_rule};
-use arkham_pki::ca::CertAuthority;
-use arkham_tool_config::context::{ContextIdentity, ContextRef, Presented, identities, require_distinct};
+use arkham_config::{EndpointScope, GuestTlsMode, HostPat, Scheme, decoy_for_rule};
+use arkham_config::{RewriteFormat, fake_for};
+use arkham_pki::CertAuthority;
+use arkham_tool_config::{ContextIdentity, ContextRef, Presented, identities, require_distinct};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http::{Request, Uri};
 use kube_client::client::{AuthError, ConfigExt};
@@ -518,7 +518,7 @@ mod tests {
   use std::sync::{Arc, Mutex};
 
   use super::*;
-  use arkham_config::config::RuleCfg;
+  use arkham_config::RuleCfg;
   use serde::Deserialize;
 
   const BEARER_DOC: &str = r"apiVersion: v1

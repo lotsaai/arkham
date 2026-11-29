@@ -1,98 +1,135 @@
-use super::fixture::*;
+//! Real Postgres clients and servers through the whole proxy. The guest holds
+//! the decoy connection string, the in-process pgwire stub holds the real one,
+//! and every rule is claimed by `arkham_postgres::Postgres` and resolved the
+//! way `serve` resolves it.
 
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
 use std::pin::Pin;
+use std::str;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
-/// Real Postgres client and real Postgres server through the MITM on the
-/// cleartext path. tokio-postgres judges the startup handshake arkham parses
-/// and the relay; pgwire serves it. The fake travels out in the statement
-/// and the real value travels back in the row, so both substitution
-/// directions are exercised end to end.
-#[tokio::test]
-#[expect(clippy::too_many_lines, reason = "linear test script, split would obscure the flow")]
-async fn postgres_real_client_and_server_round_trip() {
-  use std::sync::Mutex;
+use arkham_config::{AppConfig, HostTlsCfg, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg};
+use arkham_config::{GuestTlsMode, resolve};
+use arkham_pki::{CertAuthority, generate_client_pair, generate_domain_pair, install_crypto_provider};
+use arkham_postgres::Postgres;
+use arkham_proxy::{ProxyState, bind_explicit, serve};
+use arkham_transport::Protocol as _;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use futures::{Sink, stream};
+use pgwire::api::auth::sasl::SASLAuthStartupHandler;
+use pgwire::api::auth::sasl::scram::{SCRAM_ITERATIONS, ScramAuth, gen_salted_password, random_nonce};
+use pgwire::api::auth::{AuthSource, DefaultServerParameterProvider, LoginInfo, Password, StartupHandler};
+use pgwire::api::query::SimpleQueryHandler;
+use pgwire::api::results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response};
+use pgwire::api::{ClientInfo, PgWireServerHandlers, Type};
+use pgwire::error::{PgWireError, PgWireResult};
+use pgwire::messages::PgWireBackendMessage;
+use pgwire::messages::startup::SslRequest;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use secrecy::SecretString;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect as PgTlsConnect, TlsStream as PgTlsStreamTrait};
+use tokio_postgres::{Client, Config as PgConfig, Error as PgError, NoTls, SimpleQueryMessage};
+use tokio_rustls::client::TlsStream as ClientTlsStream;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-  use futures::Sink;
-  use futures::stream;
-  use pgwire::api::query::SimpleQueryHandler;
-  use pgwire::api::results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response};
-  use pgwire::api::{ClientInfo, PgWireServerHandlers, Type};
-  use pgwire::error::{PgWireError, PgWireResult};
-  use pgwire::messages::PgWireBackendMessage;
+use crate::PROTOCOLS;
 
-  const FAKE: &str = "$$CREDENTIAL_DODSZYJGK2D0:L$$";
-  const VALUE: &str = "$$CREDENTIAL_C1YI2U4SC3JE:L$$";
+const FAKE: &str = "$$CREDENTIAL_DODSZYJGK2D0:L$$"; // betterleaks:allow
+const VALUE: &str = "$$CREDENTIAL_C1YI2U4SC3JE:L$$"; // betterleaks:allow
 
-  /// Answers every statement with one row carrying the real value, and
-  /// records the statement it was handed.
-  struct StubQueryHandler {
-    seen: Arc<Mutex<Option<String>>>,
+/// One connection-string rule labelled `t` with env `DATABASE_URL`: the
+/// stated fake string plus the secret-source real string.
+fn cfg_with_db(fake: &str, real: &str) -> AppConfig {
+  let mut rules = BTreeMap::new();
+  rules.insert(
+    "t".to_string(),
+    RuleCfg {
+      env: "DATABASE_URL".into(),
+      value: Some(SecretString::from(fake)),
+      real: Some(SecretString::from(real)),
+      generated: false,
+      fnox_key: None,
+      allow: vec![],
+      pattern: None,
+      registry: None,
+      oauth2: None,
+      tls: BTreeMap::new(),
+      ssh: BTreeMap::new(),
+      if_missing: IfMissing::default(),
+    },
+  );
+  AppConfig {
+    proxy: ProxyCfg {
+      listen: "127.0.0.1:8080".parse().unwrap(),
+      handoff_socket: None,
+      handoff_uid: None,
+      ca_file: None,
+      root_certs: Vec::new(),
+      handshake_timeout_secs: 10,
+      ssh_host_key: None,
+      ssh_known_hosts: None,
+    },
+    workspace: WorkspaceCfg::default(),
+    rules,
+    plugins: BTreeMap::new(),
+    tools: BTreeMap::new(),
   }
+}
 
-  #[async_trait::async_trait]
-  impl SimpleQueryHandler for StubQueryHandler {
-    async fn do_query<C>(&self, _client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
-    where
-      C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-      C::Error: std::fmt::Debug,
-      PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-      *self.seen.lock().unwrap() = Some(query.to_string());
-      let field = FieldInfo::new("token".into(), None, None, Type::VARCHAR, FieldFormat::Text);
-      let schema = Arc::new(vec![field]);
-      let mut encoder = DataRowEncoder::new(Arc::clone(&schema));
-      encoder.encode_field(&VALUE.to_string())?;
-      let row = encoder.take_row();
-      Ok(vec![Response::Query(QueryResponse::new(schema, stream::iter(vec![Ok(row)])))])
-    }
-  }
+/// Both legs of the rule from its two strings, both dialing `port`, with the
+/// real string's libpq `query`.
+fn pg_cfg(port: u16, query: &str) -> AppConfig {
+  cfg_with_db(
+    &format!("postgres://app:{FAKE}@localhost:{port}/stubdb"),
+    &format!("postgres://app:{VALUE}@localhost:{port}/stubdb?{query}"),
+  )
+}
 
-  struct StubHandlers {
-    query: Arc<StubQueryHandler>,
-  }
+/// The rule's `tls` row keyed by its env: `guest_tls_mode = "mtls"`.
+fn with_guest_mtls(mut cfg: AppConfig) -> AppConfig {
+  cfg.rules.get_mut("t").unwrap().tls.insert(
+    "DATABASE_URL".into(),
+    HostTlsCfg {
+      client_cert: None,
+      client_key: None,
+      root_cert: None,
+      guest_tls_mode: GuestTlsMode::Mtls,
+      guest_cert: None,
+      guest_key: None,
+    },
+  );
+  cfg
+}
 
-  impl PgWireServerHandlers for StubHandlers {
-    fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
-      Arc::clone(&self.query)
-    }
-  }
+/// Proxy state for the one postgres rule, resolved and parsed exactly as
+/// serve does.
+fn state_with(cfg: &AppConfig, ca: &CertAuthority) -> Arc<ProxyState> {
+  install_crypto_provider();
+  let resolved = resolve(cfg, Postgres.schemes()).unwrap();
+  Arc::new(ProxyState::new(resolved, ca, PROTOCOLS).unwrap())
+}
 
-  let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-  let handler = Arc::new(StubQueryHandler { seen: Arc::clone(&seen) });
-  let fx = mitm_fixture(|port| {
-    vec![Grant::Postgres {
-      credential: Credential {
-        label: "pg".into(),
-        fake: FAKE.into(),
-        value: secrecy::SecretString::from(VALUE),
-      },
-      scope: Box::new(
-        PostgresScope::from_strings(
-          &format!("postgres://app:{FAKE}@localhost:{port}/main"),
-          &format!("postgres://app:{VALUE}@localhost:{port}/main?sslmode=disable"),
-        )
-        .unwrap(),
-      ),
-    }]
-  })
-  .await;
-  let MitmFixture {
-    proxy_addr,
-    proxy,
-    stub,
-    stub_port,
-    ..
-  } = fx;
+/// Serve the explicit listener on an ephemeral port.
+async fn run_proxy_with(state: Arc<ProxyState>) -> (SocketAddr, JoinHandle<()>) {
+  let listener = bind_explicit("127.0.0.1:0".parse().unwrap()).await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let handle = tokio::spawn(async move { serve(listener, state).await });
+  (addr, handle)
+}
 
-  // Cleartext `sslmode=disable`: the stub speaks Postgres on the raw socket.
-  let stub_task: tokio::task::JoinHandle<Result<(), String>> = tokio::spawn(async move {
-    let (conn, _) = stub.accept().await.map_err(|err| format!("accept: {err}"))?;
-    pgwire::tokio::process_socket(conn, None, StubHandlers { query: handler })
-      .await
-      .map_err(|err| format!("pgwire server: {err}"))
-  });
-
+async fn connect_through_proxy(proxy_addr: SocketAddr, stub_port: u16) -> TcpStream {
   let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
   stream
     .write_all(format!("CONNECT localhost:{stub_port} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
@@ -101,21 +138,127 @@ async fn postgres_real_client_and_server_round_trip() {
   let mut head = [0u8; 19];
   stream.read_exact(&mut head).await.unwrap();
   assert_eq!(&head, b"HTTP/1.1 200 OK\r\n\r\n");
-  let config: tokio_postgres::Config = format!("host=localhost port={stub_port} user=stubuser dbname=stubdb sslmode=disable")
+  stream
+}
+
+/// Guest client config trusting the arkham CA.
+fn trusting(ca: &CertAuthority) -> ClientConfig {
+  let mut roots = RootCertStore::empty();
+  roots.add(ca.cert_der().clone()).unwrap();
+  ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
+}
+
+/// PEM-armor one DER blob.
+fn pem(label: &str, der: &[u8]) -> String {
+  let body = STANDARD.encode(der);
+  let lines: Vec<&str> = body.as_bytes().chunks(64).map(|line| str::from_utf8(line).unwrap()).collect();
+  format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
+}
+
+/// The row's token from a simple query result.
+fn token_of(rows: Vec<SimpleQueryMessage>) -> Option<String> {
+  let mut token = None;
+  for message in rows {
+    if let SimpleQueryMessage::Row(row) = message {
+      token = row.get("token").map(ToString::to_string);
+    }
+  }
+  token
+}
+
+/// Answers every statement with one row carrying the real value, and
+/// records the statement it was handed.
+struct StubQueryHandler {
+  seen: Arc<Mutex<Option<String>>>,
+}
+
+#[async_trait::async_trait]
+impl SimpleQueryHandler for StubQueryHandler {
+  async fn do_query<C>(&self, _client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
+  where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: std::fmt::Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+  {
+    *self.seen.lock().unwrap() = Some(query.to_string());
+    let field = FieldInfo::new("token".into(), None, None, Type::VARCHAR, FieldFormat::Text);
+    let schema = Arc::new(vec![field]);
+    let mut encoder = DataRowEncoder::new(Arc::clone(&schema));
+    encoder.encode_field(&VALUE.to_string())?;
+    let row = encoder.take_row();
+    Ok(vec![Response::Query(QueryResponse::new(schema, stream::iter(vec![Ok(row)])))])
+  }
+}
+
+struct StubHandlers {
+  query: Arc<StubQueryHandler>,
+}
+
+impl PgWireServerHandlers for StubHandlers {
+  fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
+    Arc::clone(&self.query)
+  }
+}
+
+#[derive(Debug)]
+struct RealPassword;
+
+#[async_trait::async_trait]
+impl AuthSource for RealPassword {
+  async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
+    let salt = STANDARD.decode(random_nonce()).expect("nonce is standard base64");
+    let password = gen_salted_password(VALUE, &salt, SCRAM_ITERATIONS);
+    Ok(Password::new(Some(salt), password))
+  }
+}
+
+struct ScramHandlers {
+  query: Arc<StubQueryHandler>,
+  startup: Arc<SASLAuthStartupHandler<DefaultServerParameterProvider>>,
+}
+
+impl PgWireServerHandlers for ScramHandlers {
+  fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
+    Arc::clone(&self.query)
+  }
+
+  fn startup_handler(&self) -> Arc<impl StartupHandler> {
+    Arc::clone(&self.startup)
+  }
+}
+
+/// Real Postgres client and real Postgres server through the MITM on the
+/// cleartext path. tokio-postgres judges the startup handshake arkham parses
+/// and the relay; pgwire serves it. The fake travels out in the statement
+/// and the real value travels back in the row, so both substitution
+/// directions are exercised end to end.
+#[tokio::test]
+async fn postgres_real_client_and_server_round_trip() {
+  let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+  let handler = Arc::new(StubQueryHandler { seen: Arc::clone(&seen) });
+  let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let stub_port = stub.local_addr().unwrap().port();
+  let ca = CertAuthority::generate().unwrap();
+  // Cleartext `sslmode=disable`: the stub speaks Postgres on the raw socket.
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&pg_cfg(stub_port, "sslmode=disable"), &ca)).await;
+
+  let stub_task: JoinHandle<Result<(), String>> = tokio::spawn(async move {
+    let (conn, _) = stub.accept().await.map_err(|err| format!("accept: {err}"))?;
+    pgwire::tokio::process_socket(conn, None, StubHandlers { query: handler })
+      .await
+      .map_err(|err| format!("pgwire server: {err}"))
+  });
+
+  let stream = connect_through_proxy(proxy_addr, stub_port).await;
+  let config: PgConfig = format!("host=localhost port={stub_port} user=stubuser dbname=stubdb sslmode=disable")
     .parse()
     .unwrap();
-  let (client, connection) = config.connect_raw(stream, tokio_postgres::NoTls).await.unwrap();
+  let (client, connection) = config.connect_raw(stream, NoTls).await.unwrap();
   let conn_task = tokio::spawn(async move {
     let _ = connection.await;
   });
   let rows = client.simple_query(&format!("SELECT '{FAKE}'")).await.unwrap();
-  let mut token = None;
-  for message in rows {
-    if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
-      token = row.get("token").map(str::to_string);
-    }
-  }
-  assert_eq!(token.as_deref(), Some(FAKE), "response row must carry the fake");
+  assert_eq!(token_of(rows).as_deref(), Some(FAKE), "response row must carry the fake");
   assert_eq!(
     seen.lock().unwrap().as_deref(),
     Some(format!("SELECT '{VALUE}'").as_str()),
@@ -123,109 +266,24 @@ async fn postgres_real_client_and_server_round_trip() {
   );
   drop(client);
   conn_task.abort();
-  let _ = tokio::time::timeout(Duration::from_secs(10), stub_task).await;
+  let _ = timeout(Duration::from_secs(10), stub_task).await;
   proxy.abort();
 }
 
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "linear test script, split would obscure the flow")]
 async fn postgres_scram_decoy_substitutes_and_non_decoy_is_refused() {
-  use std::sync::Mutex;
-
-  use base64::Engine as _;
-  use futures::Sink;
-  use futures::stream;
-  use pgwire::api::auth::sasl::SASLAuthStartupHandler;
-  use pgwire::api::auth::sasl::scram::{SCRAM_ITERATIONS, ScramAuth, gen_salted_password, random_nonce};
-  use pgwire::api::auth::{AuthSource, DefaultServerParameterProvider, LoginInfo, Password};
-  use pgwire::api::query::SimpleQueryHandler;
-  use pgwire::api::results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response};
-  use pgwire::api::{ClientInfo, PgWireServerHandlers, Type};
-  use pgwire::error::{PgWireError, PgWireResult};
-  use pgwire::messages::PgWireBackendMessage;
-
-  const FAKE: &str = "$$CREDENTIAL_DODSZYJGK2D0:L$$";
-  const VALUE: &str = "$$CREDENTIAL_C1YI2U4SC3JE:L$$";
-
-  #[derive(Debug)]
-  struct RealPassword;
-
-  #[async_trait::async_trait]
-  impl AuthSource for RealPassword {
-    async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
-      let salt = base64::engine::general_purpose::STANDARD
-        .decode(random_nonce())
-        .expect("nonce is standard base64");
-      let password = gen_salted_password(VALUE, &salt, SCRAM_ITERATIONS);
-      Ok(Password::new(Some(salt), password))
-    }
-  }
-
-  struct StubQueryHandler {
-    seen: Arc<Mutex<Option<String>>>,
-  }
-
-  #[async_trait::async_trait]
-  impl SimpleQueryHandler for StubQueryHandler {
-    async fn do_query<C>(&self, _client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
-    where
-      C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-      C::Error: std::fmt::Debug,
-      PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-      *self.seen.lock().unwrap() = Some(query.to_string());
-      let field = FieldInfo::new("token".into(), None, None, Type::VARCHAR, FieldFormat::Text);
-      let schema = Arc::new(vec![field]);
-      let mut encoder = DataRowEncoder::new(Arc::clone(&schema));
-      encoder.encode_field(&VALUE.to_string())?;
-      let row = encoder.take_row();
-      Ok(vec![Response::Query(QueryResponse::new(schema, stream::iter(vec![Ok(row)])))])
-    }
-  }
-
-  struct StubHandlers {
-    query: Arc<StubQueryHandler>,
-    startup: Arc<SASLAuthStartupHandler<DefaultServerParameterProvider>>,
-  }
-
-  impl PgWireServerHandlers for StubHandlers {
-    fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
-      Arc::clone(&self.query)
-    }
-
-    fn startup_handler(&self) -> Arc<impl pgwire::api::auth::StartupHandler> {
-      Arc::clone(&self.startup)
-    }
-  }
-
   let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
   let handler = Arc::new(StubQueryHandler { seen: Arc::clone(&seen) });
-  let fx = mitm_fixture(|port| {
-    vec![Grant::Postgres {
-      credential: Credential {
-        label: "pg".into(),
-        fake: FAKE.into(),
-        value: secrecy::SecretString::from(VALUE),
-      },
-      scope: Box::new(
-        PostgresScope::from_strings(
-          &format!("postgres://app:{FAKE}@localhost:{port}/main"),
-          &format!("postgres://app:{VALUE}@localhost:{port}/main?sslmode=disable"),
-        )
-        .unwrap(),
-      ),
-    }]
-  })
-  .await;
-  let MitmFixture {
-    proxy_addr,
-    proxy,
-    stub,
-    stub_port,
-    ..
-  } = fx;
+  let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let stub_port = stub.local_addr().unwrap().port();
+  let ca = CertAuthority::generate().unwrap();
+  let cfg = cfg_with_db(
+    &format!("postgres://app:{FAKE}@localhost:{stub_port}/main"),
+    &format!("postgres://app:{VALUE}@localhost:{stub_port}/main?sslmode=disable"),
+  );
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
 
-  let stub_task: tokio::task::JoinHandle<Result<(), String>> = tokio::spawn(async move {
+  let stub_task: JoinHandle<Result<(), String>> = tokio::spawn(async move {
     loop {
       let (conn, _) = stub.accept().await.map_err(|err| format!("accept: {err}"))?;
       let query = Arc::clone(&handler);
@@ -235,7 +293,7 @@ async fn postgres_scram_decoy_substitutes_and_non_decoy_is_refused() {
         let _ = pgwire::tokio::process_socket(
           conn,
           None,
-          StubHandlers {
+          ScramHandlers {
             query,
             startup: Arc::new(startup),
           },
@@ -249,13 +307,7 @@ async fn postgres_scram_decoy_substitutes_and_non_decoy_is_refused() {
     .await
     .expect("fake password must authenticate through SCRAM to a server that only accepts the real password");
   let rows = client.simple_query(&format!("SELECT '{FAKE}'")).await.expect("query");
-  let mut token = None;
-  for message in rows {
-    if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
-      token = row.get("token").map(str::to_string);
-    }
-  }
-  assert_eq!(token.as_deref(), Some(FAKE), "response row must carry the fake");
+  assert_eq!(token_of(rows).as_deref(), Some(FAKE), "response row must carry the fake");
   assert_eq!(
     seen.lock().unwrap().as_deref(),
     Some(format!("SELECT '{VALUE}'").as_str()),
@@ -275,24 +327,13 @@ async fn postgres_scram_decoy_substitutes_and_non_decoy_is_refused() {
   proxy.abort();
 }
 
-async fn connect_scram(
-  proxy_addr: std::net::SocketAddr,
-  stub_port: u16,
-  password: &str,
-) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
-  let mut stream = TcpStream::connect(proxy_addr).await.expect("proxy accepts");
-  stream
-    .write_all(format!("CONNECT localhost:{stub_port} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-    .await
-    .expect("connect head");
-  let mut head = [0u8; 19];
-  stream.read_exact(&mut head).await.expect("connect response");
-  assert_eq!(&head, b"HTTP/1.1 200 OK\r\n\r\n");
-  let mut config: tokio_postgres::Config = format!("host=localhost port={stub_port} user=app dbname=main sslmode=disable")
+async fn connect_scram(proxy_addr: SocketAddr, stub_port: u16, password: &str) -> Result<Client, PgError> {
+  let stream = connect_through_proxy(proxy_addr, stub_port).await;
+  let mut config: PgConfig = format!("host=localhost port={stub_port} user=app dbname=main sslmode=disable")
     .parse()
     .expect("client config");
   config.password(password);
-  let (client, connection) = config.connect_raw(stream, tokio_postgres::NoTls).await?;
+  let (client, connection) = config.connect_raw(stream, NoTls).await?;
   tokio::spawn(async move {
     let _ = connection.await;
   });
@@ -306,56 +347,7 @@ async fn connect_scram(
 /// states its own transport, so the same proxy is exercised in all four
 /// combinations.
 mod pg_tls {
-  use std::sync::atomic::{AtomicBool, Ordering};
-
-  use futures::Sink;
-  use futures::stream;
-  use pgwire::api::query::SimpleQueryHandler;
-  use pgwire::api::results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response};
-  use pgwire::api::{ClientInfo, PgWireServerHandlers, Type};
-  use pgwire::error::{PgWireError, PgWireResult};
-  use pgwire::messages::PgWireBackendMessage;
-  use tokio::io::ReadBuf;
-  use tokio_postgres::tls::MakeTlsConnect as _;
-
   use super::*;
-
-  const FAKE: &str = "$$CREDENTIAL_DODSZYJGK2D0:L$$";
-  const VALUE: &str = "$$CREDENTIAL_C1YI2U4SC3JE:L$$";
-
-  /// Answers every statement with one row carrying the real value, and
-  /// records the statement it was handed.
-  struct StubQueryHandler {
-    seen: Arc<std::sync::Mutex<Option<String>>>,
-  }
-
-  #[async_trait::async_trait]
-  impl SimpleQueryHandler for StubQueryHandler {
-    async fn do_query<C>(&self, _client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
-    where
-      C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-      C::Error: std::fmt::Debug,
-      PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-      *self.seen.lock().unwrap() = Some(query.to_string());
-      let field = FieldInfo::new("token".into(), None, None, Type::VARCHAR, FieldFormat::Text);
-      let schema = Arc::new(vec![field]);
-      let mut encoder = DataRowEncoder::new(Arc::clone(&schema));
-      encoder.encode_field(&VALUE.to_string())?;
-      let row = encoder.take_row();
-      Ok(vec![Response::Query(QueryResponse::new(schema, stream::iter(vec![Ok(row)])))])
-    }
-  }
-
-  struct StubHandlers {
-    query: Arc<StubQueryHandler>,
-  }
-
-  impl PgWireServerHandlers for StubHandlers {
-    fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
-      Arc::clone(&self.query)
-    }
-  }
 
   /// Client-side TLS for a real Postgres client: rustls trusting the CA the
   /// proxy mints from, which is what a `sslmode=require` client needs once
@@ -365,11 +357,11 @@ mod pg_tls {
     connector: TlsConnector,
   }
 
-  struct PgTlsStream(tokio_rustls::client::TlsStream<TcpStream>);
+  struct PgTlsStream(ClientTlsStream<TcpStream>);
 
-  impl tokio_postgres::tls::TlsStream for PgTlsStream {
-    fn channel_binding(&self) -> tokio_postgres::tls::ChannelBinding {
-      tokio_postgres::tls::ChannelBinding::none()
+  impl PgTlsStreamTrait for PgTlsStream {
+    fn channel_binding(&self) -> ChannelBinding {
+      ChannelBinding::none()
     }
   }
 
@@ -395,20 +387,20 @@ mod pg_tls {
 
   struct PgConnect {
     connector: TlsConnector,
-    server_name: rustls::pki_types::ServerName<'static>,
+    server_name: ServerName<'static>,
     /// Set when this connector's `connect` runs. tokio-postgres calls that
     /// only after the server answers `S`.
     saw_s: Option<Arc<AtomicBool>>,
   }
 
-  impl tokio_postgres::tls::MakeTlsConnect<TcpStream> for PgTls {
+  impl MakeTlsConnect<TcpStream> for PgTls {
     type Stream = PgTlsStream;
     type TlsConnect = PgConnect;
     type Error = std::io::Error;
 
     fn make_tls_connect(&mut self, domain: &str) -> Result<PgConnect, std::io::Error> {
-      let server_name = rustls::pki_types::ServerName::try_from(domain.to_string())
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+      let server_name =
+        ServerName::try_from(domain.to_string()).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
       Ok(PgConnect {
         connector: self.connector.clone(),
         server_name,
@@ -417,7 +409,7 @@ mod pg_tls {
     }
   }
 
-  impl tokio_postgres::tls::TlsConnect<TcpStream> for PgConnect {
+  impl PgTlsConnect<TcpStream> for PgConnect {
     type Stream = PgTlsStream;
     type Error = std::io::Error;
     type Future = Pin<Box<dyn Future<Output = Result<PgTlsStream, std::io::Error>> + Send>>;
@@ -435,10 +427,10 @@ mod pg_tls {
   /// server, and a client connector trusting the CA.
   struct PgStack {
     proxy_addr: SocketAddr,
-    proxy: tokio::task::JoinHandle<()>,
+    proxy: JoinHandle<()>,
     stub: Arc<TcpListener>,
     stub_port: u16,
-    seen: Arc<std::sync::Mutex<Option<String>>>,
+    seen: Arc<Mutex<Option<String>>>,
     acceptor: Option<TlsAcceptor>,
     connector: PgTls,
   }
@@ -459,35 +451,25 @@ mod pg_tls {
     TlsRequiresClientAuth,
   }
 
-  /// Both legs of a postgres rule from its two strings, both dialing the
-  /// stub, with the needles the pg fixtures swap.
-  fn pg_scope(port: u16, query: &str) -> PostgresScope {
-    PostgresScope::from_strings(
-      &format!("postgres://app:{FAKE}@localhost:{port}/stubdb"),
-      &format!("postgres://app:{VALUE}@localhost:{port}/stubdb?{query}"),
-    )
-    .unwrap()
-  }
-
   /// Start the stack for one `sslmode`/`sslnegotiation` shape and one kind of
   /// server.
   async fn pg_stack(ca: &CertAuthority, query: &str, server: Stub) -> PgStack {
-    pg_stack_scope(ca, move |port| pg_scope(port, query), server).await
+    pg_stack_cfg(ca, |port| pg_cfg(port, query), server).await
   }
 
-  /// [`pg_stack`] with the entry scope built by hand, for entries whose
-  /// facts do not all fit in a URL.
-  async fn pg_stack_scope(ca: &CertAuthority, make_scope: impl Fn(u16) -> PostgresScope, server: Stub) -> PgStack {
+  /// [`pg_stack`] with the rule's config built from the stub port, for rules
+  /// whose facts do not all fit in the two strings (the `tls` row).
+  async fn pg_stack_cfg(ca: &CertAuthority, make_cfg: impl Fn(u16) -> AppConfig, server: Stub) -> PgStack {
     install_crypto_provider();
     let stub_cert = ca.generate_domain_cert("localhost").unwrap();
     let acceptor = match server {
       Stub::Cleartext => None,
       Stub::TlsRequiresClientAuth => Some({
-        let (chain, key) = arkham_pki::ca::generate_domain_pair(ca, "localhost").unwrap();
-        let mut roots = rustls::RootCertStore::empty();
+        let (chain, key) = generate_domain_pair(ca, "localhost").unwrap();
+        let mut roots = RootCertStore::empty();
         roots.add(ca.cert_der().clone()).unwrap();
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build().unwrap();
-        let config = rustls::ServerConfig::builder()
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build().unwrap();
+        let config = ServerConfig::builder()
           .with_client_cert_verifier(verifier)
           .with_single_cert(chain, key)
           .unwrap();
@@ -504,19 +486,9 @@ mod pg_tls {
       }),
     };
     let stub = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
-    let stub_port = local_addr(&stub).port();
-    let grants = vec![Grant::Postgres {
-      credential: Credential {
-        label: "pg".into(),
-        fake: FAKE.into(),
-        value: secrecy::SecretString::from(VALUE),
-      },
-      scope: Box::new(make_scope(stub_port)),
-    }];
-    let (proxy_addr, proxy) = run_proxy_with(test_state_with(grants, ca)).await;
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(ca.cert_der().clone()).unwrap();
-    let mut client_config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let stub_port = stub.local_addr().unwrap().port();
+    let (proxy_addr, proxy) = run_proxy_with(state_with(&make_cfg(stub_port), ca)).await;
+    let mut client_config = trusting(ca);
     if server == Stub::Direct {
       // A direct-TLS client offers the same identifier the server requires.
       client_config.alpn_protocols = vec![b"postgresql".to_vec()];
@@ -529,14 +501,14 @@ mod pg_tls {
       proxy,
       stub,
       stub_port,
-      seen: Arc::new(std::sync::Mutex::new(None)),
+      seen: Arc::new(Mutex::new(None)),
       acceptor,
       connector,
     }
   }
 
   /// Serve one Postgres connection on the stub listener, TLS or not.
-  fn serve_stub(stack: &PgStack) -> tokio::task::JoinHandle<Result<(), String>> {
+  fn serve_stub(stack: &PgStack) -> JoinHandle<Result<(), String>> {
     let query = Arc::new(StubQueryHandler {
       seen: Arc::clone(&stack.seen),
     });
@@ -570,7 +542,7 @@ mod pg_tls {
     if &head != b"HTTP/1.1 200 OK\r\n\r\n" {
       return Err(format!("CONNECT reply: {}", String::from_utf8_lossy(&head)));
     }
-    let config: tokio_postgres::Config = format!("host=localhost port={} user=stubuser dbname=stubdb {connect}", stack.stub_port)
+    let config: PgConfig = format!("host=localhost port={} user=stubuser dbname=stubdb {connect}", stack.stub_port)
       .parse()
       .map_err(|err| format!("config: {err}"))?;
     let tls = connector
@@ -587,12 +559,7 @@ mod pg_tls {
       .simple_query(&format!("SELECT '{FAKE}'"))
       .await
       .map_err(|err| format!("query: {err}"))?;
-    let mut token = None;
-    for message in rows {
-      if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
-        token = row.get("token").map(ToString::to_string);
-      }
-    }
+    let token = token_of(rows);
     conn_task.abort();
     let token = token.ok_or_else(|| "no row came back".to_string())?;
     let seen = stack.seen.lock().unwrap().clone();
@@ -609,7 +576,7 @@ mod pg_tls {
       Some(format!("SELECT '{VALUE}'").as_str()),
       "the server must see the real value"
     );
-    let _ = tokio::time::timeout(Duration::from_secs(10), stub_task).await;
+    let _ = timeout(Duration::from_secs(10), stub_task).await;
     stack.proxy.abort();
   }
 
@@ -627,18 +594,17 @@ mod pg_tls {
   /// leg presents the entry's.
   #[tokio::test]
   async fn postgres_entry_presents_its_client_identity_to_the_server() {
-    use rama::crypto::pem::PemEncode as _;
     let ca = CertAuthority::generate().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let (chain, key) = arkham_pki::ca::generate_client_pair(&ca, "arkham-client").unwrap();
-    let mut cert_pem = Vec::new();
-    for cert in &chain {
-      cert_pem.extend_from_slice(cert.to_pem().as_bytes());
-    }
+    let (chain, key) = generate_client_pair(&ca, "arkham-client").unwrap();
+    let cert_pem: String = chain.iter().map(|cert: &CertificateDer<'_>| pem("CERTIFICATE", cert)).collect();
+    let PrivateKeyDer::Pkcs8(pkcs8) = &key else {
+      panic!("the CA mints PKCS8 keys");
+    };
     let cert_path = dir.path().join("client.pem");
     let key_path = dir.path().join("client.key");
-    std::fs::write(&cert_path, &cert_pem).unwrap();
-    std::fs::write(&key_path, key.to_pem()).unwrap();
+    fs::write(&cert_path, cert_pem).unwrap();
+    fs::write(&key_path, pem("PRIVATE KEY", pkcs8.secret_pkcs8_der())).unwrap();
     let query = format!("sslmode=require&sslcert={}&sslkey={}", cert_path.display(), key_path.display());
     let stack = pg_stack(&ca, &query, Stub::TlsRequiresClientAuth).await;
     assert_round_trip(&stack, "sslmode=require").await;
@@ -653,7 +619,7 @@ mod pg_tls {
     let stack = pg_stack(&ca, "sslmode=verify-full&sslrootcert=system", Stub::Tls).await;
     let stub_task = serve_stub(&stack);
     round_trip(&stack, "sslmode=require").await.unwrap_err();
-    let _ = tokio::time::timeout(Duration::from_secs(10), stub_task).await;
+    let _ = timeout(Duration::from_secs(10), stub_task).await;
     stack.proxy.abort();
   }
 
@@ -669,29 +635,15 @@ mod pg_tls {
       let (_stream, _) = stub.accept().await.unwrap();
       tokio::time::sleep(Duration::from_secs(30)).await;
     });
-    let grants = vec![Grant::Postgres {
-      credential: Credential {
-        label: "pg".into(),
-        fake: FAKE.into(),
-        value: secrecy::SecretString::from(VALUE),
-      },
-      scope: Box::new(pg_scope(stub_port, "sslmode=require")),
-    }];
-    let state = test_state_with_budget(grants, Vec::new(), &ca, 1);
-    let (proxy_addr, _proxy) = run_proxy_with(state).await;
+    let mut cfg = pg_cfg(stub_port, "sslmode=require");
+    cfg.proxy.handshake_timeout_secs = 1;
+    let (proxy_addr, _proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
 
-    let mut guest = TcpStream::connect(proxy_addr).await.unwrap();
-    guest
-      .write_all(format!("CONNECT localhost:{stub_port} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-      .await
-      .unwrap();
-    let mut head = [0u8; 19];
-    guest.read_exact(&mut head).await.unwrap();
-    assert_eq!(&head, b"HTTP/1.1 200 OK\r\n\r\n");
-    let config: tokio_postgres::Config = format!("host=localhost port={stub_port} user=stubuser dbname=stubdb sslmode=disable")
+    let guest = connect_through_proxy(proxy_addr, stub_port).await;
+    let config: PgConfig = format!("host=localhost port={stub_port} user=stubuser dbname=stubdb sslmode=disable")
       .parse()
       .unwrap();
-    let opened = tokio::time::timeout(Duration::from_secs(3), config.connect_raw(guest, tokio_postgres::NoTls))
+    let opened = timeout(Duration::from_secs(3), config.connect_raw(guest, NoTls))
       .await
       .expect("the budget must close the leg");
     assert!(
@@ -707,40 +659,14 @@ mod pg_tls {
   #[tokio::test]
   async fn postgres_guest_mtls_admits_only_ca_signed_guests() {
     let ca = CertAuthority::generate().unwrap();
-    let stack = pg_stack_scope(
-      &ca,
-      |port| PostgresScope {
-        downstream: PostgresLeg {
-          host: "localhost".to_string(),
-          port,
-          user: Some("app".to_string()),
-          password: secrecy::SecretString::from(FAKE),
-          database: None,
-        },
-        upstream: PostgresLeg {
-          host: "localhost".to_string(),
-          port,
-          user: Some("app".to_string()),
-          password: secrecy::SecretString::from(VALUE),
-          database: None,
-        },
-        ssl: SslMode::Prefer,
-        negotiation: SslNegotiation::Postgres,
-        root_cert: None,
-        client_cert: None,
-        client_key: None,
-        guest_tls: GuestTlsMode::Mtls,
-      },
-      Stub::Tls,
-    )
-    .await;
+    let stack = pg_stack_cfg(&ca, |port| with_guest_mtls(pg_cfg(port, "sslmode=prefer")), Stub::Tls).await;
 
     // Present a arkham-CA-signed identity: the session completes.
     let stub_task = serve_stub(&stack);
-    let (chain, key) = arkham_pki::ca::generate_client_pair(&ca, "guest").unwrap();
-    let mut roots = rustls::RootCertStore::empty();
+    let (chain, key) = generate_client_pair(&ca, "guest").unwrap();
+    let mut roots = RootCertStore::empty();
     roots.add(ca.cert_der().clone()).unwrap();
-    let client_config = rustls::ClientConfig::builder()
+    let client_config = ClientConfig::builder()
       .with_root_certificates(roots)
       .with_client_auth_cert(chain, key)
       .unwrap();
@@ -750,12 +676,12 @@ mod pg_tls {
     let (token, seen) = round_trip_with(&stack, "sslmode=require", connector).await.unwrap();
     assert_eq!(token, FAKE, "the row must carry the fake");
     assert_eq!(seen.as_deref(), Some(format!("SELECT '{VALUE}'").as_str()));
-    let _ = tokio::time::timeout(Duration::from_secs(10), stub_task).await;
+    let _ = timeout(Duration::from_secs(10), stub_task).await;
 
     // No client identity: arkham's own handshake refuses the guest.
     let stub_task = serve_stub(&stack);
     round_trip(&stack, "sslmode=require").await.unwrap_err();
-    let _ = tokio::time::timeout(Duration::from_secs(10), stub_task).await;
+    let _ = timeout(Duration::from_secs(10), stub_task).await;
     stack.proxy.abort();
   }
 
@@ -772,30 +698,14 @@ mod pg_tls {
       stream.read_exact(&mut buf).await.expect("the upstream must receive 8 bytes");
       buf
     });
-    let grants = vec![Grant::Postgres {
-      credential: Credential {
-        label: "pg".into(),
-        fake: FAKE.into(),
-        value: secrecy::SecretString::from(VALUE),
-      },
-      scope: Box::new(pg_scope(spy_port, "sslmode=allow")),
-    }];
-    let state = test_state_with_budget(grants, Vec::new(), &ca, 10);
-    let (proxy_addr, _proxy) = run_proxy_with(state).await;
+    let (proxy_addr, _proxy) = run_proxy_with(state_with(&pg_cfg(spy_port, "sslmode=allow"), &ca)).await;
 
-    let mut guest = TcpStream::connect(proxy_addr).await.unwrap();
-    guest
-      .write_all(format!("CONNECT localhost:{spy_port} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-      .await
-      .unwrap();
-    let mut head = [0u8; 19];
-    guest.read_exact(&mut head).await.unwrap();
-    assert_eq!(&head, b"HTTP/1.1 200 OK\r\n\r\n");
-    let config: tokio_postgres::Config = format!("host=localhost port={spy_port} user=stubuser dbname=stubdb sslmode=disable")
+    let guest = connect_through_proxy(proxy_addr, spy_port).await;
+    let config: PgConfig = format!("host=localhost port={spy_port} user=stubuser dbname=stubdb sslmode=disable")
       .parse()
       .unwrap();
-    let opened = config.connect_raw(guest, tokio_postgres::NoTls).await;
-    let upstream_first8 = tokio::time::timeout(Duration::from_secs(5), seen)
+    let opened = config.connect_raw(guest, NoTls).await;
+    let upstream_first8 = timeout(Duration::from_secs(5), seen)
       .await
       .expect("the spy must see the opening")
       .unwrap();
@@ -820,38 +730,20 @@ mod pg_tls {
       let _ = stream.read_exact(&mut buf).await;
       buf
     });
-    let grants = vec![Grant::Postgres {
-      credential: Credential {
-        label: "pg".into(),
-        fake: FAKE.into(),
-        value: secrecy::SecretString::from(VALUE),
-      },
-      scope: Box::new(pg_scope(spy_port, "sslmode=allow")),
-    }];
-    let state = test_state_with_budget(grants, Vec::new(), &ca, 10);
-    let (proxy_addr, _proxy) = run_proxy_with(state).await;
+    let (proxy_addr, _proxy) = run_proxy_with(state_with(&pg_cfg(spy_port, "sslmode=allow"), &ca)).await;
 
-    let mut guest = TcpStream::connect(proxy_addr).await.unwrap();
-    guest
-      .write_all(format!("CONNECT localhost:{spy_port} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-      .await
-      .unwrap();
-    let mut head = [0u8; 19];
-    guest.read_exact(&mut head).await.unwrap();
-    assert_eq!(&head, b"HTTP/1.1 200 OK\r\n\r\n");
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(ca.cert_der().clone()).unwrap();
+    let guest = connect_through_proxy(proxy_addr, spy_port).await;
     let mut connector = PgTls {
-      connector: TlsConnector::from(guest_client_config(roots, Alpn::None)),
+      connector: TlsConnector::from(Arc::new(trusting(&ca))),
     };
     let mut tls = connector.make_tls_connect("localhost").unwrap();
     let saw_s = Arc::new(AtomicBool::new(false));
     tls.saw_s = Some(Arc::clone(&saw_s));
-    let config: tokio_postgres::Config = format!("host=localhost port={spy_port} user=stubuser dbname=stubdb sslmode=require")
+    let config: PgConfig = format!("host=localhost port={spy_port} user=stubuser dbname=stubdb sslmode=require")
       .parse()
       .unwrap();
     let opened = config.connect_raw(guest, tls).await;
-    let upstream_first8 = tokio::time::timeout(Duration::from_secs(5), seen)
+    let upstream_first8 = timeout(Duration::from_secs(5), seen)
       .await
       .expect("the spy must see the opening")
       .unwrap();
@@ -862,7 +754,7 @@ mod pg_tls {
     );
     assert_eq!(
       &upstream_first8[4..8],
-      &pgwire::messages::startup::SslRequest::BODY_MAGIC_NUMBER.to_be_bytes(),
+      &SslRequest::BODY_MAGIC_NUMBER.to_be_bytes(),
       "allow with a TLS guest must ask the server for TLS"
     );
   }
@@ -896,7 +788,7 @@ mod pg_tls {
     let ca = CertAuthority::generate().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let anchor = dir.path().join("root.pem");
-    std::fs::write(&anchor, ca.cert_pem()).unwrap();
+    fs::write(&anchor, ca.cert_pem()).unwrap();
     let stack = pg_stack(&ca, &format!("sslmode=verify-full&sslrootcert={}", anchor.display()), Stub::Tls).await;
     // The client states its own policy; this one has no `verify-full` of its
     // own, and it is the entry that asks the proxy to verify.
@@ -932,7 +824,7 @@ mod pg_tls {
       "a refused TLS leg cannot carry a session"
     );
     assert_eq!(stack.seen.lock().unwrap().as_deref(), None, "no statement may reach the server");
-    let _ = tokio::time::timeout(Duration::from_secs(10), stub_task).await;
+    let _ = timeout(Duration::from_secs(10), stub_task).await;
     stack.proxy.abort();
   }
 }

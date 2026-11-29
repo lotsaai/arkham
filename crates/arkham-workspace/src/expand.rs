@@ -13,8 +13,8 @@ use secrecy::ExposeSecret as _;
 use xpanda::Xpanda;
 
 use crate::{Error, Result};
-use arkham_config::config::{AppConfig, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg};
-use arkham_config::registry::Registry;
+use arkham_config::Registry;
+use arkham_config::{AppConfig, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg};
 use arkham_fnox::{FnoxSource, resolve};
 
 /// Build the expander over the process environment plus fnox-resolved values.

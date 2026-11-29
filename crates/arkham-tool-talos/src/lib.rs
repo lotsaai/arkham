@@ -15,14 +15,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use arkham_config::config::RewriteFormat;
-use arkham_config::grants::{EndpointScope, HostPat};
-use arkham_pki::ca::{CertAuthority, load_or_generate_client_pair};
+use arkham_config::RewriteFormat;
+use arkham_config::{EndpointScope, HostPat};
+use arkham_pki::{CertAuthority, load_or_generate_client_pair};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_yaml::{Mapping, Value, from_str};
 
-use arkham_tool_config::context::{ContextIdentity, ContextRef, Presented, identities, require_distinct};
+use arkham_tool_config::{ContextIdentity, ContextRef, Presented, identities, require_distinct};
 use arkham_tool_config::{GrantFragment, RewriteAdapted, decode, materialize_client_tls, render_decoy, render_fragment};
 
 /// Prefix used for Talos client material in the grants state directory.

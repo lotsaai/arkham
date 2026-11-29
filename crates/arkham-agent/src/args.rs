@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use arkham_config::WriteProfile;
-use arkham_config::cli::{Cli, CliCommand};
+use arkham_config::{Cli, CliCommand};
 use clap::Args;
 
 use crate::Error;

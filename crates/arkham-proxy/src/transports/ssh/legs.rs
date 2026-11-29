@@ -6,8 +6,8 @@
 //! forward, port and agent forwarding never opens, and only the decoy
 //! public key ever authenticates.
 
-use arkham_pki::ssh::append_known_host;
-use arkham_pki::ssh::pinned_host_keys;
+use arkham_pki::append_known_host;
+use arkham_pki::pinned_host_keys;
 use russh::Channel;
 use russh::ChannelMsg;
 use russh::ChannelWriteHalf;
@@ -426,8 +426,8 @@ impl UpstreamLeg {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_pki::ssh::SshKey;
-  use arkham_pki::ssh::known_hosts_line_for_public;
+  use arkham_pki::SshKey;
+  use arkham_pki::known_hosts_line_for_public;
   use std::process::ExitStatus;
   use tokio::net::TcpStream;
 

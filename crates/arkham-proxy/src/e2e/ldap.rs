@@ -2,7 +2,7 @@
 //! password the same way TLS does, and LDAPS swaps from the first byte.
 
 use super::fixture::*;
-use arkham_config::grants::LdapScope;
+use arkham_config::LdapScope;
 use rasn::prelude::OctetString;
 use rasn_ldap::{
   AuthenticationChoice, BindRequest, BindResponse, ExtendedRequest, ExtendedResponse, LdapMessage, LdapString, ProtocolOp, ResultCode,
@@ -349,7 +349,7 @@ fn guest_config(ca: &CertAuthority, present: bool) -> rustls::ClientConfig {
   roots.add(ca.cert_der().clone()).unwrap();
   let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
   if present {
-    let (chain, key) = arkham_pki::ca::generate_client_pair(ca, "guest").unwrap();
+    let (chain, key) = arkham_pki::generate_client_pair(ca, "guest").unwrap();
     builder.with_client_auth_cert(chain, key).unwrap()
   } else {
     builder.with_no_client_auth()
@@ -574,6 +574,6 @@ fn ldap_mtls_on_a_cleartext_fake_loads() {
   let real = format!("ldaps://{}:{VALUE}@localhost:636", user(DN));
   let grants = resolve_mtls_grants("LDAP_URL", &fake, &real).expect("mtls on an ldap fake loads");
   let scope = grants.first().and_then(|grant| grant.ldap(None, 389)).expect("scope");
-  assert_eq!(scope.guest_tls, arkham_config::grants::GuestTlsMode::Mtls);
+  assert_eq!(scope.guest_tls, arkham_config::GuestTlsMode::Mtls);
   assert!(!scope.is_downstream_tls);
 }

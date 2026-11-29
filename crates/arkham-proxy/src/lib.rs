@@ -26,9 +26,9 @@ use tokio::net::TcpStream;
 
 use crate::identity::{CandidateParams, Expect, expect};
 use crate::transports::PairCtx;
-use crate::transports::http::transport::{MAX_HEAD, http_pair};
-use arkham_config::grants::{Grant, ResolvedConfig, Scheme};
-use arkham_pki::ca::CertAuthority;
+use crate::transports::{MAX_HEAD, http_pair};
+use arkham_config::{Grant, ResolvedConfig, Scheme};
+use arkham_pki::CertAuthority;
 use arkham_plugin::Registry;
 use arkham_transport::{MintBucket, MintStore, Protocol, TlsCache, dial_marked, relay_guarded};
 
@@ -44,14 +44,13 @@ mod projects;
 mod snapshot;
 mod transports;
 
-use transports::amqp::transport::AmqpTransport;
-use transports::http::transport::{HttpTransport, HttpsTransport};
-use transports::ldap::transport::LdapTransport;
-use transports::nats::transport::NatsTransport;
-use transports::postgres::transport::PostgresTransport;
-use transports::smtp::transport::SmtpTransport;
-use transports::ssh::transport::SshTransport;
-use transports::tcp::transport::TcpTransport;
+use transports::AmqpTransport;
+use transports::LdapTransport;
+use transports::NatsTransport;
+use transports::SmtpTransport;
+use transports::SshTransport;
+use transports::TcpTransport;
+use transports::{HttpTransport, HttpsTransport};
 /// One HTTPS MITM relay shape: cached in-memory leaf issuer.
 type HttpsRelay = TlsMitmRelay<CachedBoringMitmCertIssuer<InMemoryBoringMitmCertIssuer>>;
 
@@ -77,7 +76,6 @@ pub struct ProxyState {
   https: HttpsTransport,
   tcp: TcpTransport,
   ssh: SshTransport,
-  postgres: PostgresTransport,
   smtp: SmtpTransport,
   ldap: LdapTransport,
   nats: NatsTransport,
@@ -176,7 +174,6 @@ impl ProxyState {
       https: HttpsTransport,
       tcp: TcpTransport,
       ssh: SshTransport::default(),
-      postgres: PostgresTransport::new(tls.clone()),
       smtp: SmtpTransport::new(tls.clone()),
       ldap: LdapTransport::new(tls.clone()),
       nats: NatsTransport::new(tls.clone()),

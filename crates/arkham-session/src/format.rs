@@ -1,4 +1,4 @@
-use arkham_config::config::RewriteFormat;
+use arkham_config::RewriteFormat;
 
 /// The format an unstated rewrite probes as, if any. Kubeconfig first: its
 /// markers are the more specific pair.

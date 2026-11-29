@@ -58,7 +58,7 @@ fn plugin_allow(port: u16) -> Vec<EndpointScope> {
     client_cert: None,
     client_key: None,
     root_cert: None,
-    guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+    guest_tls: arkham_config::GuestTlsMode::Tls,
   }]
 }
 
@@ -398,7 +398,7 @@ async fn plugin_e2e_grant_mismatch_not_invoked() {
           client_cert: None,
           client_key: None,
           root_cert: None,
-          guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+          guest_tls: arkham_config::GuestTlsMode::Tls,
         }],
         direction: PluginDirection::Both,
       }]

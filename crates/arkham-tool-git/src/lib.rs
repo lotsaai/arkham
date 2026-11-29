@@ -32,12 +32,12 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use arkham_config::config::{HostSshCfg, IfMissing};
-use arkham_config::grants::Scheme;
-use arkham_config::registry::Registry;
+use arkham_config::Registry;
+use arkham_config::Scheme;
+use arkham_config::{HostSshCfg, IfMissing};
 use arkham_git_config::{resolve, text};
 use arkham_paths::{host_identity_path, mirror_container_path};
-use arkham_pki::ssh::SshKey;
+use arkham_pki::SshKey;
 use gix_config::file::{SectionId, SectionRef};
 use gix_config::{File as GitConfig, Source as ConfigSource};
 use url::Url;

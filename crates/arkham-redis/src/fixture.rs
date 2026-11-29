@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use arkham_config::config::{AppConfig, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg};
+use arkham_config::{AppConfig, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg};
 use secrecy::SecretString;
 
 /// One connection-string rule labelled `t` with env `DATABASE_URL`: the

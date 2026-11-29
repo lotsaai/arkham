@@ -14,9 +14,9 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 - **Config core**: `arkham-config`: owns `Cli`, `ServeArgs`, and the `CliCommand` dispatch trait, the confique overlay, rule schema, `fake_for`, grant matching (`HostPat`, `EndpointScope`'s `FromStr`, `uri_match`, `Grant::matches`), the host registry, and plugin resolution records.
 - **Secrets source**: `arkham-fnox`: owns fnox discovery layers, value resolution, and provider-credential export.
 - **PKI**: `arkham-pki`: owns the signing CA, leaf and client-pair generation, and the SSH key helpers (host key load-or-generate, decoy keys, `known_hosts` pinning).
-- **Proxy core**: `arkham-proxy`: owns `ProxyState`, `serve`, `serve_connect_stream` / `serve_transparent_stream`, connection sniffing with the identity read through `arkham-transport`'s ClientHello reader, the `Snapshot` of protocol-crate routes, and the substitution engines that have not moved to a protocol crate (`transports/http`, `transports/postgres`, `transports/smtp`, `transports/ldap`, `transports/nats`, `transports/amqp`, `transports/ssh`, `transports/tcp`). It depends on `arkham-transport` and never on a protocol crate.
+- **Proxy core**: `arkham-proxy`: owns `ProxyState`, `serve`, `serve_connect_stream` / `serve_transparent_stream`, connection sniffing with the identity read through `arkham-transport`'s ClientHello reader, the `Snapshot` of protocol-crate routes, and the substitution engines that have not moved to a protocol crate (`transports/http`, `transports/smtp`, `transports/ldap`, `transports/nats`, `transports/amqp`, `transports/ssh`, `transports/tcp`). It depends on `arkham-transport` and never on a protocol crate.
 - **Transport**: `arkham-transport`: the protocol-blind layer the proxy core and every protocol crate depend on. It owns the `Protocol` and `Route` traits and the `Conn` a route is handed, the shared TLS leg (`TlsHalves`, `TlsCache`, `open_flagged`, `Settled`), the upstream dial, `relay_guarded`, the substitution engine's needle primitives and raw machine, and the `MintBucket` issuance guard.
-- **Protocol crates**: `arkham-redis`: one crate per protocol, owning its connection-string config, wire machine, transport, errors, and tests. It implements `Protocol` and `Route` from `arkham-transport`; the face lists it in `PROTOCOLS`, and the scheme a rule's connection string states picks it. It never depends on `arkham-proxy`.
+- **Protocol crates**: `arkham-redis`, `arkham-postgres`: one crate per protocol, owning its connection-string config, wire machine, transport, errors, and tests. It implements `Protocol` and `Route` from `arkham-transport`; the face lists it in `PROTOCOLS`, and the scheme a rule's connection string states picks it. It never depends on `arkham-proxy`.
 - **Plugin host**: `arkham-plugin`: owns wasmtime component-model hosting of rewrite guests around the in-core value swap.
 - **Confinement**: `arkham-sandbox` owns cgroup authority, Bubblewrap launch, and Landlock enforcement. `arkham-agent` owns the wrapper lifecycle, `arkham-session-protocol` owns registration framing, and `arkham-session` prepares the daemon's session material.
 - **Capture backend**: `arkham-ebpf` (userspace half) owns packet capture and hands accepted streams to the proxy core.
@@ -24,7 +24,7 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 
 | Crate | Role | Dependencies Allowed |
 |---|---|---|
-| `arkham` (binary) | Face: CLI dispatch, `with_capture`, allocator | `arkham-agent`, `arkham-config`, `arkham-fnox`, `arkham-launch-plan`, `arkham-pki`, `arkham-proxy`, `arkham-redis`, `arkham-sandbox`, `arkham-session`, `arkham-session-protocol`, `arkham-transport`, `arkham-workspace`, `arkham-ebpf` |
+| `arkham` (binary) | Face: CLI dispatch, `with_capture`, allocator | `arkham-agent`, `arkham-config`, `arkham-fnox`, `arkham-launch-plan`, `arkham-pki`, `arkham-postgres`, `arkham-proxy`, `arkham-redis`, `arkham-sandbox`, `arkham-session`, `arkham-session-protocol`, `arkham-transport`, `arkham-workspace`, `arkham-ebpf` |
 | `arkham-agent` | Wrapper registration and lifecycle | `arkham-config`, `arkham-paths`, `arkham-session-protocol`, `arkham-sandbox` |
 | `arkham-config` | Config overlay, grants, registry, CLI types | No workspace crates; external `base62`, `base64`, `clap`, `code-workspace`, `confique`, `curve25519-dalek`, `dirs`, `hex`, `nkeys`, `percent-encoding`, `secrecy`, `serde`, `serde_json`, `sha2`, `strum`, `toml`, `tracing`, `url`, `validator`, `thiserror` |
 | `arkham-fnox` | fnox discovery and value resolution | `arkham-config`; external `fnox-core`, `miette`, `secrecy`, `serde`, `tokio`, `toml`, `tracing`, `thiserror` |
@@ -32,7 +32,8 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 | `arkham-launch-plan` | Launch data shared by preparation and confinement | `arkham-config`; external `serde` |
 | `arkham-paths` | Workspace and host path operations | No workspace crates |
 | `arkham-pki` | CA, leaf generation, SSH key helpers | No workspace crates; external `rama` (boring), `rcgen`, `rand`, `russh`, `rustls`, `time`, `tracing`, `thiserror` |
-| `arkham-proxy` | MITM relay and substitution engines | `arkham-config`, `arkham-pki`, `arkham-plugin`, `arkham-transport`; external `amq-protocol`, `base64`, `bytes`, `fe2o3-amqp-types`, `rama`, `rasn`, `rasn-ldap`, `rustls`, `tokio-rustls`, `httparse`, `httlib-hpack`, `nkeys`, `pgwire`, `russh`, `secrecy`, `serde_amqp`, `serde_json`, `smtp-proto`, `strum`, `url`, `tracing`, `thiserror` |
+| `arkham-postgres` | Postgres protocol: libpq connection-string config, pgwire greeting and SCRAM credential swap, transport | `arkham-config`, `arkham-transport`; external `base64`, `bytes`, `percent-encoding`, `pgwire`, `rustls`, `secrecy`, `thiserror`, `tokio`, `tracing`, `url`; dev `arkham-pki` |
+| `arkham-proxy` | MITM relay and substitution engines | `arkham-config`, `arkham-pki`, `arkham-plugin`, `arkham-transport`; external `amq-protocol`, `base64`, `bytes`, `fe2o3-amqp-types`, `rama`, `rasn`, `rasn-ldap`, `rustls`, `tokio-rustls`, `httparse`, `httlib-hpack`, `nkeys`, `russh`, `secrecy`, `serde_amqp`, `serde_json`, `smtp-proto`, `strum`, `url`, `tracing`, `thiserror` |
 | `arkham-redis` | Redis protocol: connection-string config, RESP credential swap, transport | `arkham-config`, `arkham-transport`; external `secrecy`, `thiserror`, `tokio`, `url` |
 | `arkham-plugin` | WASM rewrite-guest host | `arkham-config`; external `wasmtime`, `wasmtime-wasi`, `tracing`, `thiserror` |
 | `arkham-profiles` | Profile mount selection | `arkham-config`, `arkham-paths` |
@@ -97,7 +98,6 @@ Banned domain vocabulary with required replacements: "birth"/"born" → "join"/"
 - **Fix, Don't Suppress**: address all lint errors and warnings by fixing the code.
 - **No `allow` Attributes**: **NEVER** use `#![allow(...)]` or `#[allow(...)]` to suppress warnings.
 - **Strict Mode**: the project compiles with `-D warnings`. If it doesn't compile cleanly, it's broken.
-- **Read the Tool's Output, Not the Wrapper's Exit Code**: `mise format` runs a report pass then a `--fix` pass; the aggregate exit reflects the fix pass and can mask report-pass findings `--fix` cannot resolve. A zero exit does **not** mean clean — read each step.
 
 ## Data Flow & Validation Strategy
 
@@ -169,7 +169,8 @@ Subcommands are enum variants with args that own a `run` method — never separa
 
 | Task | Description |
 |---|---|
-| `mise run format` (`mise format` gate) | Checks for this codebase (check, clippy `-D warnings`, rustfmt, cargo-sort, toml/whitespace guards). |
+| `mise run check` | Lint gate (hk check: cargo check, clippy `-D warnings`, rustfmt, cargo-sort, cargo-audit, toml/whitespace guards). |
+| `mise run format` | Auto-fixes what `check` flags. Not a gate. |
 | `mise run test` | All tests (Rust `nextest`). |
 | `mise run --force test` | Force a fresh full test run (bypass cache). |
 | `mise run verify` | Everything: `check`, `test --force`, then every `verify:*` user-path check. |
@@ -207,8 +208,7 @@ When adding a config setting or ambient source: extend `arkham-config` schema pl
 
 ## Before Committing Checklist
 
-- [ ] `mise format` passes (each step read, not just the exit code)
-- [ ] `mise run --force test` passes (if Rust changed)
+- [ ] `mise run verify` passes
 - [ ] **No `allow` attributes**: all lint warnings fixed, not suppressed
 - [ ] No `.unwrap()` or `.expect()` in production paths
 - [ ] **Error boundary**: one `Error` + `Result` at root per boundary crate, children import from root, `eyre` only at the edge

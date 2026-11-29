@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use arkham_config::grants::{GuestTlsMode, RootCert, SmtpScope};
+use arkham_config::{GuestTlsMode, RootCert, SmtpScope};
 
 use arkham_transport::{Settled, TlsCache, TlsHalves, matched_host, open_flagged};
 
@@ -13,7 +13,7 @@ use crate::Error;
 
 /// SMTP transport. Each connection string states its own leg.
 #[derive(Debug, Clone)]
-pub(crate) struct SmtpTransport {
+pub struct SmtpTransport {
   tls: TlsCache,
 }
 

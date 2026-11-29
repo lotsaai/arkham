@@ -1,0 +1,28 @@
+[package]
+name = "arkham-postgres"
+version = "0.3.41"
+edition = "2024"
+description = "Postgres protocol crate for Arkham: libpq connection-string config, SCRAM, and the pgwire credential swap"
+license = "Apache-2.0"
+repository = "https://github.com/casualjim/arkham"
+publish = false
+
+[dependencies]
+arkham-config = { workspace = true }
+arkham-transport = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+percent-encoding = { workspace = true }
+pgwire = { workspace = true, features = ["client-api-aws-lc-rs", "server-api-aws-lc-rs"] }
+rustls = { workspace = true }
+secrecy = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+arkham-pki = { workspace = true }
+
+[lints]
+workspace = true

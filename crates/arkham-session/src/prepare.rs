@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+use arkham_config::ResolvedConfig;
 use arkham_config::WriteProfile;
-use arkham_config::grants::ResolvedConfig;
 use serde::Deserialize;
 
 use crate::Error;
@@ -44,7 +44,7 @@ pub struct CaPaths<'a> {
 #[derive(Deserialize)]
 struct RulesDoc {
   #[serde(default)]
-  rules: std::collections::BTreeMap<String, arkham_config::config::RuleCfg>,
+  rules: std::collections::BTreeMap<String, arkham_config::RuleCfg>,
 }
 
 /// Prepare `root` into `scratch`.
@@ -165,7 +165,7 @@ pub async fn prepare_session(
   Ok(PreparedSession { resolved, plan, rule_envs })
 }
 
-fn merge_fragment(config: &mut arkham_config::config::AppConfig, grant: &RewriteAdapted, grants_dir: &Path) -> Result<(), Error> {
+fn merge_fragment(config: &mut arkham_config::AppConfig, grant: &RewriteAdapted, grants_dir: &Path) -> Result<(), Error> {
   if grant.fragment.trim().is_empty() {
     return Ok(());
   }
@@ -240,8 +240,8 @@ mod tests {
     let scratch = tempfile::tempdir().unwrap();
     let config_file = scratch.path().join("config.toml");
     std::fs::write(&config_file, "").unwrap();
-    let cli = arkham_config::cli::Cli { config: Some(config_file) };
-    let (mut config, _) = arkham_config::config::load(&cli, None).unwrap();
+    let cli = arkham_config::Cli { config: Some(config_file) };
+    let (mut config, _) = arkham_config::load(&cli, None).unwrap();
     let grants_dir = scratch.path().join("grants");
     let grant = RewriteAdapted {
       fragment: "[rules.test]\nenv = \"TEST_TOKEN\"\nallow = [\"https://example.com\"]\n[rules.test.tls.\"https://example.com\"]\nroot_cert = \"/arkham/grants/rules.d/kube-test.ca\"\n".to_string(),

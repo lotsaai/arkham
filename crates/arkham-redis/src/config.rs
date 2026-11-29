@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use arkham_config::grants::{ConnectionRule, GuestTlsMode, RootCert, TlsRow, apply_guest_tls};
+use arkham_config::{ConnectionRule, GuestTlsMode, RootCert, TlsRow, apply_guest_tls};
 use secrecy::{ExposeSecret as _, SecretString};
 use url::Url;
 
@@ -249,8 +249,8 @@ mod tests {
   use std::collections::BTreeMap;
   use std::path::PathBuf;
 
-  use arkham_config::config::{AppConfig, HostTlsCfg};
-  use arkham_config::grants::{GuestTlsMode, RootCert, resolve};
+  use arkham_config::{AppConfig, HostTlsCfg};
+  use arkham_config::{GuestTlsMode, RootCert, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use secrecy::SecretString;
 

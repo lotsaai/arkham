@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use arkham_config::config::{AppConfig, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg};
-use arkham_config::grants::resolve;
-use arkham_pki::ca::{CertAuthority, install_crypto_provider};
+use arkham_config::resolve;
+use arkham_config::{AppConfig, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg};
+use arkham_pki::{CertAuthority, install_crypto_provider};
 use arkham_proxy::{ProxyState, bind_explicit, serve, serve_connect_stream, serve_transparent_stream};
 use arkham_redis::Redis;
 use arkham_transport::Protocol as _;

@@ -307,7 +307,7 @@ fn arkham_filenames(profiles: &[String]) -> Vec<String> {
 /// read after fnox's global config so it stacks above it and below every
 /// project level.
 fn load_arkham_level(profiles: &[String]) -> Result<(Config, bool)> {
-  let Some(dir) = arkham_config::config::config_dir() else {
+  let Some(dir) = arkham_config::config_dir() else {
     return Ok((Config::new(), false));
   };
   let mut config = Config::new();

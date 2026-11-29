@@ -17,7 +17,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use arkham_config::config::user_config_dirs;
+use arkham_config::user_config_dirs;
 use arkham_git_config::{resolve, text};
 use toml::Table;
 use toml::Value;

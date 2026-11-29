@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use arkham_config::grants::{Grant, GuestTlsMode, LdapScope, RootCert};
+use arkham_config::{Grant, GuestTlsMode, LdapScope, RootCert};
 
-use arkham_transport::engine::{Direction, Rewritten, Wire};
+use arkham_transport::{Direction, Rewritten, Wire};
 use arkham_transport::{
   Error as TransportError, FlaggedOpen, MintBucket, Prefixed, RelayEnd, RelayUpgrade, TlsCache, TlsHalves, guest_tls_opening, log_hits,
   matched_host, open_flagged, relay_guarded, relay_settled, relay_stop,
@@ -22,7 +22,7 @@ use crate::transports::engine::Ldap;
 /// `ldap://` stays plaintext until `StartTLS`, then mints the guest leaf
 /// for the scope host and opens TLS upstream.
 #[derive(Debug, Clone)]
-pub(crate) struct LdapTransport {
+pub struct LdapTransport {
   tls: TlsCache,
 }
 
@@ -522,7 +522,7 @@ pub(crate) fn ldap_pair(ctx: &PairCtx<'_>, swap: bool) -> (Ldap, Ldap) {
 mod tests {
   use std::io::Cursor;
 
-  use arkham_config::grants::Credential;
+  use arkham_config::Credential;
   use rasn::prelude::OctetString;
   use rasn_ldap::{AuthenticationChoice, BindRequest, Control, ExtendedRequest, LdapMessage, LdapString, ProtocolOp};
   use secrecy::SecretString;

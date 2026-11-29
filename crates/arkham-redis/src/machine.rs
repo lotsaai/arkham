@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use arkham_transport::engine::{CredentialPair, Direction, Hit, Location, Raw, Rewritten, Wire};
+use arkham_transport::{CredentialPair, Direction, Hit, Location, Raw, Rewritten, Wire};
 use secrecy::ExposeSecret as _;
 
 use crate::config::RedisScope;
@@ -63,7 +63,7 @@ impl Resp {
     };
     Self {
       downstream,
-      inner: Raw::from_pairs(equal_length_pair(needle, replacement, label)),
+      inner: Raw::from_pairs(CredentialPair::equal_length(needle, replacement, label).into_iter().collect()),
     }
   }
 
@@ -126,19 +126,6 @@ impl Wire for Resp {
     };
     (rewritten, hits)
   }
-}
-
-/// The rule's own pair for [`Raw`], when equal length: [`Raw`] rewrites a
-/// chunk in place, so a pair of another length would corrupt RESP framing.
-fn equal_length_pair(needle: &str, replacement: &str, label: &str) -> Vec<CredentialPair> {
-  (!needle.is_empty() && needle.len() == replacement.len())
-    .then(|| CredentialPair {
-      needle: needle.as_bytes().to_vec(),
-      replacement: replacement.as_bytes().to_vec(),
-      label: label.to_string(),
-    })
-    .into_iter()
-    .collect()
 }
 
 /// One parsed client command. ARG positions are byte offsets in the frame.
@@ -370,7 +357,7 @@ fn splice_inline(frame: &mut Vec<u8>, token: &[u8], body: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-  use arkham_config::grants::GuestTlsMode;
+  use arkham_config::GuestTlsMode;
   use secrecy::SecretString;
 
   use super::*;

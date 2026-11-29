@@ -7,7 +7,7 @@ use dashmap::DashMap;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 use tokio::time::{Instant, timeout};
 
-use arkham_config::grants::SshScope;
+use arkham_config::SshScope;
 
 use super::super::{ServeStream, Transport};
 use crate::Error;
@@ -20,7 +20,7 @@ use arkham_transport::Prefixed;
 /// key, the upstream leg presents the real key. Disk keys are cached per
 /// file triple; only the dial target assembles per connection.
 #[derive(Clone, Default)]
-pub(crate) struct SshTransport {
+pub struct SshTransport {
   keys: Arc<DashMap<(PathBuf, PathBuf, PathBuf), LegKeys>>,
 }
 
@@ -84,7 +84,7 @@ impl Transport for SshTransport {
       return tcp::splice(guest, dial_host, port, state.fwmark, &banner).await;
     }
     let name = host.unwrap_or(dial_host).to_string();
-    let config_dir = arkham_config::config::config_dir();
+    let config_dir = arkham_config::config_dir();
     let host_key_path = snapshot
       .proxy
       .ssh_host_key

@@ -1,6 +1,6 @@
-use arkham_config::grants::Scheme;
+use arkham_config::Scheme;
 
-use arkham_transport::engine::{Direction, Raw};
+use arkham_transport::{Direction, Raw};
 use arkham_transport::{dial_marked, relay_guarded};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 
@@ -10,7 +10,7 @@ use crate::Error;
 
 /// The `tcp://` transport: opaque bytes, equal-length substitution.
 #[derive(Debug, Default)]
-pub(crate) struct TcpTransport;
+pub struct TcpTransport;
 
 impl Transport for TcpTransport {
   type Scope = ();
@@ -32,7 +32,7 @@ impl Transport for TcpTransport {
 /// Copy bytes unchanged, replaying whatever was already read past the ingress
 /// head so no guest byte is dropped. Every vertical that declines a stream
 /// hands it here.
-pub(crate) async fn splice<G>(mut guest: G, dial_host: &str, port: u16, fwmark: Option<u32>, read: &[u8]) -> Result<(), Error>
+pub async fn splice<G>(mut guest: G, dial_host: &str, port: u16, fwmark: Option<u32>, read: &[u8]) -> Result<(), Error>
 where
   G: AsyncRead + AsyncWrite + Unpin,
 {

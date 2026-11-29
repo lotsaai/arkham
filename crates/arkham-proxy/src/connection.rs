@@ -20,7 +20,7 @@ use rustls::pki_types::{CertificateDer, pem::Error as PemError};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use arkham_config::grants::{EndpointScope, GuestTlsMode};
+use arkham_config::{EndpointScope, GuestTlsMode};
 use arkham_transport::client_identity;
 
 use crate::Error;
@@ -172,8 +172,8 @@ mod tests {
   use rama::tls::boring::core::x509::store::X509StoreBuilder;
 
   use super::*;
-  use arkham_config::grants::Scheme;
-  use arkham_pki::ca::CertAuthority;
+  use arkham_config::Scheme;
+  use arkham_pki::CertAuthority;
 
   fn tls_scope() -> EndpointScope {
     EndpointScope {

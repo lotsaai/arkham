@@ -55,7 +55,7 @@ use std::collections::BTreeMap;
 
 use actson::feeder::PushJsonFeeder;
 use actson::{JsonEvent, JsonParser};
-use arkham_config::grants::{FieldPresence, Grant, NatsAuth, NatsField, NatsSeed};
+use arkham_config::{FieldPresence, Grant, NatsAuth, NatsField, NatsSeed};
 use atoi::FromRadix10Checked as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -64,7 +64,7 @@ use serde_json::{Map, Value};
 use strum::{EnumIter, EnumString, IntoEnumIterator as _, IntoStaticStr};
 
 use crate::transports::engine::scan_close_hold;
-use arkham_transport::engine::{CredentialPair, Hit, Location, Raw, Rewritten, Wire};
+use arkham_transport::{CredentialPair, Hit, Location, Raw, Rewritten, Wire};
 
 /// Longest CONNECT line a TLS downstream leg buffers before forwarding the
 /// rest of that line unchanged.
@@ -1090,14 +1090,14 @@ impl Guard {
 
 #[cfg(test)]
 mod tests {
-  use arkham_config::grants::Grant;
+  use arkham_config::Grant;
   use pretty_assertions::assert_eq;
 
   use strum::IntoEnumIterator as _;
 
   use super::{ClientVerb, MAX_COMMAND, Nats, ServerVerb};
   use crate::transports::nats::fixtures::{mint_user, nats_grants};
-  use arkham_transport::engine::{Rewritten, Wire};
+  use arkham_transport::{Rewritten, Wire};
 
   const FAKE_PASS: &str = "arkham_fake_nats_pass"; // betterleaks:allow
   const REAL_PASS: &str = "real-nats-pass-is-longer"; // betterleaks:allow
@@ -1398,7 +1398,7 @@ mod tests {
     assert_eq!(feed(&mut machine, huge.as_bytes()).await, (emit(&huge), 0));
   }
 
-  use arkham_config::grants::NatsSeed;
+  use arkham_config::NatsSeed;
   use base64::Engine as _;
 
   struct Minted {

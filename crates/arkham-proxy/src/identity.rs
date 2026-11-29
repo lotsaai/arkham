@@ -9,7 +9,7 @@
 //! `match` on the picked protocol in the crate; every arm lives in its
 //! vertical under `transports/` or in a protocol crate behind [`Route`].
 
-use arkham_config::grants::{AmqpScope, Grant, LdapScope, NatsScope, PostgresScope, ResolvedConfig, Scheme, SmtpScope, SshScope};
+use arkham_config::{AmqpScope, Grant, LdapScope, NatsScope, ResolvedConfig, Scheme, SmtpScope, SshScope};
 use arkham_transport::{Conn, Route};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
@@ -17,10 +17,10 @@ use std::time::Duration;
 
 use crate::Error;
 use crate::ProxyState;
+use crate::transports::MAX_HEAD;
 use crate::transports::ServeStream;
 use crate::transports::Transport;
-use crate::transports::http::transport::MAX_HEAD;
-use crate::transports::tcp::transport::splice;
+use crate::transports::splice;
 
 /// Connection-gating context for one candidate stream: targets, identity
 /// material, and the replay buffer. A struct, not eight params.
@@ -70,9 +70,6 @@ pub(crate) enum Expect<'a> {
   Plain,
   /// A `tcp://` scope: opaque bytes, equal-length substitution, nothing read.
   Raw,
-  /// A `postgres://` scope: pgwire framing, over whatever transport the entry
-  /// states for the far side and the guest asks for on this side.
-  Postgres(&'a PostgresScope),
   /// A connection-string rule a protocol crate parsed: that crate serves it.
   Route(&'a dyn Route),
   /// An `smtp://` or `smtps://` scope: SMTP framing. Implicit TLS settles
@@ -98,12 +95,11 @@ pub(crate) enum Expect<'a> {
 /// One port carrying several protocol families is ambiguous without reading
 /// bytes. The order below is the tie-break, and an arm whose framing does not
 /// arrive closes rather than guessing a different one.
-/// Unit arms compare by kind; a Postgres arm equals only itself — its scope
+/// Unit arms compare by kind; a scoped arm equals only itself — its scope
 /// carries secrets, so there is no value comparison to build on.
 impl PartialEq for Expect<'_> {
   fn eq(&self, other: &Self) -> bool {
     match (self, other) {
-      (Expect::Postgres(a), Expect::Postgres(b)) => std::ptr::eq(*a, *b),
       (Expect::Route(a), Expect::Route(b)) => std::ptr::addr_eq(*a, *b),
       (Expect::Smtp(a), Expect::Smtp(b)) => std::ptr::eq(*a, *b),
       (Expect::Ldap(a), Expect::Ldap(b)) => std::ptr::eq(*a, *b),
@@ -120,9 +116,6 @@ impl Eq for Expect<'_> {}
 
 #[must_use]
 pub(crate) fn expect<'a>(grants: &'a [Grant], routes: &'a [Box<dyn Route>], host: Option<&str>, port: u16) -> Expect<'a> {
-  if let Some(scope) = grants.iter().find_map(|grant| grant.postgres(host, port)) {
-    return Expect::Postgres(scope);
-  }
   if let Some(route) = routes.iter().find(|route| route.covers(host, port)) {
     return Expect::Route(route.as_ref());
   }
@@ -179,8 +172,6 @@ impl<'a> Expect<'a> {
       Expect::Plain => state.http.serve(ServeStream { guest, params, scope: &() }).await,
       // Declared TLS: the ClientHello names the peer.
       Expect::Tls => state.https.serve(ServeStream { guest, params, scope: &() }).await,
-      // Declared Postgres: each leg's transport settles in the vertical.
-      Expect::Postgres(scope) => state.postgres.serve(ServeStream { guest, params, scope }).await,
       // Declared by a protocol crate: it settles both legs and relays.
       Expect::Route(route) => route.serve(Box::new(guest), params.conn()).await.map_err(Error::from),
       // Declared SMTP: implicit TLS settles first; STARTTLS upgrades later.
@@ -253,7 +244,7 @@ fn head_len(head: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_config::grants::{Credential, GuestTlsMode, HostPat, PostgresLeg, SslMode, SslNegotiation};
+  use arkham_config::{Credential, HostPat};
   use secrecy::SecretString;
 
   fn token_grant(entries: &[&str]) -> Vec<Grant> {
@@ -266,38 +257,6 @@ mod tests {
       allow: entries.iter().map(|entry| entry.parse().unwrap()).collect(),
       pattern: None,
       oauth2: None,
-    }]
-  }
-
-  fn postgres_grant(port: u16, ssl: SslMode) -> Vec<Grant> {
-    vec![Grant::Postgres {
-      credential: Credential {
-        label: "pg".into(),
-        fake: "fake".into(),
-        value: SecretString::from("value"),
-      },
-      scope: Box::new(PostgresScope {
-        downstream: PostgresLeg {
-          host: "db.internal".to_string(),
-          port,
-          user: None,
-          password: SecretString::from("fake"),
-          database: None,
-        },
-        upstream: PostgresLeg {
-          host: "db.internal".to_string(),
-          port,
-          user: None,
-          password: SecretString::from("value"),
-          database: None,
-        },
-        ssl,
-        negotiation: SslNegotiation::Postgres,
-        root_cert: None,
-        client_cert: None,
-        client_key: None,
-        guest_tls: GuestTlsMode::default(),
-      }),
     }]
   }
 
@@ -332,19 +291,6 @@ mod tests {
     // resolves with None and the identity is read afterwards.
     assert_eq!(expect(&grants, &[], None, 443), Expect::Tls);
     assert_eq!(expect(&grants, &[], None, 8443), Expect::Splice);
-  }
-
-  #[test]
-  fn a_database_scope_carries_its_sslmode() {
-    let grants = postgres_grant(5432, SslMode::Require);
-    let Expect::Postgres(scope) = expect(&grants, &[], Some("db.internal"), 5432) else {
-      panic!("a database scope resolves to the postgres arm")
-    };
-    assert_eq!(scope.ssl, SslMode::Require);
-    // Port alone is enough on the transparent path: no startup bytes are
-    // inspected to reach this answer, and the entry that comes back is the
-    // same one, so its sslmode and trust anchor travel with it.
-    assert!(matches!(expect(&grants, &[], None, 5432), Expect::Postgres(other) if std::ptr::eq(other, scope)));
   }
 
   #[test]
@@ -410,7 +356,7 @@ mod tests {
 
   #[test]
   fn a_nats_grant_routes_to_the_nats_arm_and_only_its_port() {
-    let grants = crate::transports::nats::fixtures::nats_grants(
+    let grants = crate::transports::nats_grants(
       "nats://agent:fake@nats.internal:4222", // betterleaks:allow
       "tls://agent:real@nats.upstream:4222",  // betterleaks:allow
     );

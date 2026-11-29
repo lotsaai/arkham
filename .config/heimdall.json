@@ -115,7 +115,7 @@
         "cargo",
         "check"
       ],
-      "message": "Use `mise format` instead of `cargo check`."
+      "message": "Use `mise run check` instead of `cargo check`."
     },
     {
       "name": "no-cargo-build",
@@ -155,7 +155,7 @@
         "cargo",
         "clippy"
       ],
-      "message": "Use `mise format` instead of `cargo clippy`."
+      "message": "Use `mise run check` instead of `cargo clippy`."
     }
   ]
 }

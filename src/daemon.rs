@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 mod systemd;
 
-use arkham_config::cli::{Cli, CliCommand};
+use arkham_config::{Cli, CliCommand};
 use clap::{Args, Subcommand};
 
 /// Arguments for daemon execution and user-service management.

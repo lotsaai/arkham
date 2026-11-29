@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, ReadBuf};
 
-use arkham_transport::engine::{Rewritten, Wire};
+use arkham_transport::{Rewritten, Wire};
 
 fn emit_bytes(rewritten: Rewritten<'_>) -> Vec<u8> {
   match rewritten {

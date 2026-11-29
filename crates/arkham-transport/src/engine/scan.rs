@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use secrecy::ExposeSecret as _;
 
-use arkham_config::grants::{Grant, Scheme};
+use arkham_config::{Grant, Scheme};
 
 use super::wire::{CredentialPair, Direction, Hit, Location};
 use crate::mint::MintStore;
@@ -80,7 +80,7 @@ pub fn mint_plan_for(grants: &[Grant], scheme: Scheme, host: &str, port: u16) ->
 fn grant_pattern(grant: &Grant) -> Option<String> {
   match grant {
     Grant::Token { pattern, .. } => pattern.clone(),
-    Grant::Postgres { .. } | Grant::Smtp { .. } | Grant::Ldap { .. } | Grant::Nats { .. } | Grant::Amqp { .. } | Grant::Ssh { .. } => None,
+    Grant::Smtp { .. } | Grant::Ldap { .. } | Grant::Nats { .. } | Grant::Amqp { .. } | Grant::Ssh { .. } => None,
   }
 }
 

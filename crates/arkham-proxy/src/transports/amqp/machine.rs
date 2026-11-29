@@ -10,7 +10,7 @@ use amq_protocol::protocol::constants::{FRAME_BODY, FRAME_END, FRAME_HEADER, FRA
 use amq_protocol::protocol::{AMQPClass, channel, connection};
 use amq_protocol::types::ShortString;
 use amq_protocol::types::parsing::{parse_id, parse_long_long_uint, parse_long_uint, parse_short_uint};
-use arkham_config::grants::Grant;
+use arkham_config::Grant;
 use fe2o3_amqp_types::definitions::{Error as AmqpError, MAJOR, MINOR, REVISION};
 use fe2o3_amqp_types::performatives::{Close, Detach, End, MaxFrameSize, Open, Transfer};
 use fe2o3_amqp_types::primitives::Binary;
@@ -22,7 +22,7 @@ use serde_amqp::serde::de::DeserializeOwned;
 use serde_amqp::serde::{Deserialize, Serialize};
 
 use crate::transports::engine::scan_close_hold;
-use arkham_transport::engine::{
+use arkham_transport::{
   CredentialPair, Direction, Hit, Location, Rewritten, Wire, find_new_match, needle_prefix_suffix_len, replace_bytes,
 };
 
@@ -2067,7 +2067,7 @@ mod tests {
   use amq_protocol::protocol::{AMQPClass, channel, connection};
   use amq_protocol::types::parsing::parse_id;
   use amq_protocol::types::{AMQPValue, FieldTable};
-  use arkham_config::grants::{AmqpScope, Credential, Grant};
+  use arkham_config::{AmqpScope, Credential, Grant};
   use fe2o3_amqp_types::definitions::Error as AmqpError;
   use fe2o3_amqp_types::definitions::{Handle, MAJOR, MINOR, REVISION};
   use fe2o3_amqp_types::messaging::{DeliveryState, Rejected};
@@ -2079,7 +2079,7 @@ mod tests {
   use serde_amqp::serde::Serialize;
 
   use super::{Amqp, SaslMechanism};
-  use arkham_transport::engine::{Direction, Rewritten, Wire};
+  use arkham_transport::{Direction, Rewritten, Wire};
 
   const FAKE: &str = "arkham_fake_amqp_pass"; // betterleaks:allow
   const REAL: &str = "arkham_real_amqp_pass_longer_01"; // betterleaks:allow

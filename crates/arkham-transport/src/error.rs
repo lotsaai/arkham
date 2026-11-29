@@ -247,6 +247,15 @@ pub enum Error {
   /// The system trust store holds no certificates.
   #[error("sslrootcert system store holds no certificates")]
   EmptySystemStore,
+  /// A protocol crate's own wire failure after both legs settled.
+  #[error("{protocol}: {source}")]
+  Protocol {
+    /// Protocol whose wire failed.
+    protocol: &'static str,
+    /// The protocol crate's error.
+    #[source]
+    source: Box<dyn StdError + Send + Sync>,
+  },
 }
 
 /// Result of this crate's fallible APIs.

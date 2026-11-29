@@ -88,7 +88,7 @@ Flag:
 - any required verification run that still has warnings or errors
 
 Verification gate:
-- `mise run format` must be green (`hk` pre-commit is enforcement: sort → rustfmt → `cargo-check` → `clippy --all-targets -- -D warnings`)
+- `mise run check` must be green (`hk check`: sort → rustfmt → `cargo-check` → `clippy --all-targets -- -D warnings`)
 - if Rust code changed, `mise run test` must also be green (nextest over the whole workspace)
 - zero exit status is not enough if output still contains warnings
 - do not approve or call the task/review complete while lint/format/test output is dirty

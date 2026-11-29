@@ -166,7 +166,7 @@ Windows: restricted-token renderer with ACE lifecycle, callout driver (minimal, 
 
 Proxy: one process with a project registry for every host backend, live project add and remove, and per-flow secret-set selection from capture attribution. Compose keeps one process per stack.
 
-Verification throughout: e2e per backend proving outside-root writes fail in the backend denial dialect, reads fail where the backend governs them, decoys substitute through transparent capture with no proxy env set on the agent, host `/tmp` stays untouched under bwrap, and unknown-source flows splice. Run `mise run format` and `mise run --force test` for Rust changes.
+Verification throughout: e2e per backend proving outside-root writes fail in the backend denial dialect, reads fail where the backend governs them, decoys substitute through transparent capture with no proxy env set on the agent, host `/tmp` stays untouched under bwrap, and unknown-source flows splice. Run `mise run verify` for Rust changes.
 
 ## Open questions
 

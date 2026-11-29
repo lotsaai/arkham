@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use arkham_config::grants::{Grant, Scheme};
+use arkham_config::{Grant, Scheme};
 
 use super::{
   CredentialPair, Direction, Hit, Location, Rewritten, Wire, eligible_pairs, find_crossing, find_new_match, max_tail_size,
@@ -32,7 +32,7 @@ impl fmt::Debug for Raw {
 }
 
 impl Raw {
-  /// Build from the grants a `tcp://` or `postgres://` rule matched. Only
+  /// Build from the grants a `tcp://` rule matched. Only
   /// equal-length pairs apply: this machine rewrites a chunk in place, so a
   /// grant whose replacement differs in length is skipped rather than
   /// corrupting the stream.
@@ -118,7 +118,7 @@ impl Wire for Raw {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_config::grants::Credential;
+  use arkham_config::Credential;
 
   const FAKE: &str = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const VALUE: &str = "ghp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

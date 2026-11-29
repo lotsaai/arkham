@@ -7,7 +7,7 @@
 //! both legs settle TLS before any protocol byte. CONNECT carries the real
 //! values on a cleartext server leg the same way it does on TLS.
 
-pub mod machine;
+mod machine;
 
 #[cfg(test)]
 pub(crate) mod fixtures;

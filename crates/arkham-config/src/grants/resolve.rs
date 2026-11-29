@@ -7,7 +7,6 @@ use crate::plugins::{ResolvedPlugin, resolve_plugins};
 use super::amqp::AmqpScope;
 use super::ldap::LdapScope;
 use super::nats::NatsScope;
-use super::postgres::PostgresScope;
 use super::scope::{Credential, EndpointScope, GuestTlsMode, HostPat, Scheme, SshScope, connection_entry};
 use super::smtp::SmtpScope;
 
@@ -25,14 +24,6 @@ pub enum Grant {
     pattern: Option<String>,
     /// `OAuth2` token-issuer flow, when this grant's rule declares one.
     oauth2: Option<crate::registry::OAuthFlow>,
-  },
-  /// One postgres connection-string mapping: fake connection string to
-  /// real, 1:1. The real string's query states the upstream TLS policy.
-  Postgres {
-    /// The wire needles: the fake password and the real password.
-    credential: Credential,
-    /// The one scope this rule maps, carrying both legs' facts.
-    scope: Box<PostgresScope>,
   },
   /// One SMTP connection-string mapping: fake string to real, 1:1. Each
   /// string states its own leg's transport in its scheme. `starttls=required`
@@ -82,7 +73,6 @@ impl Grant {
   pub fn credential(&self) -> Option<&Credential> {
     match self {
       Grant::Token { credential, .. }
-      | Grant::Postgres { credential, .. }
       | Grant::Smtp { credential, .. }
       | Grant::Ldap { credential, .. }
       | Grant::Nats { credential, .. }
@@ -96,7 +86,6 @@ impl Grant {
   pub fn matches(&self, scheme: Scheme, host: &str, port: u16) -> bool {
     match self {
       Grant::Token { allow, .. } => allow.iter().any(|entry| endpoint_match(entry, scheme, host, port)),
-      Grant::Postgres { scope, .. } => PostgresScope::matches(scope, scheme, host, port),
       Grant::Smtp { scope, .. } => SmtpScope::matches(scope, scheme, host, port),
       Grant::Ldap { scope, .. } => LdapScope::matches(scope, scheme, host, port),
       Grant::Nats { scope, .. } => NatsScope::matches(scope, scheme, host, port),
@@ -116,13 +105,6 @@ impl Grant {
     allow
       .iter()
       .find(|entry| entry.scheme == scheme && entry.port == port && host.is_none_or(|host| entry.host.matches(host)))
-  }
-
-  /// Postgres scope covering this downstream destination.
-  #[must_use]
-  pub fn postgres(&self, host: Option<&str>, port: u16) -> Option<&PostgresScope> {
-    let Grant::Postgres { scope, .. } = self else { return None };
-    downstream_covers(&scope.downstream.host, scope.downstream.port, host, port).then(|| scope.as_ref())
   }
 
   /// SMTP scope covering this downstream destination.
@@ -400,7 +382,6 @@ impl GrantCollector<'_> {
       return Ok(());
     };
     let grant = match scheme {
-      Scheme::Postgres => super::postgres::grant(label, rule, real.expose_secret()),
       Scheme::Smtp | Scheme::Smtps => super::smtp::grant(label, rule, real.expose_secret()),
       Scheme::Ldap | Scheme::Ldaps => super::ldap::grant(label, rule, real.expose_secret()),
       Scheme::Nats => super::nats::grant(label, rule, real.expose_secret()),

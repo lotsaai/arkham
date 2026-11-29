@@ -11,7 +11,7 @@ use rama::tls::client::NegotiatedTlsParameters;
 use rama::tls::server::InputWithClientHello;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use arkham_config::grants::{ResolvedConfig, Scheme};
+use arkham_config::{ResolvedConfig, Scheme};
 
 use arkham_plugin::Direction as HookDirection;
 use rama::net::tls::ApplicationProtocol;
@@ -25,13 +25,13 @@ use crate::into_box_error;
 use crate::transports::engine::{H2, Http};
 use crate::transports::tcp::transport as tcp;
 use crate::transports::tcp::transport::raw_tcp_pair;
-use arkham_transport::engine::{Direction, Raw};
+use arkham_transport::{Direction, Raw};
 use arkham_transport::{Error as TransportError, Hello, MintStore, Prefixed, dial_marked, read_client_hello, relay_guarded};
 
 /// The `https://` transport: terminate the guest's TLS, dial upstream, and
 /// pump the framed substitution through the boring MITM relay.
 #[derive(Debug, Default)]
-pub(crate) struct HttpsTransport;
+pub struct HttpsTransport;
 
 impl Transport for HttpsTransport {
   type Scope = ();
@@ -123,7 +123,7 @@ impl Transport for HttpsTransport {
 
 /// The `http://` transport: cleartext, the `Host` head names the peer.
 #[derive(Debug, Default)]
-pub(crate) struct HttpTransport;
+pub struct HttpTransport;
 
 impl Transport for HttpTransport {
   type Scope = ();
@@ -266,7 +266,7 @@ where
 }
 
 /// Both directions for a cleartext HTTP connection.
-pub(crate) fn http_pair(ctx: &PairCtx<'_>) -> (Http, Http) {
+pub fn http_pair(ctx: &PairCtx<'_>) -> (Http, Http) {
   (
     Http::new(
       ctx.grants,
@@ -349,4 +349,4 @@ pub(crate) fn raw_tls_pair(ctx: &PairCtx<'_>) -> (Raw, Raw) {
 /// Cap for one client head: over this without a complete head, the bytes are
 /// not a request head, so the reader stops instead of buffering an unbounded
 /// drip.
-pub(crate) const MAX_HEAD: usize = 64 * 1024;
+pub const MAX_HEAD: usize = 64 * 1024;

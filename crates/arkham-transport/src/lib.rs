@@ -4,7 +4,7 @@
 //! engine's needle primitives, and the leaf issuance burst guard.
 
 mod connection;
-pub mod engine;
+mod engine;
 mod error;
 mod halves;
 mod hello;
@@ -15,6 +15,11 @@ mod relay;
 mod tls;
 
 pub use connection::{Prefixed, client_identity, dial_marked, guest_tls_opening};
+pub use engine::{
+  CredentialPair, Direction, Hit, LocalUpgrade, Location, MAX_MINT_BODY, MintPlan, PeerFact, Raw, Rewritten, UpgradeNote, Wire,
+  eligible_pairs, find_crossing, find_new_match, max_tail_size, mint_and_redact, mint_plan_for, minted_pairs, needle_prefix_suffix_len,
+  needle_safe_emit_len, replace_bytes, replace_in, response_has_no_body, scan_with_tail,
+};
 pub use error::{Error, Result};
 pub use halves::{SettledLegs, TlsCache, TlsHalves, within};
 pub use hello::{Hello, hello_complete, hello_sni, read_client_hello};

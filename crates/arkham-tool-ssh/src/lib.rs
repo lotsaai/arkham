@@ -12,9 +12,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use arkham_config::config::{HostSshCfg, IfMissing};
+use arkham_config::{HostSshCfg, IfMissing};
 use arkham_paths::{host_identity_path, mirror_container_path};
-use arkham_pki::ssh::SshKey;
+use arkham_pki::SshKey;
 
 use arkham_tool_config::{DecoyFile, GRANTS_STATE_DIR, GrantFragment, RewriteAdapted, render_fragment, rewrite_label};
 

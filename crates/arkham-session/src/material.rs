@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use arkham_config::config::{AppConfig, config_dir, project_profiles_dir};
-use arkham_config::grants::GuestTlsMode;
+use arkham_config::GuestTlsMode;
+use arkham_config::{AppConfig, config_dir, project_profiles_dir};
 use dirs::home_dir;
 use xpanda::Xpanda;
 
@@ -26,7 +26,7 @@ pub(crate) struct HostMaterial {
   /// Fnox source discovered from the project root.
   pub fnox: Option<arkham_fnox::FnoxSource>,
   /// Registry joined against that source.
-  pub registry: arkham_config::registry::Registry,
+  pub registry: arkham_config::Registry,
   /// Decoy env values.
   pub decoys: Vec<Decoy>,
   /// Adapter grants, real fragments still in memory.
@@ -263,8 +263,8 @@ pub(crate) async fn host_material(root: &Path, scratch: &Path, _version: &str) -
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_config::config::{HostTlsCfg, IfMissing, RuleCfg};
-  use arkham_pki::ca::CertAuthority;
+  use arkham_config::{HostTlsCfg, IfMissing, RuleCfg};
+  use arkham_pki::CertAuthority;
   use std::collections::BTreeMap;
   use std::fs;
 

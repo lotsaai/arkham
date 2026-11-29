@@ -8,7 +8,7 @@ use std::fmt::Debug;
 use std::pin::Pin;
 use std::time::Duration;
 
-use arkham_config::grants::ConnectionRule;
+use arkham_config::ConnectionRule;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::halves::TlsCache;

@@ -1,6 +1,6 @@
 //! Scan-and-hold for the machines that close a leg on a complete needle.
 
-use arkham_transport::engine::{CredentialPair, find_new_match, max_tail_size, needle_prefix_suffix_len};
+use arkham_transport::{CredentialPair, find_new_match, max_tail_size, needle_prefix_suffix_len};
 
 /// Hold back a needle suffix and close when a full needle is already present.
 ///

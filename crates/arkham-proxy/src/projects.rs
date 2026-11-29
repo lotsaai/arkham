@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use arkham_config::grants::ResolvedConfig;
-use arkham_pki::ca::CertAuthority;
+use arkham_config::ResolvedConfig;
+use arkham_pki::CertAuthority;
 use arkham_plugin::Registry;
 use arkham_transport::MintStore;
 
@@ -165,8 +165,8 @@ impl ProxyState {
 mod tests {
   use std::net::{Ipv4Addr, SocketAddr};
 
-  use arkham_config::config::ProxyCfg;
-  use arkham_config::grants::{Credential, EndpointScope, Grant, Scheme};
+  use arkham_config::ProxyCfg;
+  use arkham_config::{Credential, EndpointScope, Grant, Scheme};
   use secrecy::SecretString;
 
   use super::*;
@@ -200,7 +200,7 @@ mod tests {
           client_cert: None,
           client_key: None,
           root_cert: None,
-          guest_tls: arkham_config::grants::GuestTlsMode::Tls,
+          guest_tls: arkham_config::GuestTlsMode::Tls,
         }],
         pattern: None,
         oauth2: None,
@@ -226,7 +226,7 @@ mod tests {
 
   #[test]
   fn registered_cgroup_selects_its_project_and_unknown_keeps_the_base() {
-    arkham_pki::ca::install_crypto_provider();
+    arkham_pki::install_crypto_provider();
     let ca = CertAuthority::generate().expect("ca");
     let state = state(&ca);
     let base = state.snapshot();
