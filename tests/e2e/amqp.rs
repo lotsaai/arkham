@@ -1,34 +1,42 @@
-use std::sync::Mutex;
+//! AMQP 0-9-1 and 1.0 SASL through the whole proxy, every rule claimed by
+//! `arkham_amqp::Amqp`: cleartext swaps the real password the same way TLS
+//! does, and a broker that stalls TLS closes the leg within the budget.
 
-use super::fixture::*;
+use std::fmt::Debug;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use amq_protocol::frame::{AMQPFrame, WriteContext, gen_frame, parse_frame};
 use amq_protocol::protocol::{AMQPClass, connection};
 use amq_protocol::types::FieldTable;
-use arkham_config::AmqpScope;
+use arkham_pki::{CertAuthority, install_crypto_provider};
+use arkham_proxy::{Error, serve_transparent_stream};
 use arkham_transport::Error as TransportError;
+use async_compat::Compat;
+use fe2o3_amqp::Connection as AmqpConnection;
 use fe2o3_amqp::acceptor::sasl_acceptor::SaslServerFrame;
 use fe2o3_amqp::acceptor::{ConnectionAcceptor, SaslAcceptor};
 use fe2o3_amqp::connection::{ConnectionHandle, Error as AmqpConnectionError, OpenError};
 use fe2o3_amqp::sasl_profile::SaslProfile;
 use fe2o3_amqp_types::primitives::{Array, Binary, Symbol};
 use fe2o3_amqp_types::sasl::{SaslCode, SaslInit, SaslOutcome, SaslResponse};
-use secrecy::ExposeSecret as _;
+use lapin::uri::AMQPUri;
+use lapin::{AsyncTcpStream, Connection, ConnectionProperties, ConnectionState, ErrorKind};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use tempfile::{TempDir, tempdir};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, duplex, split};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::support::{cfg_with_db, connect_through_proxy, run_proxy_with, state_with, with_guest_mtls};
 
 const FAKE: &str = "arkham_fake_amqp_pass"; // betterleaks:allow
 const VALUE: &str = "arkham_real_amqp_pass_longer_01"; // betterleaks:allow
 const HEADER_091: &[u8] = b"AMQP\x00\x00\x09\x01";
-
-fn amqp_grant(fake: &str, real: &str) -> Grant {
-  let scope = AmqpScope::from_strings(fake, real).unwrap();
-  Grant::Amqp {
-    credential: Credential {
-      label: "amqp".into(),
-      fake: scope.downstream.password.expose_secret().to_string(),
-      value: scope.upstream.password.clone(),
-    },
-    scope: Box::new(scope),
-  }
-}
 
 fn plain(user: &str, password: &str) -> Vec<u8> {
   format!("\0{user}\0{password}").into_bytes()
@@ -129,9 +137,9 @@ impl SaslAcceptor for RecordPlain {
 
 async fn guest_sasl<S>(stream: S) -> Result<ConnectionHandle<()>, OpenError>
 where
-  S: AsyncRead + AsyncWrite + std::fmt::Debug + Unpin + Send + 'static,
+  S: AsyncRead + AsyncWrite + Debug + Unpin + Send + 'static,
 {
-  fe2o3_amqp::Connection::builder()
+  AmqpConnection::builder()
     .container_id("arkham-guest")
     .scheme("amqp")
     .sasl_profile(SaslProfile::Plain {
@@ -142,19 +150,19 @@ where
     .await
 }
 
-async fn guest_lapin(stream: TcpStream) -> lapin::Result<lapin::Connection> {
-  let uri = format!("amqp://agent:{FAKE}@127.0.0.1/%2f").parse::<lapin::uri::AMQPUri>().unwrap();
-  let held = Arc::new(Mutex::new(Some(async_compat::Compat::new(stream))));
-  lapin::Connection::connector(
+async fn guest_lapin(stream: TcpStream) -> lapin::Result<Connection> {
+  let uri = format!("amqp://agent:{FAKE}@127.0.0.1/%2f").parse::<AMQPUri>().unwrap();
+  let held = Arc::new(Mutex::new(Some(Compat::new(stream))));
+  Connection::connector(
     uri,
     lapin::runtime::default_runtime()?,
     async move |_uri, _runtime| {
       let Some(sock) = held.lock().unwrap().take() else {
-        return Err(lapin::ErrorKind::InvalidConnectionState(lapin::ConnectionState::Error).into());
+        return Err(ErrorKind::InvalidConnectionState(ConnectionState::Error).into());
       };
-      Ok(lapin::AsyncTcpStream::Plain(sock))
+      Ok(AsyncTcpStream::Plain(sock))
     },
-    lapin::ConnectionProperties::default(),
+    ConnectionProperties::default(),
   )
   .await
 }
@@ -162,20 +170,20 @@ async fn guest_lapin(stream: TcpStream) -> lapin::Result<lapin::Connection> {
 // Lapin's connector stream is Compat<tokio::net::TcpStream>. A rustls
 // TlsStream is not that type. Enabling lapin's rustls feature would also
 // enable TLS on the shared amq-protocol crate. The URI password is the decoy.
-async fn guest_lapin_tls<S>(guest: S) -> lapin::Result<lapin::Connection>
+async fn guest_lapin_tls<S>(guest: S) -> lapin::Result<Connection>
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let port = local_addr(&listener).port();
+  let port = listener.local_addr().unwrap().port();
   let accept = listener.accept();
   let dial = TcpStream::connect(("127.0.0.1", port));
   let (accepted, dialed) = tokio::join!(accept, dial);
   let (accepted, _) = accepted.unwrap();
   let dialed = dialed.unwrap();
   tokio::spawn(async move {
-    let (mut reader, mut writer) = tokio::io::split(accepted);
-    let (mut guest_reader, mut guest_writer) = tokio::io::split(guest);
+    let (mut reader, mut writer) = split(accepted);
+    let (mut guest_reader, mut guest_writer) = split(guest);
     let outbound = tokio::io::copy(&mut reader, &mut guest_writer);
     let inbound = tokio::io::copy(&mut guest_reader, &mut writer);
     let (copied_out, copied_in) = tokio::join!(outbound, inbound);
@@ -185,29 +193,17 @@ where
   guest_lapin(dialed).await
 }
 
-async fn connect_through_proxy(proxy_addr: SocketAddr, stub_port: u16) -> TcpStream {
-  let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
-  stream
-    .write_all(format!("CONNECT localhost:{stub_port} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-    .await
-    .unwrap();
-  let mut head = [0u8; 19];
-  stream.read_exact(&mut head).await.unwrap();
-  assert_eq!(&head, b"HTTP/1.1 200 OK\r\n\r\n");
-  stream
-}
-
-fn ca_bundle(ca: &CertAuthority) -> (tempfile::TempDir, std::path::PathBuf) {
-  let dir = tempfile::tempdir().unwrap();
+fn ca_bundle(ca: &CertAuthority) -> (TempDir, PathBuf) {
+  let dir = tempdir().unwrap();
   let bundle = dir.path().join("ca.pem");
-  std::fs::write(&bundle, ca.cert_pem()).unwrap();
+  fs::write(&bundle, ca.cert_pem()).unwrap();
   (dir, bundle)
 }
 
 fn guest_tls(ca: &CertAuthority, sni: bool) -> TlsConnector {
-  let mut roots = rustls::RootCertStore::empty();
+  let mut roots = RootCertStore::empty();
   roots.add(ca.cert_der().clone()).unwrap();
-  let mut config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+  let mut config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
   config.enable_sni = sni;
   TlsConnector::from(Arc::new(config))
 }
@@ -219,15 +215,12 @@ async fn plaintext_guest_with_mtls_gets_the_real_password() {
   let stub_cert = ca.generate_domain_cert("localhost").unwrap();
   let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
+  let stub_port = stub.local_addr().unwrap().port();
   let (_bundle_dir, bundle) = ca_bundle(&ca);
   let fake = format!("amqp://agent:{FAKE}@localhost:{stub_port}");
   let real = format!("amqps://svc:{VALUE}@localhost:{stub_port}?sslrootcert={}", bundle.display());
-  let grants = mtls_grants(&fake, &real).expect("mtls on a cleartext amqp fake loads");
-  let scope = grants.first().and_then(|grant| grant.amqp(None, stub_port)).expect("scope");
-  assert_eq!(scope.guest_tls, GuestTlsMode::Mtls);
-  assert!(!scope.is_downstream_tls);
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(grants, &ca)).await;
+  let cfg = with_guest_mtls(cfg_with_db(&fake, &real));
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
   let stub_task = tokio::spawn(async move {
     let (conn, _) = stub.accept().await.unwrap();
     let mut tls = acceptor.accept(conn).await.unwrap();
@@ -238,102 +231,40 @@ async fn plaintext_guest_with_mtls_gets_the_real_password() {
   });
   let stream = connect_through_proxy(proxy_addr, stub_port).await;
   let guest = tokio::spawn(guest_lapin(stream));
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
-  let err = tokio::time::timeout(Duration::from_secs(10), guest)
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap_err();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  let err = timeout(Duration::from_secs(10), guest).await.unwrap().unwrap().unwrap_err();
   let text = err.to_string();
   assert!(text.contains("ACCESS_REFUSED"), "{text}");
   assert!(!text.contains(VALUE), "{text}");
   proxy.abort();
 }
 
-fn mtls_grants(fake: &str, real: &str) -> Result<Vec<Grant>, Box<arkham_config::Error>> {
-  use std::collections::BTreeMap;
-
-  use arkham_config::resolve;
-  use arkham_config::{AppConfig, HostTlsCfg, IfMissing, ProxyCfg, WorkspaceCfg};
-  use secrecy::SecretString;
-
-  let mut tls = BTreeMap::new();
-  tls.insert(
-    "AMQP_URL".to_string(),
-    HostTlsCfg {
-      client_cert: None,
-      client_key: None,
-      root_cert: None,
-      guest_tls_mode: GuestTlsMode::Mtls,
-      guest_cert: None,
-      guest_key: None,
-    },
-  );
-  let mut rules = BTreeMap::new();
-  rules.insert(
-    "broker".to_string(),
-    arkham_config::RuleCfg {
-      env: "AMQP_URL".into(),
-      value: Some(SecretString::from(fake)),
-      real: Some(SecretString::from(real)),
-      generated: false,
-      fnox_key: None,
-      allow: Vec::new(),
-      pattern: None,
-      oauth2: None,
-      registry: None,
-      if_missing: IfMissing::default(),
-      tls,
-      ssh: BTreeMap::new(),
-    },
-  );
-  let cfg = AppConfig {
-    proxy: ProxyCfg {
-      listen: "127.0.0.1:8080".parse().unwrap(),
-      handoff_socket: None,
-      handoff_uid: None,
-      ca_file: None,
-      root_certs: Vec::new(),
-      handshake_timeout_secs: 10,
-      ssh_host_key: None,
-      ssh_known_hosts: None,
-    },
-    workspace: WorkspaceCfg::default(),
-    rules,
-    plugins: BTreeMap::new(),
-    tools: BTreeMap::new(),
-  };
-  resolve(&cfg, &[]).map(|resolved| resolved.grants).map_err(Box::new)
-}
-
 #[tokio::test]
 async fn amqp_cleartext_start_ok_swaps_the_password() {
-  let fx = mitm_fixture(|port| {
-    vec![amqp_grant(
-      &format!("amqp://agent:{FAKE}@localhost:{port}"),
-      &format!("amqp://svc:{VALUE}@localhost:{port}"),
-    )]
-  })
-  .await;
+  install_crypto_provider();
+  let ca = CertAuthority::generate().unwrap();
+  let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let stub_port = stub.local_addr().unwrap().port();
+  let cfg = cfg_with_db(
+    &format!("amqp://agent:{FAKE}@localhost:{stub_port}"),
+    &format!("amqp://svc:{VALUE}@localhost:{stub_port}"),
+  );
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
   let stub_task = tokio::spawn(async move {
-    let (mut conn, _) = fx.stub.accept().await.unwrap();
+    let (mut conn, _) = stub.accept().await.unwrap();
     assert_eq!(read_header(&mut conn).await, HEADER_091);
     conn.write_all(&start()).await.unwrap();
     assert_eq!(start_ok_response(read_frame(&mut conn).await), plain("svc", VALUE));
     conn.write_all(&close("ACCESS_REFUSED")).await.unwrap();
   });
-  let stream = connect_through_proxy(fx.proxy_addr, fx.stub_port).await;
+  let stream = connect_through_proxy(proxy_addr, stub_port).await;
   let guest = tokio::spawn(guest_lapin(stream));
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
-  let err = tokio::time::timeout(Duration::from_secs(10), guest)
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap_err();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  let err = timeout(Duration::from_secs(10), guest).await.unwrap().unwrap().unwrap_err();
   let text = err.to_string();
   assert!(text.contains("ACCESS_REFUSED"), "{text}");
   assert!(!text.contains(VALUE), "{text}");
-  fx.proxy.abort();
+  proxy.abort();
 }
 
 #[tokio::test]
@@ -343,13 +274,13 @@ async fn amqps_start_ok_swaps_to_the_real_password_after_tls() {
   let stub_cert = ca.generate_domain_cert("localhost").unwrap();
   let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
+  let stub_port = stub.local_addr().unwrap().port();
   let (_bundle_dir, bundle) = ca_bundle(&ca);
-  let grants = vec![amqp_grant(
+  let cfg = cfg_with_db(
     &format!("amqps://agent:{FAKE}@localhost:{stub_port}"),
     &format!("amqps://svc:{VALUE}@localhost:{stub_port}?sslrootcert={}", bundle.display()),
-  )];
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(grants, &ca)).await;
+  );
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
   let stub_task = tokio::spawn(async move {
     let (conn, _) = stub.accept().await.unwrap();
     let mut tls = acceptor.accept(conn).await.unwrap();
@@ -362,12 +293,8 @@ async fn amqps_start_ok_swaps_to_the_real_password_after_tls() {
   let name = ServerName::try_from("localhost".to_string()).unwrap();
   let tls = guest_tls(&ca, true).connect(name, stream).await.unwrap();
   let guest = tokio::spawn(guest_lapin_tls(tls));
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
-  let err = tokio::time::timeout(Duration::from_secs(10), guest)
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap_err();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  let err = timeout(Duration::from_secs(10), guest).await.unwrap().unwrap().unwrap_err();
   let text = err.to_string();
   assert!(text.contains(&format!("ACCESS_REFUSED - password {FAKE}")), "{text}");
   assert!(!text.contains(VALUE), "{text}");
@@ -381,13 +308,13 @@ async fn amqps_without_sni_mints_and_swaps_for_the_grant_host() {
   let stub_cert = ca.generate_domain_cert("localhost").unwrap();
   let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
+  let stub_port = stub.local_addr().unwrap().port();
   let (_bundle_dir, bundle) = ca_bundle(&ca);
-  let grants = vec![amqp_grant(
+  let cfg = cfg_with_db(
     &format!("amqps://agent:{FAKE}@localhost:{stub_port}"),
     &format!("amqps://svc:{VALUE}@localhost:{stub_port}?sslrootcert={}", bundle.display()),
-  )];
-  let state = test_state_with(grants, &ca);
+  );
+  let state = state_with(&cfg, &ca);
   let snapshot = state.snapshot();
   let seen = Arc::new(Mutex::new(None));
   let stub_seen = Arc::clone(&seen);
@@ -406,26 +333,23 @@ async fn amqps_without_sni_mints_and_swaps_for_the_grant_host() {
       Err(err) => panic!("{err}"),
     }
   });
-  let (guest, client_end) = tokio::io::duplex(64 * 1024);
+  let (guest, client_end) = duplex(64 * 1024);
   let serve = tokio::spawn({
     let state = Arc::clone(&state);
     let snapshot = Arc::clone(&snapshot);
     async move { serve_transparent_stream(guest, &state, snapshot.as_ref(), "127.0.0.1", stub_port, "127.0.0.1").await }
   });
   let name = ServerName::try_from("localhost".to_string()).unwrap();
-  let tls = tokio::time::timeout(Duration::from_secs(10), guest_tls(&ca, false).connect(name, client_end))
+  let tls = timeout(Duration::from_secs(10), guest_tls(&ca, false).connect(name, client_end))
     .await
     .unwrap()
     .unwrap();
-  let mut connection = tokio::time::timeout(Duration::from_secs(10), guest_sasl(tls))
-    .await
-    .unwrap()
-    .unwrap();
+  let mut connection = timeout(Duration::from_secs(10), guest_sasl(tls)).await.unwrap().unwrap();
   match connection.close().await {
     Ok(()) | Err(AmqpConnectionError::RemoteClosed) => {}
     Err(err) => panic!("{err}"),
   }
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   assert_eq!(seen.lock().unwrap().as_deref(), Some(plain("svc", VALUE).as_slice()));
   serve.await.unwrap().unwrap();
 }
@@ -435,13 +359,15 @@ async fn amqps_broker_stalls_tls_and_the_leg_closes_within_budget() {
   install_crypto_provider();
   let ca = CertAuthority::generate().unwrap();
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
+  let stub_port = stub.local_addr().unwrap().port();
   let (_bundle_dir, bundle) = ca_bundle(&ca);
-  let grants = vec![amqp_grant(
+  let cfg = cfg_with_db(
     &format!("amqp://agent:{FAKE}@localhost:{stub_port}"),
     &format!("amqps://svc:{VALUE}@localhost:{stub_port}?sslrootcert={}", bundle.display()),
-  )];
-  let state = test_state_with_budget(grants, Vec::new(), &ca, 1);
+  );
+  let mut cfg = cfg;
+  cfg.proxy.handshake_timeout_secs = 1;
+  let state = state_with(&cfg, &ca);
   let snapshot = state.snapshot();
   let stall = tokio::spawn(async move {
     let (_conn, _) = stub.accept().await.unwrap();
@@ -449,10 +375,10 @@ async fn amqps_broker_stalls_tls_and_the_leg_closes_within_budget() {
   });
   // A client writes a protocol header while it waits. This guest stays silent
   // so only the handshake budget can close the leg.
-  let (guest, client_end) = tokio::io::duplex(8 * 1024);
+  let (guest, client_end) = duplex(8 * 1024);
   let serve =
     tokio::spawn(async move { serve_transparent_stream(guest, &state, snapshot.as_ref(), "127.0.0.1", stub_port, "127.0.0.1").await });
-  let joined = tokio::time::timeout(Duration::from_secs(4), serve)
+  let joined = timeout(Duration::from_secs(4), serve)
     .await
     .expect("broker TLS stall closed the leg within the handshake budget");
   let err = joined.expect("serve task").expect_err("handshake budget");
@@ -467,8 +393,12 @@ async fn amqps_broker_stalls_tls_and_the_leg_closes_within_budget() {
 #[tokio::test]
 async fn amqp_without_a_grant_splices_byte_identical() {
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
-  let (proxy_addr, proxy) = run_proxy().await;
+  let stub_port = stub.local_addr().unwrap().port();
+  install_crypto_provider();
+  let ca = CertAuthority::generate().unwrap();
+  let mut cfg = cfg_with_db("amqp://agent:fake@unused:5672", "amqp://agent:real@unused:5672"); // betterleaks:allow
+  cfg.rules.clear();
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
   // lapin cannot produce these bytes. It waits for Connection.Start before
   // Start-Ok, and that Start-Ok carries client properties.
   let mut opening = HEADER_091.to_vec();
@@ -491,6 +421,6 @@ async fn amqp_without_a_grant_splices_byte_identical() {
   stream.read_exact(&mut got).await.unwrap();
   assert_eq!(got, reply);
   drop(stream);
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   proxy.abort();
 }

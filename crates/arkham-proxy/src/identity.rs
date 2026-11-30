@@ -9,7 +9,7 @@
 //! `match` on the picked protocol in the crate; every arm lives in its
 //! vertical under `transports/` or in a protocol crate behind [`Route`].
 
-use arkham_config::{AmqpScope, Grant, NatsScope, ResolvedConfig, Scheme, SshScope};
+use arkham_config::{Grant, NatsScope, ResolvedConfig, Scheme, SshScope};
 use arkham_transport::{Conn, Route};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
@@ -75,7 +75,6 @@ pub(crate) enum Expect<'a> {
   /// A `nats://` or `tls://` scope: NATS framing after a cleartext INFO, or
   /// TLS first when the real string asks for `handshake_first`.
   Nats(&'a NatsScope),
-  Amqp(&'a AmqpScope),
   /// An `ssh://` scope: the guest leg terminates here against a decoy key.
   Ssh(&'a SshScope),
   Splice,
@@ -96,7 +95,6 @@ impl PartialEq for Expect<'_> {
     match (self, other) {
       (Expect::Route(a), Expect::Route(b)) => std::ptr::addr_eq(*a, *b),
       (Expect::Nats(a), Expect::Nats(b)) => std::ptr::eq(*a, *b),
-      (Expect::Amqp(a), Expect::Amqp(b)) => std::ptr::eq(*a, *b),
       (Expect::Ssh(a), Expect::Ssh(b)) => std::ptr::eq(*a, *b),
       (Expect::Tls, Expect::Tls) | (Expect::Plain, Expect::Plain) | (Expect::Raw, Expect::Raw) | (Expect::Splice, Expect::Splice) => true,
       _ => false,
@@ -113,9 +111,6 @@ pub(crate) fn expect<'a>(grants: &'a [Grant], routes: &'a [Box<dyn Route>], host
   }
   if let Some(scope) = grants.iter().find_map(|grant| grant.nats(host, port)) {
     return Expect::Nats(scope);
-  }
-  if let Some(scope) = grants.iter().find_map(|grant| grant.amqp(host, port)) {
-    return Expect::Amqp(scope);
   }
   if let Some(scope) = grants.iter().find_map(|grant| grant.ssh(host, port)) {
     return Expect::Ssh(scope);
@@ -162,7 +157,6 @@ impl<'a> Expect<'a> {
       Expect::Route(route) => route.serve(Box::new(guest), params.conn()).await.map_err(Error::from),
       // Declared NATS: INFO stays cleartext unless the real string asks for TLS first.
       Expect::Nats(scope) => state.nats.serve(ServeStream { guest, params, scope }).await,
-      Expect::Amqp(scope) => state.amqp.serve(ServeStream { guest, params, scope }).await,
       // Declared ssh: the guest leg terminates here against a decoy key.
       Expect::Ssh(scope) => state.ssh.serve(ServeStream { guest, params, scope }).await,
     }

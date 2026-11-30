@@ -10,7 +10,6 @@ use amq_protocol::protocol::constants::{FRAME_BODY, FRAME_END, FRAME_HEADER, FRA
 use amq_protocol::protocol::{AMQPClass, channel, connection};
 use amq_protocol::types::ShortString;
 use amq_protocol::types::parsing::{parse_id, parse_long_long_uint, parse_long_uint, parse_short_uint};
-use arkham_config::Grant;
 use fe2o3_amqp_types::definitions::{Error as AmqpError, MAJOR, MINOR, REVISION};
 use fe2o3_amqp_types::performatives::{Close, Detach, End, MaxFrameSize, Open, Transfer};
 use fe2o3_amqp_types::primitives::Binary;
@@ -25,6 +24,9 @@ use arkham_transport::{
   CredentialPair, Direction, Hit, Location, NeedleFound, Rewritten, Wire, find_new_match, needle_prefix_suffix_len, replace_bytes,
   scan_close_hold,
 };
+
+use crate::Error;
+use crate::config::AmqpScope;
 
 /// Protocol header length. `parse_protocol_header` does not return a partial version.
 const PROTOCOL_HEADER_LEN: usize = 8;
@@ -158,7 +160,7 @@ impl FromStr for SaslMechanism {
   }
 }
 
-pub(crate) struct Amqp {
+pub(crate) struct AmqpWire {
   down: Option<Down>,
   up: Option<CredentialPair>,
   framer: Framer,
@@ -167,7 +169,7 @@ pub(crate) struct Amqp {
   /// Bytes withheld so a secret split across reads is visible before it is written.
   tail: Vec<u8>,
   /// Typed reason for the close, when the machine has one.
-  fault: Option<crate::Error>,
+  fault: Option<Error>,
   /// The next AMQP frame is the guest Open and must be lowered.
   lower_open: bool,
   closed: bool,
@@ -267,38 +269,28 @@ enum OpenRewrite {
   Close,
 }
 
-impl Amqp {
+impl AmqpWire {
+  /// Fresh leg for one rule. `swap` is downstream only: the SASL secret is
+  /// rewritten when it is set. Upstream always redacts the real password.
+  ///
   /// # Errors
   ///
-  /// Returns [`crate::Error::AmqpSecretTooLong`] when the upstream password cannot fit in one
+  /// Returns [`Error::SecretTooLong`] when the upstream password cannot fit in one
   /// 0-9-1 body frame under the protocol minimum frame size.
-  pub(crate) fn new(grants: &[Grant], host: &str, port: u16, dir: Direction, swap: bool) -> Result<Self, crate::Error> {
-    let found = grants.iter().find_map(|grant| {
-      let scope = grant.amqp(Some(host), port)?;
-      let label = grant.credential().map_or_default(|credential| credential.label.clone());
-      Some((scope, label))
+  pub(crate) fn new(scope: &AmqpScope, label: &str, dir: Direction, swap: bool) -> Result<Self, Error> {
+    secret_fits(scope.upstream.password.expose_secret().len())?;
+    let down = (dir == Direction::Downstream && swap).then(|| Down {
+      fake: scope.downstream.password.expose_secret().as_bytes().to_vec(),
+      user: scope.upstream.user.as_bytes().to_vec(),
+      real: scope.upstream.password.expose_secret().as_bytes().to_vec(),
+      label: label.to_string(),
+      awaiting_response: false,
     });
-    if let Some((scope, _)) = &found {
-      secret_fits(scope.upstream.password.expose_secret().len())?;
-    }
-    let down = match &found {
-      Some((scope, label)) if dir == Direction::Downstream && swap => Some(Down {
-        fake: scope.downstream.password.expose_secret().as_bytes().to_vec(),
-        user: scope.upstream.user.as_bytes().to_vec(),
-        real: scope.upstream.password.expose_secret().as_bytes().to_vec(),
-        label: label.clone(),
-        awaiting_response: false,
-      }),
-      _ => None,
-    };
-    let up = match found {
-      Some((scope, label)) if dir == Direction::Upstream => Some(CredentialPair {
-        needle: scope.upstream.password.expose_secret().as_bytes().to_vec(),
-        replacement: scope.downstream.password.expose_secret().as_bytes().to_vec(),
-        label,
-      }),
-      _ => None,
-    };
+    let up = (dir == Direction::Upstream).then(|| CredentialPair {
+      needle: scope.upstream.password.expose_secret().as_bytes().to_vec(),
+      replacement: scope.downstream.password.expose_secret().as_bytes().to_vec(),
+      label: label.to_string(),
+    });
     let phase = if down.is_some() || up.is_some() {
       Phase::Header(Vec::new())
     } else {
@@ -318,22 +310,22 @@ impl Amqp {
   }
 }
 
-fn secret_fits(len: usize) -> Result<(), crate::Error> {
+fn secret_fits(len: usize) -> Result<(), Error> {
   let held = len.saturating_sub(1);
   let body = held.saturating_add(TYPE_CHANNEL_AND_SIZE.saturating_add(1));
   if body > MIN_FRAME_091 {
-    return Err(crate::Error::AmqpSecretTooLong { len });
+    return Err(Error::SecretTooLong { len });
   }
   Ok(())
 }
 
-impl Wire for Amqp {
+impl Wire for AmqpWire {
   fn feed<'a>(&mut self, chunk: &'a [u8]) -> impl Future<Output = (Rewritten<'a>, Vec<Hit>)> + Send {
     std::future::ready(self.advance(chunk))
   }
 }
 
-impl Amqp {
+impl AmqpWire {
   fn advance<'a>(&mut self, chunk: &'a [u8]) -> (Rewritten<'a>, Vec<Hit>) {
     if self.closed {
       return (Rewritten::Close, Vec::new());
@@ -988,7 +980,7 @@ impl Amqp {
       .saturating_add(kept.len());
     let entries = self.carries.len() + usize::from(!self.carries.contains_key(&link));
     if bytes > CARRY_BYTES || entries > CARRY_ENTRIES {
-      self.fault = Some(crate::Error::AmqpCarryBudget { bytes, entries });
+      self.fault = Some(Error::CarryBudget { bytes, entries });
       return Err(());
     }
     self.carries.insert(
@@ -1002,14 +994,14 @@ impl Amqp {
   }
 
   /// The typed close, when the budget or another named failure produced one.
-  fn close_reason(&self) -> Option<&crate::Error> {
+  fn close_reason(&self) -> Option<&Error> {
     self.fault.as_ref()
   }
 
-  /// Record [`crate::Error::AmqpOpenUnlowered`] when this leg still has to lower the Open.
+  /// Record [`Error::OpenUnlowered`] when this leg still has to lower the Open.
   fn refuse_open(&mut self) {
     if self.lower_open && self.fault.is_none() {
-      self.fault = Some(crate::Error::AmqpOpenUnlowered);
+      self.fault = Some(Error::OpenUnlowered);
     }
   }
 
@@ -1045,7 +1037,7 @@ impl Amqp {
         .filter(|value| u32::try_from(MIN_FRAME_10).is_ok_and(|min| *value >= min))
     });
     let Some(lowered) = lowered else {
-      self.fault = Some(crate::Error::AmqpFrameMax { offered, room });
+      self.fault = Some(Error::FrameMax { offered, room });
       return Err(());
     };
     open.max_frame_size = MaxFrameSize(lowered);
@@ -2062,23 +2054,23 @@ fn redact_error(error: Option<&mut AmqpError>, pair: &CredentialPair) -> bool {
 
 #[cfg(test)]
 mod tests {
+  use crate::Error;
+  use crate::config::AmqpScope;
   use amq_protocol::frame::{AMQPContentHeader, AMQPFrame, WriteContext, gen_frame, parse_frame};
   use amq_protocol::protocol::basic::{self, AMQPProperties};
   use amq_protocol::protocol::{AMQPClass, channel, connection};
   use amq_protocol::types::parsing::parse_id;
   use amq_protocol::types::{AMQPValue, FieldTable};
-  use arkham_config::{AmqpScope, Credential, Grant};
   use fe2o3_amqp_types::definitions::Error as AmqpError;
   use fe2o3_amqp_types::definitions::{Handle, MAJOR, MINOR, REVISION};
   use fe2o3_amqp_types::messaging::{DeliveryState, Rejected};
   use fe2o3_amqp_types::performatives::{ChannelMax, Close, Detach, Flow, MaxFrameSize, Open, Transfer};
   use fe2o3_amqp_types::primitives::{Binary, Symbol};
   use fe2o3_amqp_types::sasl::SaslInit;
-  use secrecy::SecretString;
   use serde_amqp::descriptor::Descriptor;
   use serde_amqp::serde::Serialize;
 
-  use super::{Amqp, SaslMechanism};
+  use super::{AmqpWire, SaslMechanism};
   use arkham_transport::{Direction, Rewritten, Wire};
 
   const FAKE: &str = "arkham_fake_amqp_pass"; // betterleaks:allow
@@ -2086,46 +2078,29 @@ mod tests {
   const HEADER_091: &[u8] = b"AMQP\x00\x00\x09\x01";
   const HEADER_SASL: &[u8] = b"AMQP\x03\x01\x00\x00";
 
-  fn grants(real_scheme: &str) -> Vec<Grant> {
-    let scope = AmqpScope::from_strings(
+  fn scope(real_scheme: &str, real: &str) -> AmqpScope {
+    AmqpScope::from_strings(
       &format!("amqp://agent:{FAKE}@mq:5672"),
-      &format!("{real_scheme}://svc:{REAL}@mq:5672"),
+      &format!("{real_scheme}://svc:{real}@mq:5672"),
     )
-    .unwrap();
-    vec![Grant::Amqp {
-      credential: Credential {
-        label: "amqp".into(),
-        fake: FAKE.into(),
-        value: SecretString::from(REAL),
-      },
-      scope: Box::new(scope),
-    }]
+    .unwrap()
   }
 
-  fn down(swap: bool) -> Amqp {
+  fn down(swap: bool) -> AmqpWire {
     let real_scheme = if swap { "amqps" } else { "amqp" };
-    Amqp::new(&grants(real_scheme), "mq", 5672, Direction::Downstream, swap).expect("secret fits")
+    AmqpWire::new(&scope(real_scheme, REAL), "amqp", Direction::Downstream, swap).expect("secret fits")
   }
 
-  fn up() -> Amqp {
-    Amqp::new(&grants("amqps"), "mq", 5672, Direction::Upstream, false).expect("secret fits")
+  fn up() -> AmqpWire {
+    AmqpWire::new(&scope("amqps", REAL), "amqp", Direction::Upstream, false).expect("secret fits")
   }
 
-  fn up_clear() -> Amqp {
-    Amqp::new(&grants("amqp"), "mq", 5672, Direction::Upstream, false).expect("secret fits")
+  fn up_clear() -> AmqpWire {
+    AmqpWire::new(&scope("amqp", REAL), "amqp", Direction::Upstream, false).expect("secret fits")
   }
 
-  fn up_password(real: &str) -> Amqp {
-    let scope = AmqpScope::from_strings(&format!("amqp://agent:{FAKE}@mq:5672"), &format!("amqps://svc:{real}@mq:5672")).unwrap();
-    let grants = vec![Grant::Amqp {
-      credential: Credential {
-        label: "amqp".into(),
-        fake: FAKE.into(),
-        value: SecretString::from(real.to_owned()),
-      },
-      scope: Box::new(scope),
-    }];
-    Amqp::new(&grants, "mq", 5672, Direction::Upstream, false).expect("secret fits")
+  fn up_password(real: &str) -> AmqpWire {
+    AmqpWire::new(&scope("amqps", real), "amqp", Direction::Upstream, false).expect("secret fits")
   }
 
   fn encode_frame(frame: &AMQPFrame) -> Vec<u8> {
@@ -2197,7 +2172,7 @@ mod tests {
     ))
   }
 
-  async fn run(wire: &mut Amqp, bytes: &[u8]) -> Option<Vec<u8>> {
+  async fn run(wire: &mut AmqpWire, bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     for chunk in [bytes, &[][..]] {
       match wire.feed(chunk).await.0 {
@@ -2505,7 +2480,7 @@ mod tests {
     assert!(!contains(bytes, REAL), "guest bytes contain the password");
   }
 
-  async fn feed_open(machine: &mut Amqp, chunk: &[u8]) -> Vec<u8> {
+  async fn feed_open(machine: &mut AmqpWire, chunk: &[u8]) -> Vec<u8> {
     match machine.feed(chunk).await.0 {
       Rewritten::Emit(emitted) => emitted.into_owned(),
       Rewritten::Hold => Vec::new(),
@@ -2956,7 +2931,7 @@ mod tests {
     assert_wide_header_holds(&mut machine, &header, &mut guest, prefix, rest).await;
   }
 
-  async fn assert_wide_header_holds(machine: &mut Amqp, header: &[u8], guest: &mut Vec<u8>, prefix: &[u8], rest: &[u8]) {
+  async fn assert_wide_header_holds(machine: &mut AmqpWire, header: &[u8], guest: &mut Vec<u8>, prefix: &[u8], rest: &[u8]) {
     assert!(guest.starts_with(header), "the wide header is delivered");
     guest.extend(feed_open(machine, &body_091(prefix)).await);
     assert_no_secret_prefix(guest);
@@ -3391,7 +3366,7 @@ mod tests {
     }
     assert!(closed, "the carry map kept the held bytes");
     assert!(
-      matches!(machine.close_reason(), Some(crate::Error::AmqpCarryBudget { .. })),
+      matches!(machine.close_reason(), Some(Error::CarryBudget { .. })),
       "the close was not the carry budget"
     );
   }
@@ -3412,7 +3387,7 @@ mod tests {
     }
     assert!(closed, "the carry map kept every link");
     assert!(
-      matches!(machine.close_reason(), Some(crate::Error::AmqpCarryBudget { .. })),
+      matches!(machine.close_reason(), Some(Error::CarryBudget { .. })),
       "the close was not the carry budget"
     );
   }
@@ -3476,18 +3451,9 @@ mod tests {
   #[test]
   fn a_secret_longer_than_the_minimum_frame_is_rejected() {
     let password = "p".repeat(4090);
-    let scope = AmqpScope::from_strings(&format!("amqp://agent:{FAKE}@mq:5672"), &format!("amqps://svc:{password}@mq:5672")).unwrap();
-    let grants = vec![Grant::Amqp {
-      credential: Credential {
-        label: "amqp".into(),
-        fake: FAKE.into(),
-        value: SecretString::from(password.clone()),
-      },
-      scope: Box::new(scope),
-    }];
     assert!(matches!(
-      Amqp::new(&grants, "mq", 5672, Direction::Upstream, false),
-      Err(crate::Error::AmqpSecretTooLong { len }) if len == password.len()
+      AmqpWire::new(&scope("amqps", &password), "amqp", Direction::Upstream, false),
+      Err(Error::SecretTooLong { len }) if len == password.len()
     ));
   }
 
@@ -3605,7 +3571,7 @@ mod tests {
       "an open that cannot be lowered was forwarded"
     );
     assert!(
-      matches!(guest_side.close_reason(), Some(crate::Error::AmqpOpenUnlowered)),
+      matches!(guest_side.close_reason(), Some(Error::OpenUnlowered)),
       "the close was not the unlowered open"
     );
   }
@@ -3634,7 +3600,7 @@ mod tests {
       "a bad header after sasl was forwarded"
     );
     assert!(
-      matches!(guest_side.close_reason(), Some(crate::Error::AmqpOpenUnlowered)),
+      matches!(guest_side.close_reason(), Some(Error::OpenUnlowered)),
       "the close was not the unlowered open"
     );
   }
@@ -3653,7 +3619,7 @@ mod tests {
       "a frame where the open header belongs was forwarded"
     );
     assert!(
-      matches!(guest_side.close_reason(), Some(crate::Error::AmqpOpenUnlowered)),
+      matches!(guest_side.close_reason(), Some(Error::OpenUnlowered)),
       "the close was not the unlowered open"
     );
   }
@@ -3738,7 +3704,7 @@ mod tests {
       "an open of 512 was forwarded"
     );
     assert!(
-      matches!(guest_side.close_reason(), Some(crate::Error::AmqpFrameMax { offered: 512, .. })),
+      matches!(guest_side.close_reason(), Some(Error::FrameMax { offered: 512, .. })),
       "the close was not the open headroom failure"
     );
   }

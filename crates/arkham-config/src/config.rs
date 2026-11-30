@@ -304,15 +304,7 @@ impl RuleCfg {
   #[must_use]
   pub fn value_scheme(&self) -> Option<Scheme> {
     let value = self.value.as_ref()?.expose_secret();
-    if NatsUriScheme::of(value).is_some() {
-      Some(Scheme::Nats)
-    } else if value.starts_with("amqps://") {
-      Some(Scheme::Amqps)
-    } else if value.starts_with("amqp://") {
-      Some(Scheme::Amqp)
-    } else {
-      None
-    }
+    NatsUriScheme::of(value).is_some().then_some(Scheme::Nats)
   }
 
   /// The scheme a connection-string `value` states when a protocol crate

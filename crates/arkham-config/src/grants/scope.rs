@@ -74,11 +74,6 @@ pub enum Scheme {
   /// NATS, spelled `nats://` or `tls://` in a connection string. The real
   /// string's spelling states the upstream TLS. Port defaults to 4222.
   Nats,
-  /// Cleartext AMQP (0-9-1 or 1.0). Each connection string states its own
-  /// leg's transport. Port defaults to 5672.
-  Amqp,
-  /// TLS AMQP from the first byte. Port defaults to 5671.
-  Amqps,
 }
 
 impl Scheme {
@@ -91,8 +86,6 @@ impl Scheme {
       Self::Tcp => "tcp",
       Self::Ssh => "ssh",
       Self::Nats => "nats",
-      Self::Amqp => "amqp",
-      Self::Amqps => "amqps",
     }
   }
 
@@ -209,7 +202,7 @@ impl FromStr for EndpointScope {
       "https" => Scheme::Https,
       "tcp" => Scheme::Tcp,
       "ssh" => Scheme::Ssh,
-      "nats" | "tls" | "amqp" | "amqps" => {
+      "nats" | "tls" => {
         return Err(connection_entry(entry));
       }
       other => return Err(format!("unknown scheme `{other}`")),
@@ -244,8 +237,6 @@ impl FromStr for EndpointScope {
       (None, Scheme::Tcp) => return Err("tcp grant requires an explicit port".to_string()),
       (None, Scheme::Ssh) => 22,
       (None, Scheme::Nats) => NATS_DEFAULT_PORT,
-      (None, Scheme::Amqp) => 5672,
-      (None, Scheme::Amqps) => 5671,
     };
     reject_endpoint_query(entry, &url)?;
     Ok(EndpointScope {

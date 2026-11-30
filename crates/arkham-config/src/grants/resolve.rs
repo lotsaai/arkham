@@ -4,7 +4,6 @@ use crate::config::{AppConfig, ProxyCfg, RuleCfg, fake_for};
 use crate::error::Error;
 use crate::plugins::{ResolvedPlugin, resolve_plugins};
 
-use super::amqp::AmqpScope;
 use super::nats::NatsScope;
 use super::scope::{Credential, EndpointScope, GuestTlsMode, HostPat, Scheme, SshScope, connection_entry};
 
@@ -31,14 +30,6 @@ pub enum Grant {
     /// The one scope this rule maps, carrying both legs' facts.
     scope: Box<NatsScope>,
   },
-  /// One AMQP connection-string mapping: fake string to real, 1:1. Each
-  /// string states its own leg's transport in its scheme.
-  Amqp {
-    /// The wire needles: the fake password and the real password.
-    credential: Credential,
-    /// The one scope this rule maps, carrying both legs' facts.
-    scope: Box<AmqpScope>,
-  },
   /// One SSH identity mapping: the guest presents the decoy key, arkham
   /// presents the real key upstream. No wire substitution, so no credential.
   Ssh {
@@ -53,7 +44,7 @@ impl Grant {
   #[must_use]
   pub fn credential(&self) -> Option<&Credential> {
     match self {
-      Grant::Token { credential, .. } | Grant::Nats { credential, .. } | Grant::Amqp { credential, .. } => Some(credential),
+      Grant::Token { credential, .. } | Grant::Nats { credential, .. } => Some(credential),
       Grant::Ssh { .. } => None,
     }
   }
@@ -64,7 +55,6 @@ impl Grant {
     match self {
       Grant::Token { allow, .. } => allow.iter().any(|entry| endpoint_match(entry, scheme, host, port)),
       Grant::Nats { scope, .. } => NatsScope::matches(scope, scheme, host, port),
-      Grant::Amqp { scope, .. } => AmqpScope::matches(scope, scheme, host, port),
       Grant::Ssh { allow } => allow.iter().any(|entry| ssh_match(entry, scheme, host, port)),
     }
   }
@@ -86,13 +76,6 @@ impl Grant {
   #[must_use]
   pub fn nats(&self, host: Option<&str>, port: u16) -> Option<&NatsScope> {
     let Grant::Nats { scope, .. } = self else { return None };
-    downstream_covers(&scope.downstream.host, scope.downstream.port, host, port).then(|| scope.as_ref())
-  }
-
-  /// AMQP scope covering this downstream destination.
-  #[must_use]
-  pub fn amqp(&self, host: Option<&str>, port: u16) -> Option<&AmqpScope> {
-    let Grant::Amqp { scope, .. } = self else { return None };
     downstream_covers(&scope.downstream.host, scope.downstream.port, host, port).then(|| scope.as_ref())
   }
 
@@ -166,15 +149,6 @@ pub(crate) fn map_tls_row(label: &str, row: TlsRow, identity: Error, trust: Erro
     },
     TlsRow::Identity => identity,
     TlsRow::Trust => trust,
-  }
-}
-
-/// Password credential. The downstream password is the decoy and the upstream password is the real value.
-pub(crate) fn password_credential(label: &str, fake: &SecretString, value: SecretString) -> Credential {
-  Credential {
-    label: label.to_string(),
-    fake: fake.expose_secret().to_string(),
-    value,
   }
 }
 
@@ -344,7 +318,6 @@ impl GrantCollector<'_> {
     };
     let grant = match scheme {
       Scheme::Nats => super::nats::grant(label, rule, real.expose_secret()),
-      Scheme::Amqp | Scheme::Amqps => super::amqp::grant(label, rule, real.expose_secret()),
       _ => {
         return Err(Error::ConnectionStringScheme {
           label: label.to_string(),
