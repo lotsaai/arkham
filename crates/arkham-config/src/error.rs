@@ -10,8 +10,6 @@ use toml::ser::Error as TomlSerializeError;
 use url::ParseError as UrlError;
 use validator::ValidationErrors;
 
-use crate::grants::{NatsUriError, Scheme};
-
 /// Every way config loading, validation, and grant resolution can fail.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -104,24 +102,6 @@ pub enum Error {
   ConnectionStringAllow {
     /// Rule label.
     label: String,
-  },
-  /// A connection-string rule names a scheme no vertical owns.
-  #[error("rule `{label}`: scheme `{scheme:?}` owns no connection-string grant")]
-  ConnectionStringScheme {
-    /// Rule label.
-    label: String,
-    /// The scheme the rule's value stated.
-    scheme: Scheme,
-  },
-  /// A `tls` entry names an env that is not the rule's own.
-  #[error("rule `{label}`: tls config names `{key}` but the rule's env is `{env}`")]
-  TlsEnvMismatch {
-    /// Rule label.
-    label: String,
-    /// Offending key.
-    key: String,
-    /// Rule env name.
-    env: String,
   },
   /// A `tls` entry carries only half of the client pair.
   #[error("rule `{label}`: entry `{entry}`: client_cert and client_key come together")]
@@ -384,39 +364,6 @@ pub enum Error {
     name: String,
     /// Missing parent.
     parent: String,
-  },
-  /// A NATS connection string, or the pair of them, does not parse.
-  #[error("rule `{label}`: {source}")]
-  NatsScope {
-    /// Rule label.
-    label: String,
-    /// Parse failure.
-    #[source]
-    source: NatsUriError,
-  },
-  /// A NATS rule states its upstream identity outside the connection string.
-  #[error("rule `{label}`: nats states the upstream identity in its connection string (`sslcert`/`sslkey`), never in the rule table")]
-  NatsIdentity {
-    /// Rule label.
-    label: String,
-  },
-  /// A NATS rule states its upstream trust outside the connection string.
-  #[error("rule `{label}`: nats states upstream trust in its connection string (`sslrootcert`), never in the rule table")]
-  NatsTrust {
-    /// Rule label.
-    label: String,
-  },
-  /// Two NATS grants share a fake host and port but not the dial or guest TLS.
-  #[error("rules `{previous}` and `{label}` share nats endpoint `{host}:{port}` with different upstream or guest tls")]
-  NatsSharedEndpoint {
-    /// The grant already collected for this endpoint.
-    previous: String,
-    /// The grant that disagreed.
-    label: String,
-    /// Shared fake host.
-    host: String,
-    /// Shared fake port.
-    port: u16,
   },
   /// An ssh rule mixes `ssh://` entries with other schemes.
   #[error("rule `{label}`: ssh entries cannot mix with other schemes in one rule")]

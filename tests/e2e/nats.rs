@@ -1,16 +1,29 @@
-//! NATS through the MITM: a `nats://` server leg swaps CONNECT the same way
-//! a `tls://` server leg does, nkey and user JWT still need the INFO nonce,
-//! and a guest hello without SNI mints for the grant host.
+//! NATS through the whole proxy, every rule claimed by `arkham_nats::Nats`:
+//! a `nats://` server leg swaps CONNECT the same way a `tls://` server leg
+//! does, nkey and user JWT still need the INFO nonce, and a guest hello
+//! without SNI mints for the rule host.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
-use arkham_config::NatsSeed;
+use arkham_config::AppConfig;
+use arkham_pki::{CertAuthority, install_crypto_provider};
+use arkham_proxy::{serve_connect_stream, serve_transparent_stream};
+use async_nats::rustls::{ClientConfig, RootCertStore};
+use async_nats::{AuthError, ConnectOptions};
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures::StreamExt as _;
+use nkeys::KeyPair;
+use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, copy_bidirectional, duplex};
+use tokio::net::TcpListener;
+use tokio::time::{sleep, timeout};
+use tokio_rustls::TlsAcceptor;
 
-use futures::StreamExt;
-
-use super::fixture::*;
-use crate::transports::{mint_user, nats_grants};
+use crate::support::{cfg_with_db, connect_through_proxy, run_proxy_with, state_with, with_guest_mtls};
 
 const FAKE: &str = "arkham_fake_nats_pass"; // betterleaks:allow
 const VALUE: &str = "arkham_real_nats_pass_01"; // betterleaks:allow
@@ -37,7 +50,7 @@ struct NatsStub {
   listener: TcpListener,
   port: u16,
   bundle: PathBuf,
-  _bundle_dir: tempfile::TempDir,
+  _bundle_dir: TempDir,
 }
 
 async fn nats_stub() -> NatsStub {
@@ -46,7 +59,7 @@ async fn nats_stub() -> NatsStub {
   let stub_cert = ca.generate_domain_cert("localhost").unwrap();
   let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let port = local_addr(&listener).port();
+  let port = listener.local_addr().unwrap().port();
   let bundle_dir = tempfile::tempdir().unwrap();
   let bundle = bundle_dir.path().join("ca.pem");
   std::fs::write(&bundle, ca.cert_pem()).unwrap();
@@ -62,7 +75,7 @@ async fn nats_stub() -> NatsStub {
 
 impl NatsStub {
   /// The decoy string names the stub; the real string opens `leg` to it.
-  fn grants(&self, leg: ServerLeg) -> Vec<Grant> {
+  fn cfg(&self, leg: ServerLeg) -> AppConfig {
     let port = self.port;
     let root = self.bundle.display();
     let real = match leg {
@@ -70,7 +83,7 @@ impl NatsStub {
       ServerLeg::AfterInfo => format!("tls://agent:{VALUE}@localhost:{port}?sslrootcert={root}"),
       ServerLeg::HandshakeFirst => format!("tls://agent:{VALUE}@localhost:{port}?handshake_first=true&sslrootcert={root}"),
     };
-    nats_grants(&format!("nats://agent:{FAKE}@localhost:{port}"), &real)
+    cfg_with_db(&format!("nats://agent:{FAKE}@localhost:{port}"), &real)
   }
 }
 
@@ -84,7 +97,7 @@ async fn read_line<S: AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
   let mut line = Vec::new();
   let mut byte = [0u8; 1];
   while line.last() != Some(&b'\n') {
-    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut byte))
+    timeout(Duration::from_secs(5), stream.read_exact(&mut byte))
       .await
       .expect("a line within five seconds")
       .expect("peer closed mid-line");
@@ -104,40 +117,26 @@ async fn expect_connect<S: AsyncRead + Unpin>(conn: &mut S, pass: &str, absent: 
   assert!(!contains(&connect, absent.as_bytes()), "CONNECT still carries {absent}");
 }
 
-async fn connect_through_proxy(proxy_addr: SocketAddr, port: u16) -> TcpStream {
-  let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
-  stream
-    .write_all(format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-    .await
-    .unwrap();
-  let mut head = [0u8; 19];
-  stream.read_exact(&mut head).await.unwrap();
-  assert_eq!(&head, b"HTTP/1.1 200 OK\r\n\r\n");
-  stream
-}
-
 async fn splice_guest<S>(upstream: S) -> SocketAddr
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let addr = local_addr(&listener);
+  let addr = listener.local_addr().unwrap();
   tokio::spawn(async move {
     let (mut inbound, _) = listener.accept().await.unwrap();
     let mut upstream = upstream;
-    if let Err(err) = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await {
+    if let Err(err) = copy_bidirectional(&mut inbound, &mut upstream).await {
       tracing::debug!(%err, "guest splice ended");
     }
   });
   addr
 }
 
-fn guest_tls_config(ca: &CertAuthority) -> async_nats::rustls::ClientConfig {
-  let mut roots = async_nats::rustls::RootCertStore::empty();
+fn guest_tls_config(ca: &CertAuthority) -> ClientConfig {
+  let mut roots = RootCertStore::empty();
   roots.add(ca.cert_der().clone()).unwrap();
-  async_nats::rustls::ClientConfig::builder()
-    .with_root_certificates(roots)
-    .with_no_client_auth()
+  ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
 }
 
 fn guest_url(addr: SocketAddr) -> String {
@@ -147,7 +146,7 @@ fn guest_url(addr: SocketAddr) -> String {
 #[tokio::test]
 async fn nats_cleartext_server_leg_receives_the_real_password() {
   let stub = nats_stub().await;
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(stub.grants(ServerLeg::Cleartext), &stub.ca)).await;
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&stub.cfg(ServerLeg::Cleartext), &stub.ca)).await;
   let port = stub.port;
   let listener = stub.listener;
   let stub_task = tokio::spawn(async move {
@@ -160,11 +159,11 @@ async fn nats_cleartext_server_leg_receives_the_real_password() {
   });
   let upstream = connect_through_proxy(proxy_addr, port).await;
   let splice = splice_guest(upstream).await;
-  let client = async_nats::ConnectOptions::with_user_and_password("agent".to_string(), FAKE.to_string())
+  let client = ConnectOptions::with_user_and_password("agent".to_string(), FAKE.to_string())
     .connect(guest_url(splice))
     .await
     .expect("cleartext connect");
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   drop(client);
   proxy.abort();
 }
@@ -177,7 +176,7 @@ async fn nats_cleartext_server_leg_receives_the_real_password() {
 async fn nats_tls_server_leg_swaps_connect_after_the_upgrade() {
   let stub = nats_stub().await;
   let client_config = guest_tls_config(&stub.ca);
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(stub.grants(ServerLeg::AfterInfo), &stub.ca)).await;
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&stub.cfg(ServerLeg::AfterInfo), &stub.ca)).await;
   let port = stub.port;
   let NatsStub { listener, acceptor, .. } = stub;
   let stub_task = tokio::spawn(async move {
@@ -185,7 +184,7 @@ async fn nats_tls_server_leg_swaps_connect_after_the_upgrade() {
     let (head, tail) = INFO.split_at(12);
     conn.write_all(head).await.unwrap();
     conn.flush().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    sleep(Duration::from_millis(20)).await;
     conn.write_all(tail).await.unwrap();
     let mut tls = acceptor.accept(conn).await.unwrap();
     expect_connect(&mut tls, VALUE, FAKE).await;
@@ -217,7 +216,7 @@ async fn nats_tls_server_leg_swaps_connect_after_the_upgrade() {
   let upstream = connect_through_proxy(proxy_addr, port).await;
   let splice = splice_guest(upstream).await;
   let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-  let client = async_nats::ConnectOptions::with_user_and_password("agent".to_string(), FAKE.to_string())
+  let client = ConnectOptions::with_user_and_password("agent".to_string(), FAKE.to_string())
     .require_tls(true)
     .tls_client_config(client_config)
     .event_callback(move |event| {
@@ -230,14 +229,14 @@ async fn nats_tls_server_leg_swaps_connect_after_the_upgrade() {
     .await
     .expect("tls connect");
   let mut subscription = client.subscribe("orders").await.unwrap();
-  let message = tokio::time::timeout(Duration::from_secs(5), subscription.next())
+  let message = timeout(Duration::from_secs(5), subscription.next())
     .await
     .expect("server MSG")
     .expect("subscription");
   assert_eq!(message.payload.as_ref(), b"hello");
   client.publish("orders", "hello".into()).await.unwrap();
   client.flush().await.unwrap();
-  let event = tokio::time::timeout(Duration::from_secs(5), async {
+  let event = timeout(Duration::from_secs(5), async {
     loop {
       let event = rx.recv().await.expect("event channel");
       if event.contains(FAKE) || event.contains(VALUE) {
@@ -249,19 +248,19 @@ async fn nats_tls_server_leg_swaps_connect_after_the_upgrade() {
   .expect("redacted server error");
   assert!(event.contains(FAKE), "{event}");
   assert!(!event.contains(VALUE), "{event}");
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   drop(client);
   proxy.abort();
 }
 
 /// Transparent capture has no CONNECT authority. A guest that starts TLS
-/// after INFO without SNI is served a leaf for the grant host.
+/// after INFO without SNI is served a leaf for the rule host.
 #[tokio::test]
-async fn nats_tls_guest_without_sni_mints_for_the_grant_host() {
+async fn nats_tls_guest_without_sni_mints_for_the_rule_host() {
   let stub = nats_stub().await;
   let mut client_config = guest_tls_config(&stub.ca);
   client_config.enable_sni = false;
-  let state = test_state_with(stub.grants(ServerLeg::AfterInfo), &stub.ca);
+  let state = state_with(&stub.cfg(ServerLeg::AfterInfo), &stub.ca);
   let snapshot = state.snapshot();
   let port = stub.port;
   let NatsStub { listener, acceptor, .. } = stub;
@@ -274,20 +273,20 @@ async fn nats_tls_guest_without_sni_mints_for_the_grant_host() {
     tls.write_all(b"PONG\r\n").await.unwrap();
     tls.flush().await.unwrap();
   });
-  let (guest, client_end) = tokio::io::duplex(64 * 1024);
+  let (guest, client_end) = duplex(64 * 1024);
   let serve = tokio::spawn({
     let state = Arc::clone(&state);
     let snapshot = Arc::clone(&snapshot);
     async move { serve_transparent_stream(guest, &state, snapshot.as_ref(), "127.0.0.1", port, "127.0.0.1").await }
   });
   let splice = splice_guest(client_end).await;
-  let client = async_nats::ConnectOptions::with_user_and_password("agent".to_string(), FAKE.to_string())
+  let client = ConnectOptions::with_user_and_password("agent".to_string(), FAKE.to_string())
     .require_tls(true)
     .tls_client_config(client_config)
     .connect(guest_url(splice))
     .await
     .expect("no-SNI connect");
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   drop(client);
   serve.await.unwrap().unwrap();
 }
@@ -297,7 +296,7 @@ async fn nats_tls_guest_without_sni_mints_for_the_grant_host() {
 async fn nats_handshake_first_settles_both_legs_before_info() {
   let stub = nats_stub().await;
   let client_config = guest_tls_config(&stub.ca);
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(stub.grants(ServerLeg::HandshakeFirst), &stub.ca)).await;
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&stub.cfg(ServerLeg::HandshakeFirst), &stub.ca)).await;
   let port = stub.port;
   let NatsStub { listener, acceptor, .. } = stub;
   let stub_task = tokio::spawn(async move {
@@ -311,14 +310,14 @@ async fn nats_handshake_first_settles_both_legs_before_info() {
   });
   let upstream = connect_through_proxy(proxy_addr, port).await;
   let splice = splice_guest(upstream).await;
-  let client = async_nats::ConnectOptions::with_user_and_password("agent".to_string(), FAKE.to_string())
+  let client = ConnectOptions::with_user_and_password("agent".to_string(), FAKE.to_string())
     .tls_first()
     .require_tls(true)
     .tls_client_config(client_config)
     .connect(guest_url(splice))
     .await
     .expect("handshake-first connect");
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   drop(client);
   proxy.abort();
 }
@@ -326,14 +325,16 @@ async fn nats_handshake_first_settles_both_legs_before_info() {
 const E2E_NONCE: &[u8] = b"e2e-nonce";
 const NONCE_INFO: &[u8] = b"INFO {\"server_id\":\"NSTUB\",\"auth_required\":true,\"tls_required\":true,\"nonce\":\"e2e-nonce\"}\r\n";
 
-fn e2e_b64(bytes: &[u8]) -> String {
-  base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+/// A fresh user seed and its public key.
+fn mint_user() -> (String, String) {
+  let pair = KeyPair::new_user();
+  (pair.seed().unwrap(), pair.public_key())
 }
 
 fn e2e_user_jwt(public: &str) -> String {
-  let header = e2e_b64(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
-  let payload = e2e_b64(format!(r#"{{"sub":"{public}"}}"#).as_bytes());
-  format!("{header}.{payload}.{}", e2e_b64(b"sig"))
+  let header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
+  let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{public}"}}"#).as_bytes());
+  format!("{header}.{payload}.{}", URL_SAFE_NO_PAD.encode(b"sig"))
 }
 
 struct SignedMaterial {
@@ -348,11 +349,11 @@ struct SignedMaterial {
 }
 
 fn signed_material(user_jwt: bool, port: u16) -> SignedMaterial {
-  let (fake_raw, fake_seed) = mint_user();
-  let (real_raw, real_seed) = mint_user();
+  let (fake_raw, fake_public) = mint_user();
+  let (real_raw, real_public) = mint_user();
   if user_jwt {
-    let fake_jwt = e2e_user_jwt(&fake_seed.public);
-    let real_jwt = e2e_user_jwt(&real_seed.public);
+    let fake_jwt = e2e_user_jwt(&fake_public);
+    let real_jwt = e2e_user_jwt(&real_public);
     SignedMaterial {
       fake_url: format!("nats://creds:{fake_raw}:{fake_jwt}@localhost:{port}"),
       real_userinfo: format!("creds:{real_raw}:{real_jwt}"),
@@ -360,20 +361,19 @@ fn signed_material(user_jwt: bool, port: u16) -> SignedMaterial {
       fake_jwt: Some(fake_jwt.clone()),
       field: "jwt",
       expect: real_jwt,
-      absent: vec![fake_jwt, fake_raw, real_raw, fake_seed.public],
-      public: real_seed.public,
+      absent: vec![fake_jwt, fake_raw, real_raw, fake_public],
+      public: real_public,
     }
   } else {
-    let fake_public = fake_seed.public.clone();
     SignedMaterial {
       fake_url: format!("nats://nkey:{fake_raw}@localhost:{port}"),
       real_userinfo: format!("nkey:{real_raw}"),
       fake_seed: fake_raw.clone(),
       fake_jwt: None,
       field: "nkey",
-      expect: real_seed.public.clone(),
+      expect: real_public.clone(),
       absent: vec![fake_public, fake_raw, real_raw],
-      public: real_seed.public,
+      public: real_public,
     }
   }
 }
@@ -390,9 +390,9 @@ async fn expect_signed<S: AsyncRead + Unpin>(conn: &mut S, field: &str, expect: 
     assert_eq!(parsed.get("nkey").and_then(serde_json::Value::as_str), Some(public));
   }
   let sig = parsed.get("sig").and_then(serde_json::Value::as_str).expect("sig");
-  let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sig).expect("sig bytes");
+  let raw = URL_SAFE_NO_PAD.decode(sig).expect("sig bytes");
   assert!(
-    NatsSeed::verify(public, E2E_NONCE, &raw),
+    KeyPair::from_public_key(public).unwrap().verify(E2E_NONCE, &raw).is_ok(),
     "upstream sig verifies under the real public key"
   );
   for needle in absent {
@@ -411,8 +411,8 @@ async fn signed_round_trip(handshake_first: bool, user_jwt: bool) {
     format!("sslrootcert={root}")
   };
   let real = format!("tls://{}@localhost:{}?{query}", material.real_userinfo, stub.port);
-  let grants = nats_grants(&material.fake_url, &real);
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(grants, &stub.ca)).await;
+  let cfg = cfg_with_db(&material.fake_url, &real);
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &stub.ca)).await;
   let port = stub.port;
   let field = material.field;
   let expect = material.expect.clone();
@@ -442,13 +442,13 @@ async fn signed_round_trip(handshake_first: bool, user_jwt: bool) {
   let splice = splice_guest(upstream).await;
   let options = if user_jwt {
     let jwt = material.fake_jwt.expect("user jwt material");
-    let key_pair = Arc::new(nkeys::KeyPair::from_seed(material.fake_seed.as_str()).unwrap());
-    async_nats::ConnectOptions::with_jwt(jwt, move |nonce| {
+    let key_pair = Arc::new(KeyPair::from_seed(material.fake_seed.as_str()).unwrap());
+    ConnectOptions::with_jwt(jwt, move |nonce| {
       let key_pair = Arc::clone(&key_pair);
-      async move { key_pair.sign(&nonce).map_err(async_nats::AuthError::new) }
+      async move { key_pair.sign(&nonce).map_err(AuthError::new) }
     })
   } else {
-    async_nats::ConnectOptions::with_nkey(material.fake_seed)
+    ConnectOptions::with_nkey(material.fake_seed)
   };
   let options = if handshake_first {
     options.tls_first().require_tls(true).tls_client_config(client_config)
@@ -456,7 +456,7 @@ async fn signed_round_trip(handshake_first: bool, user_jwt: bool) {
     options.require_tls(true).tls_client_config(client_config)
   };
   let client = options.connect(guest_url(splice)).await.expect("signed connect");
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   drop(client);
   proxy.abort();
 }
@@ -490,11 +490,7 @@ async fn nats_mtls_plaintext_guest_swaps_the_password() {
   let root = stub.bundle.display().to_string();
   let fake = format!("nats://agent:{FAKE}@localhost:{port}");
   let real = format!("tls://agent:{VALUE}@localhost:{port}?sslrootcert={root}");
-  let grants = resolve_mtls_grants("NATS_URL", &fake, &real).expect("nats mtls on a cleartext fake still loads");
-  let scope = grants.first().and_then(|grant| grant.nats(None, port)).expect("scope");
-  assert_eq!(scope.guest_tls, arkham_config::GuestTlsMode::Mtls);
-  assert!(matches!(scope.upstream_tls, arkham_config::NatsUpstream::Tls { .. }));
-  let state = test_state_with(grants, &stub.ca);
+  let state = state_with(&with_guest_mtls(cfg_with_db(&fake, &real)), &stub.ca);
   let snapshot = state.snapshot();
   let NatsStub { listener, acceptor, .. } = stub;
   let stub_task = tokio::spawn(async move {
@@ -506,13 +502,13 @@ async fn nats_mtls_plaintext_guest_swaps_the_password() {
     let mut tls = acceptor.accept(conn).await.unwrap();
     expect_connect(&mut tls, VALUE, FAKE).await;
   });
-  let (guest, client) = tokio::io::duplex(64 * 1024);
+  let (guest, client) = duplex(64 * 1024);
   let serve = tokio::spawn(async move { serve_connect_stream(guest, &state, snapshot.as_ref(), "localhost", port, &[]).await });
   let splice = splice_guest(client).await;
-  let connected = async_nats::ConnectOptions::with_user_and_password("agent".to_string(), FAKE.to_string())
+  let connected = ConnectOptions::with_user_and_password("agent".to_string(), FAKE.to_string())
     .connect(guest_url(splice))
     .await;
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   drop(connected);
-  let _ = tokio::time::timeout(Duration::from_secs(10), serve).await;
+  let _ = timeout(Duration::from_secs(10), serve).await;
 }

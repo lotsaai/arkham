@@ -1,6 +1,6 @@
 //! Property and fuzz tests: adversarial byte streams through the
 //! substitution machines (raw TCP and HTTP), the SNI parser, and grant
-//! parsing. NATS properties live in `transports/nats/props.rs`.
+//! parsing.
 //!
 //! Two families:
 //! - **Invariants** (valid framing, adversarial splits): a token split

@@ -12,13 +12,13 @@ use crate::rewrites::{RewriteCollector, RewriteOutputs};
 use arkham_config::FileRewrite;
 use arkham_config::Registry;
 use arkham_config::user_config_dirs;
+use arkham_nats as nats;
 use arkham_paths::expand;
 use arkham_pki::CertAuthority;
 use arkham_tool_config::Decoy;
 use arkham_tool_git as git;
 use arkham_tool_jj as jj;
 use arkham_tool_kube as kube;
-use arkham_tool_nats as nats;
 use arkham_tool_ssh as ssh;
 use arkham_tool_talos as talos;
 use arkham_workspace::expand_path;
@@ -325,11 +325,9 @@ fn env_source(env_name: &str, default: &str, host_home: &Path) -> PathBuf {
 mod tests {
   use super::*;
   use crate::test_support::*;
-  use arkham_config::NatsSeed;
   use arkham_pki::SshKey;
   use arkham_workspace::*;
   use base64::Engine as _;
-  use secrecy::SecretString;
   use std::collections::HashMap;
   use std::ffi::OsString;
   use tempfile::tempdir;
@@ -508,7 +506,7 @@ mod tests {
     let derived = derive_home(host.path()).await;
     let guest = mounted_text(&derived.outputs, "/.config/nats/user.nk");
     assert!(!guest.contains(&seed), "{guest}");
-    NatsSeed::from_seed(SecretString::from(guest.trim().to_string())).expect("decoy seed");
+    nkeys::KeyPair::from_seed(guest.trim()).expect("decoy seed");
     assert!(derived.outputs.grants.iter().any(|grant| grant.fragment.contains(&seed)));
     assert!(!mounted_text(&derived.outputs, "context/demo.json").contains(&seed));
   }
@@ -522,7 +520,7 @@ mod tests {
     fs::create_dir_all(creds_dir).unwrap();
     fs::create_dir_all(nats.join("context")).unwrap();
     let seed = nkeys::KeyPair::new_user().seed().unwrap();
-    let public = NatsSeed::from_seed(SecretString::from(seed.clone())).unwrap().public;
+    let public = nkeys::KeyPair::from_seed(&seed).unwrap().public_key();
     let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{public}"}}"#).as_bytes());
     let jwt = format!(

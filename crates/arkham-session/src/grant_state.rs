@@ -14,7 +14,7 @@ pub(crate) const ADAPTER_BLOB_PREFIXES: &[&str] = &[
   arkham_tool_talos::BLOB_PREFIX_TALOS,
   arkham_tool_ssh::BLOB_PREFIX_SSH,
   arkham_tool_git::BLOB_PREFIX_GIT,
-  arkham_tool_nats::BLOB_PREFIX_NATS,
+  arkham_nats::BLOB_PREFIX_NATS,
 ];
 
 /// Write the grant layer: the grant fragments concatenated into the marker

@@ -858,7 +858,7 @@ value = ""
     rule.real = Some(SecretString::from("nats://real-token@nats.internal:4222"));
     rule.if_missing = IfMissing::Error;
     let mut config = config_with("nats", rule);
-    let err = resolve(&mut config, &registry, None, &[])
+    let err = resolve(&mut config, &registry, None, &["nats", "tls"])
       .await
       .expect_err("a hand-written real is ignored");
     assert!(err.to_string().contains("NATS_CONTEXT"), "{err}");
@@ -873,7 +873,7 @@ value = ""
     rule.generated = true;
     rule.if_missing = IfMissing::Error;
     let mut config = config_with("nats", rule);
-    resolve(&mut config, &registry, None, &[])
+    resolve(&mut config, &registry, None, &["nats", "tls"])
       .await
       .expect("a generated real connection string is the secret");
     let real = config.rules["nats"].real.as_ref().expect("generated real stays");
@@ -902,7 +902,9 @@ value = "nats://from-fnox@nats.internal:4222"
     rule.if_missing = IfMissing::Error;
     let mut config = config_with("nats", rule);
     let fnox = FnoxSource::open_at(&path).unwrap();
-    resolve(&mut config, &registry, Some(fnox), &[]).await.expect("fnox wins");
+    resolve(&mut config, &registry, Some(fnox), &["nats", "tls"])
+      .await
+      .expect("fnox wins");
     assert_eq!(
       config.rules["nats"].real.as_ref().unwrap().expose_secret(),
       "nats://from-fnox@nats.internal:4222"

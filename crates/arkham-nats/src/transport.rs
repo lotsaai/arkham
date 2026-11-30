@@ -1,43 +1,39 @@
-use std::io::{Error as IoError, ErrorKind};
-use std::path::Path;
-use std::time::Duration;
+//! Both legs of one NATS rule, then the NATS machines.
+//!
+//! The server speaks first. On `nats://` and `tls://` the proxy forwards one
+//! cleartext INFO line. A `tls://` server leg then upgrades before CONNECT,
+//! with the bytes read past INFO replayed into its handshake. A guest whose
+//! next byte opens a TLS record is terminated here. With `handshake_first`
+//! both legs settle TLS before any protocol byte. CONNECT carries the real
+//! values on a cleartext server leg the same way it does on TLS.
 
+use std::io::{Error as IoError, ErrorKind};
+use std::iter::once;
+use std::path::Path;
+
+use arkham_config::{GuestTlsMode, RootCert};
+use arkham_transport::{
+  Conn, Error as TransportError, Prefixed, Rewritten, TLS_RECORD_HANDSHAKE, TlsCache, TlsHalves, Wire, dial_marked, guest_tls_opening,
+  log_hits, relay_guarded, within,
+};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use arkham_config::{Grant, GuestTlsMode, NatsScope, NatsTlsOrder, NatsTrust, NatsUpstream, RootCert};
-
-use arkham_transport::{
-  Error as TransportError, MintBucket, Prefixed, TLS_RECORD_HANDSHAKE, TlsCache, TlsHalves, dial_marked, guest_tls_opening, log_hits,
-  relay_guarded, within,
-};
-use arkham_transport::{Rewritten, Wire};
-
-use super::super::{ServeStream, Transport};
-use super::machine::Nats;
-use crate::Error;
-use crate::identity::CandidateParams;
+use crate::config::{NatsAuth, NatsRoute, NatsScope, NatsTlsOrder, NatsTrust, NatsUpstream};
+use crate::machine::{Nats, arm_opening};
 
 /// Read window for INFO and for the guest's first bytes.
 const OPENING_READ: usize = 4096;
 
-/// NATS transport.
-#[derive(Debug, Clone)]
-pub struct NatsTransport {
-  tls: TlsCache,
+/// TLS halves for one connection.
+struct NatsTransport<'a> {
+  tls: &'a TlsCache,
 }
 
-impl NatsTransport {
-  /// Share the proxy TLS cache.
-  pub(crate) fn new(tls: TlsCache) -> Self {
-    Self { tls }
-  }
-}
-
-impl TlsHalves for NatsTransport {
+impl TlsHalves for NatsTransport<'_> {
   type Scope = NatsScope;
 
   fn tls(&self) -> &TlsCache {
-    &self.tls
+    self.tls
   }
 
   fn tls_label(&self) -> &'static str {
@@ -68,63 +64,55 @@ impl TlsHalves for NatsTransport {
   }
 }
 
-impl Transport for NatsTransport {
-  type Scope = NatsScope;
-
-  /// The `nats://` / `tls://` arm. The real string alone decides the server
-  /// leg; the guest picks its own TLS.
-  async fn serve<G>(&self, ServeStream { guest, params, scope }: ServeStream<'_, G, NatsScope>) -> Result<(), Error>
+impl NatsRoute {
+  /// Serve one guest stream. The real string alone decides the server leg;
+  /// the guest picks its own TLS.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when a leg cannot be settled, read, or written.
+  /// Malformed guest traffic closes quietly instead.
+  pub(crate) async fn serve_stream<G>(&self, guest: G, conn: Conn<'_>) -> Result<(), TransportError>
   where
-    G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    G: AsyncRead + AsyncWrite + Unpin,
   {
-    let CandidateParams {
-      state,
-      snapshot,
-      host,
-      port,
-      initial,
-      ..
-    } = params;
+    let legs = NatsTransport { tls: conn.tls };
     let open = Open {
-      scope,
-      grants: &snapshot.grants,
-      port,
-      budget: Duration::from_secs(snapshot.proxy.handshake_timeout_secs),
-      mint: &state.mint,
-      authority: host.unwrap_or(scope.downstream.host.as_str()),
-      fwmark: state.fwmark,
+      route: self,
+      conn,
+      authority: conn.host.unwrap_or(self.scope.downstream.host.as_str()),
     };
-    match &scope.upstream_tls {
+    match &self.scope.upstream_tls {
       NatsUpstream::Tls {
         order: NatsTlsOrder::HandshakeFirst,
         ..
-      } => self.handshake_first(guest, initial, &open).await,
+      } => legs.handshake_first(guest, &open).await,
       NatsUpstream::Tls {
         order: NatsTlsOrder::AfterInfo,
         trust,
-      } => self.after_info(guest, initial, Some(trust), &open).await,
-      NatsUpstream::Cleartext => self.after_info(guest, initial, None, &open).await,
+      } => legs.after_info(guest, Some(trust), &open).await,
+      NatsUpstream::Cleartext => legs.after_info(guest, None, &open).await,
     }
   }
 }
 
 /// Facts every NATS opening shares.
 struct Open<'a> {
-  scope: &'a NatsScope,
-  grants: &'a [Grant],
-  port: u16,
-  budget: Duration,
-  mint: &'a MintBucket,
+  route: &'a NatsRoute,
+  conn: Conn<'a>,
   /// The name a guest leaf is minted for when its hello has no SNI.
   authority: &'a str,
-  fwmark: Option<u32>,
 }
 
 impl Open<'_> {
-  /// Both directions. Machines key on the grant host, which every
-  /// identity this arm serves already matched.
+  /// Both directions for this rule and its peers. `swap` rewrites CONNECT;
+  /// every server leg passes `true`.
   fn pair(&self, swap: bool) -> (Nats, Nats) {
-    nats_pair(self.grants, &self.scope.downstream.host, self.port, swap)
+    let NatsRoute { label, scope, peers } = self.route;
+    let rules: Vec<(&str, &NatsAuth)> = once((label.as_str(), &scope.auth))
+      .chain(peers.iter().map(|(peer, auth)| (peer.as_str(), auth)))
+      .collect();
+    (Nats::shared_downstream(&rules, swap), Nats::shared_upstream(&rules))
   }
 }
 
@@ -137,15 +125,16 @@ struct ServerLeg<S> {
   up: Nats,
 }
 
-impl NatsTransport {
+impl NatsTransport<'_> {
   /// INFO travels cleartext on both legs. A `tls://` server leg upgrades
   /// right after it; `trust` is `None` on `nats://`, which never upgrades.
-  async fn after_info<G>(&self, mut guest: G, initial: &[u8], trust: Option<&NatsTrust>, open: &Open<'_>) -> Result<(), Error>
+  async fn after_info<G>(&self, mut guest: G, trust: Option<&NatsTrust>, open: &Open<'_>) -> Result<(), TransportError>
   where
     G: AsyncRead + AsyncWrite + Unpin,
   {
-    let upstream = &open.scope.upstream;
-    let mut tcp = dial_marked(&upstream.host, upstream.port, open.fwmark).await?;
+    let scope = &open.route.scope;
+    let upstream = &scope.upstream;
+    let mut tcp = dial_marked(&upstream.host, upstream.port, open.conn.fwmark).await?;
     let (mut down, mut up) = open.pair(true);
     let Some(rest) = server_info(&mut tcp, &mut up, &mut down, &mut guest).await? else {
       return Ok(());
@@ -153,8 +142,8 @@ impl NatsTransport {
     if trust.is_some() {
       let stream = within(
         "nats",
-        open.budget,
-        self.connect_server(open.scope, &upstream.host, Prefixed::new(rest, tcp)),
+        open.conn.budget,
+        self.connect_server(scope, &upstream.host, Prefixed::new(rest, tcp)),
       )
       .await?;
       let server = ServerLeg {
@@ -163,7 +152,7 @@ impl NatsTransport {
         down,
         up,
       };
-      self.relay_guest(guest, initial, server, open).await
+      self.relay_guest(guest, server, open).await
     } else {
       let server = ServerLeg {
         stream: tcp,
@@ -171,26 +160,29 @@ impl NatsTransport {
         down,
         up,
       };
-      self.relay_guest(guest, initial, server, open).await
+      self.relay_guest(guest, server, open).await
     }
   }
 
   /// `handshake_first`: the guest's hello comes before any NATS byte, and
   /// the server leg settles TLS before INFO.
-  async fn handshake_first<G>(&self, mut guest: G, initial: &[u8], open: &Open<'_>) -> Result<(), Error>
+  async fn handshake_first<G>(&self, mut guest: G, open: &Open<'_>) -> Result<(), TransportError>
   where
     G: AsyncRead + AsyncWrite + Unpin,
   {
-    let Some((hello_buf, identity, _)) = guest_tls_opening(&mut guest, initial, open.budget, Some(open.authority), open.mint).await? else {
+    let conn = &open.conn;
+    let Some((hello_buf, identity, _)) = guest_tls_opening(&mut guest, conn.initial, conn.budget, Some(open.authority), conn.mint).await?
+    else {
       return Ok(());
     };
-    let upstream = &open.scope.upstream;
-    let tcp = dial_marked(&upstream.host, upstream.port, open.fwmark).await?;
-    let mut server = within("nats", open.budget, self.connect_server(open.scope, &upstream.host, tcp)).await?;
+    let scope = &open.route.scope;
+    let upstream = &scope.upstream;
+    let tcp = dial_marked(&upstream.host, upstream.port, conn.fwmark).await?;
+    let mut server = within("nats", conn.budget, self.connect_server(scope, &upstream.host, tcp)).await?;
     let mut guest = within(
       "nats",
-      open.budget,
-      self.accept_guest(&identity, Prefixed::new(hello_buf, guest), open.scope.guest_tls),
+      conn.budget,
+      self.accept_guest(&identity, Prefixed::new(hello_buf, guest), scope.guest_tls),
     )
     .await?;
     let (mut down, mut up) = open.pair(true);
@@ -203,7 +195,7 @@ impl NatsTransport {
 
   /// After INFO, a guest whose first byte opens a TLS record is terminated
   /// here. Either way the guest leg joins the settled server leg.
-  async fn relay_guest<G, S>(&self, mut guest: G, initial: &[u8], server: ServerLeg<S>, open: &Open<'_>) -> Result<(), Error>
+  async fn relay_guest<G, S>(&self, mut guest: G, server: ServerLeg<S>, open: &Open<'_>) -> Result<(), TransportError>
   where
     G: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
@@ -214,31 +206,26 @@ impl NatsTransport {
       mut down,
       mut up,
     } = server;
-    let Some(head) = guest_head(&mut guest, initial).await? else {
+    let conn = &open.conn;
+    let Some(head) = guest_head(&mut guest, conn.initial).await? else {
       return Ok(());
     };
     if head.first() != Some(&TLS_RECORD_HANDSHAKE) {
       relay_guarded(guest, stream, &mut down, &mut up, &head, &first).await?;
       return Ok(());
     }
-    let Some((hello_buf, identity, _)) = guest_tls_opening(&mut guest, &head, open.budget, Some(open.authority), open.mint).await? else {
+    let Some((hello_buf, identity, _)) = guest_tls_opening(&mut guest, &head, conn.budget, Some(open.authority), conn.mint).await? else {
       return Ok(());
     };
     let guest = within(
       "nats",
-      open.budget,
-      self.accept_guest(&identity, Prefixed::new(hello_buf, guest), open.scope.guest_tls),
+      conn.budget,
+      self.accept_guest(&identity, Prefixed::new(hello_buf, guest), open.route.scope.guest_tls),
     )
     .await?;
     relay_guarded(guest, stream, &mut down, &mut up, &[], &first).await?;
     Ok(())
   }
-}
-
-/// Both directions for a NATS scope. `swap` rewrites CONNECT. Production
-/// passes `true` on every server leg.
-pub(crate) fn nats_pair(grants: &[Grant], host: &str, port: u16, swap: bool) -> (Nats, Nats) {
-  (Nats::downstream(grants, host, port, swap), Nats::upstream(grants, host, port))
 }
 
 /// Forward the server's first line, INFO, through `up` to the guest, and
@@ -252,7 +239,12 @@ pub(crate) fn nats_pair(grants: &[Grant], host: &str, port: u16, swap: bool) -> 
 /// # Errors
 ///
 /// Returns an error when the server read or the guest write fails.
-pub(crate) async fn server_info<S, G>(server: &mut S, up: &mut Nats, down: &mut Nats, guest: &mut G) -> Result<Option<Vec<u8>>, Error>
+pub(crate) async fn server_info<S, G>(
+  server: &mut S,
+  up: &mut Nats,
+  down: &mut Nats,
+  guest: &mut G,
+) -> Result<Option<Vec<u8>>, TransportError>
 where
   S: AsyncRead + Unpin,
   G: AsyncWrite + Unpin,
@@ -276,7 +268,7 @@ where
       Rewritten::Emit(bytes) => write_guest(guest, &bytes).await?,
     }
     if newline.is_some() {
-      super::machine::arm_opening(up, down);
+      arm_opening(up, down);
       return Ok(Some(rest.to_vec()));
     }
   }
@@ -284,7 +276,7 @@ where
 
 /// The guest's first bytes after INFO: the ingress replay, or one read.
 /// `None` when the guest closes.
-async fn guest_head<G>(guest: &mut G, initial: &[u8]) -> Result<Option<Vec<u8>>, Error>
+async fn guest_head<G>(guest: &mut G, initial: &[u8]) -> Result<Option<Vec<u8>>, TransportError>
 where
   G: AsyncRead + Unpin,
 {
@@ -307,7 +299,7 @@ fn read_count(result: Result<usize, IoError>) -> Result<usize, IoError> {
   }
 }
 
-async fn write_guest<W>(guest: &mut W, bytes: &[u8]) -> Result<(), Error>
+async fn write_guest<W>(guest: &mut W, bytes: &[u8]) -> Result<(), TransportError>
 where
   W: AsyncWrite + Unpin,
 {
@@ -326,32 +318,32 @@ mod tests {
   use std::task::{Context, Poll};
   use std::time::Duration;
 
-  use arkham_config::{GuestTlsMode, NatsSeed};
+  use arkham_config::GuestTlsMode;
   use arkham_pki::CertAuthority;
+  use arkham_transport::{Conn, MintBucket, Rewritten, TlsCache, Wire};
   use base64::Engine as _;
   use pretty_assertions::assert_eq;
   use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
 
-  use super::{NatsTransport, Open, ServerLeg, nats_pair};
-  use arkham_transport::TlsCache;
-
-  use super::super::fixtures::{mint_user, nats_grants};
-  use super::super::machine::Nats;
-  use super::server_info;
-  use arkham_transport::MintBucket;
-  use arkham_transport::{Rewritten, Wire};
+  use super::{NatsTransport, Open, ServerLeg, server_info};
+  use crate::config::{NatsRoute, NatsSeed};
+  use crate::fixture::{mint_user, nats_scope};
+  use crate::machine::Nats;
 
   #[tokio::test]
   async fn mtls_plaintext_guest_forwards_the_real_password() {
     let ca = CertAuthority::generate().expect("ca");
-    let transport = NatsTransport::new(TlsCache::new(&ca).expect("tls"));
-    let grants = nats_grants(
+    let tls = TlsCache::new(&ca).expect("tls");
+    let mut scope = nats_scope(
       "nats://agent:arkham_fake_nats_pass@nats.internal:4222",   // betterleaks:allow
       "tls://agent:real-nats-pass-is-longer@nats.upstream:4222", // betterleaks:allow
     );
-    let mut scope = grants.first().and_then(|grant| grant.nats(None, 4222)).cloned().expect("scope");
     scope.guest_tls = GuestTlsMode::Mtls;
-    let (down, up) = nats_pair(&grants, "nats.internal", 4222, true);
+    let route = NatsRoute {
+      label: "nats".into(),
+      scope,
+      peers: Vec::new(),
+    };
     let (mut upstream, server) = tokio::io::duplex(256);
     let (guest_peer, guest) = tokio::io::duplex(64);
     drop(guest_peer);
@@ -359,18 +351,21 @@ mod tests {
     let connect = b"CONNECT {\"user\":\"agent\",\"pass\":\"arkham_fake_nats_pass\"}\r\n"; // betterleaks:allow
     let relay = tokio::spawn(async move {
       let open = Open {
-        scope: &scope,
-        grants: &grants,
-        port: 4222,
-        budget: Duration::from_secs(10),
-        mint: &mint,
+        route: &route,
+        conn: Conn {
+          host: None,
+          initial: connect,
+          budget: Duration::from_secs(10),
+          mint: &mint,
+          fwmark: None,
+          tls: &tls,
+        },
         authority: "nats.internal",
-        fwmark: None,
       };
-      transport
+      let (down, up) = open.pair(true);
+      NatsTransport { tls: &tls }
         .relay_guest(
           guest,
-          connect,
           ServerLeg {
             stream: server,
             first: Vec::new(),
@@ -400,7 +395,7 @@ mod tests {
 
   #[tokio::test]
   async fn info_reader_leaves_the_bytes_after_the_newline() {
-    let grants = nats_grants(
+    let grants = nats_scope(
       "nats://agent:arkham_fake_nats_pass@nats.internal:4222",   // betterleaks:allow
       "tls://agent:real-nats-pass-is-longer@nats.upstream:4222", // betterleaks:allow
     );
@@ -409,8 +404,8 @@ mod tests {
     wire.extend_from_slice(&[0x16, 0x03, 0x01]);
     let mut server = Cursor::new(wire);
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats.internal", 4222);
-    let mut down = Nats::downstream(&grants, "nats.internal", 4222, true);
+    let mut up = Nats::upstream(&grants, "nats");
+    let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest).await.unwrap();
     assert_eq!(rest, Some(vec![0x16, 0x03, 0x01]));
     assert_eq!(guest, info);
@@ -422,15 +417,15 @@ mod tests {
 
   #[tokio::test]
   async fn cleartext_upstream_forwards_info_when_tls_is_required() {
-    let grants = nats_grants(
+    let grants = nats_scope(
       "nats://agent:arkham_fake_nats_pass@nats.internal:4222",    // betterleaks:allow
       "nats://agent:real-nats-pass-is-longer@nats.upstream:4222", // betterleaks:allow
     );
     let info = b"INFO {\"server_id\":\"N1\",\"tls_required\":true,\"tls_available\":true,\"tls_verify\":false}\r\nCONNECT {\"x\":1}\r\n";
     let mut server = Cursor::new(info.to_vec());
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats.internal", 4222);
-    let mut down = Nats::downstream(&grants, "nats.internal", 4222, true);
+    let mut up = Nats::upstream(&grants, "nats");
+    let mut down = Nats::downstream(&grants, "nats", true);
     let line = &info[..info.len() - b"CONNECT {\"x\":1}\r\n".len()];
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest)
       .await
@@ -441,15 +436,15 @@ mod tests {
 
   #[tokio::test]
   async fn cleartext_upstream_forwards_info_when_tls_is_not_required() {
-    let grants = nats_grants(
+    let grants = nats_scope(
       "nats://agent:arkham_fake_nats_pass@nats.internal:4222",    // betterleaks:allow
       "nats://agent:real-nats-pass-is-longer@nats.upstream:4222", // betterleaks:allow
     );
     let info = b"INFO {\"server_id\":\"N1\",\"tls_required\":false,\"tls_available\":true,\"tls_verify\":true}\r\n";
     let mut server = Cursor::new(info.to_vec());
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats.internal", 4222);
-    let mut down = Nats::downstream(&grants, "nats.internal", 4222, true);
+    let mut up = Nats::upstream(&grants, "nats");
+    let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest).await.unwrap();
     assert_eq!(rest, Some(Vec::new()));
     assert_eq!(guest, info);
@@ -513,14 +508,14 @@ mod tests {
   }
 
   async fn forward_info(parts: &[&[u8]]) -> (Vec<u8>, Option<Vec<u8>>) {
-    let grants = nats_grants(
+    let grants = nats_scope(
       "nats://agent:arkham_fake_nats_pass@nats.internal:4222",    // betterleaks:allow
       "nats://agent:real-nats-pass-is-longer@nats.upstream:4222", // betterleaks:allow
     );
     let mut server = SliceReads { parts, index: 0 };
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats.internal", 4222);
-    let mut down = Nats::downstream(&grants, "nats.internal", 4222, true);
+    let mut up = Nats::upstream(&grants, "nats");
+    let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest)
       .await
       .expect("info forwarded");
@@ -531,7 +526,7 @@ mod tests {
   /// and a nested object that contain the key do not close the session.
   #[tokio::test]
   async fn cleartext_info_split_without_tls_required_is_forwarded() {
-    let grants = nats_grants(
+    let grants = nats_scope(
       "nats://agent:arkham_fake_nats_pass@nats.internal:4222",    // betterleaks:allow
       "nats://agent:real-nats-pass-is-longer@nats.upstream:4222", // betterleaks:allow
     );
@@ -540,8 +535,8 @@ mod tests {
     let parts = [first, second];
     let mut server = SliceReads { parts: &parts, index: 0 };
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats.internal", 4222);
-    let mut down = Nats::downstream(&grants, "nats.internal", 4222, true);
+    let mut up = Nats::upstream(&grants, "nats");
+    let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest).await.unwrap();
     assert_eq!(rest, Some(b"EXTRA".to_vec()));
     assert_eq!(guest, &line[..line.len() - b"EXTRA".len()]);
@@ -561,15 +556,15 @@ mod tests {
   async fn server_info_arms_a_ready_nonce_before_connect() {
     let (fake_raw, fake) = mint_user();
     let (real_raw, real) = mint_user();
-    let grants = nats_grants(
+    let grants = nats_scope(
       &format!("nats://nkey:{fake_raw}@nats.internal:4222"),
       &format!("tls://nkey:{real_raw}@nats.upstream:4222"),
     );
     let info = b"INFO {\"nonce\":\"N0NCE\",\"server_id\":\"N1\"}\r\n";
     let mut server = Cursor::new(info.to_vec());
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats.internal", 4222);
-    let mut down = Nats::downstream(&grants, "nats.internal", 4222, true);
+    let mut up = Nats::upstream(&grants, "nats");
+    let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest).await.unwrap();
     assert_eq!(rest, Some(Vec::new()));
     assert_eq!(guest, info);
@@ -593,7 +588,7 @@ mod tests {
   async fn a_second_info_does_not_replace_an_absent_nonce() {
     let (fake_raw, fake) = mint_user();
     let (real_raw, real) = mint_user();
-    let grants = nats_grants(
+    let grants = nats_scope(
       &format!("nats://nkey:{fake_raw}@nats.internal:4222"),
       &format!("tls://nkey:{real_raw}@nats.upstream:4222"),
     );
@@ -602,8 +597,8 @@ mod tests {
     let parts = [first, second];
     let mut server = SliceReads { parts: &parts, index: 0 };
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats.internal", 4222);
-    let mut down = Nats::downstream(&grants, "nats.internal", 4222, true);
+    let mut up = Nats::upstream(&grants, "nats");
+    let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest).await.unwrap();
     assert_eq!(rest, Some(Vec::new()));
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest).await.unwrap();
@@ -624,7 +619,7 @@ mod tests {
   async fn info_arms_a_nonce_when_the_object_finishes() {
     let (fake_raw, fake) = mint_user();
     let (real_raw, real) = mint_user();
-    let grants = nats_grants(
+    let grants = nats_scope(
       &format!("nats://nkey:{fake_raw}@nats.internal:4222"),
       &format!("tls://nkey:{real_raw}@nats.upstream:4222"),
     );
@@ -637,8 +632,8 @@ mod tests {
     for (wire, armed) in cases {
       let mut server = Cursor::new(wire.to_vec());
       let mut guest = Vec::new();
-      let mut up = Nats::upstream(&grants, "nats.internal", 4222);
-      let mut down = Nats::downstream(&grants, "nats.internal", 4222, true);
+      let mut up = Nats::upstream(&grants, "nats");
+      let mut down = Nats::downstream(&grants, "nats", true);
       let opened = server_info(&mut server, &mut up, &mut down, &mut guest).await.expect("info read");
       if wire.is_empty() {
         assert_eq!(opened, None);

@@ -5,6 +5,5 @@ mod fixture;
 mod handoff;
 mod http;
 mod https;
-mod nats;
 mod plugin;
 mod tcp;

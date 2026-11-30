@@ -21,7 +21,7 @@ pub enum Error {
   Ssh(#[from] arkham_tool_ssh::Error),
   /// NATS adaptation failed.
   #[error(transparent)]
-  Nats(#[from] arkham_tool_nats::Error),
+  Nats(#[from] arkham_nats::Error),
   /// Kubernetes adaptation failed.
   #[error(transparent)]
   Kube(#[from] arkham_tool_kube::Error),

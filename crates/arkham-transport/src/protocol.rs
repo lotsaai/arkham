@@ -57,6 +57,20 @@ pub trait Protocol: Send + Sync {
   ///
   /// Returns an error when the rule breaks this crate's connection-string law.
   fn route(&self, rule: &ConnectionRule) -> Result<Box<dyn Route>, RuleError>;
+
+  /// Parse every rule this crate claims, in rule order, into one route per
+  /// rule. The default parses each rule alone; a crate whose rules share
+  /// an endpoint overrides it so each route knows the others.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first rule this crate rejects, with why.
+  fn routes<'r>(&self, rules: &[&'r ConnectionRule]) -> Result<Vec<Box<dyn Route>>, (&'r ConnectionRule, RuleError)> {
+    rules
+      .iter()
+      .map(|rule| self.route(rule).map_err(|source| (*rule, source)))
+      .collect()
+  }
 }
 
 /// One rule's config, served by the protocol crate that parsed it.

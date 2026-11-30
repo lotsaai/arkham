@@ -16,7 +16,7 @@ use validator::{Validate, ValidationError};
 
 use crate::cli::Cli;
 use crate::error::Error;
-use crate::grants::{EndpointScope, GuestTlsMode, HostPat, NatsUriScheme, Scheme};
+use crate::grants::{EndpointScope, GuestTlsMode, HostPat};
 use crate::plugins::{PluginCfg, PluginDirection};
 use crate::registry::{FlowKind, OAuthFlow, validate_flow};
 use code_workspace::{Workspace, resolve_root};
@@ -258,7 +258,7 @@ pub struct RuleCfg {
   /// connection string resolves from the secret source into `real`.
   #[serde(default, skip_serializing)]
   pub value: Option<SecretString>,
-  /// Database and NATS connection-string rules: the real connection string.
+  /// Connection-string rules: the real connection string.
   /// Fnox fills it when the key is present. A generated grant fragment may
   /// also state it. That stated value is used only when [`Self::generated`]
   /// is true and fnox has no value. A hand-written rule's stated real is ignored.
@@ -299,14 +299,6 @@ pub struct RuleCfg {
 }
 
 impl RuleCfg {
-  /// The protocol a connection-string rule's `value` states, from its URL
-  /// scheme; endpoint rules carry bare tokens and state none.
-  #[must_use]
-  pub fn value_scheme(&self) -> Option<Scheme> {
-    let value = self.value.as_ref()?.expose_secret();
-    NatsUriScheme::of(value).is_some().then_some(Scheme::Nats)
-  }
-
   /// The scheme a connection-string `value` states when a protocol crate
   /// claims it. `claimed` lists the schemes of the protocol crates the
   /// binary serves.
@@ -323,7 +315,7 @@ impl RuleCfg {
   /// resolves into [`Self::real`].
   #[must_use]
   pub fn is_connection_string(&self, claimed: &[&'static str]) -> bool {
-    self.value_scheme().is_some() || self.claimed_scheme(claimed).is_some()
+    self.claimed_scheme(claimed).is_some()
   }
 
   /// An ssh rule's allow entries are all `ssh://` and its secret is key

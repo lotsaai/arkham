@@ -4,7 +4,6 @@ use crate::config::{AppConfig, ProxyCfg, RuleCfg, fake_for};
 use crate::error::Error;
 use crate::plugins::{ResolvedPlugin, resolve_plugins};
 
-use super::nats::NatsScope;
 use super::scope::{Credential, EndpointScope, GuestTlsMode, HostPat, Scheme, SshScope, connection_entry};
 
 /// One secret and the endpoints it may be presented at. A rule is one kind,
@@ -22,14 +21,6 @@ pub enum Grant {
     /// `OAuth2` token-issuer flow, when this grant's rule declares one.
     oauth2: Option<crate::registry::OAuthFlow>,
   },
-  /// One NATS connection-string mapping: fake string to real, 1:1. The real
-  /// string's spelling states whether the upstream leg is TLS.
-  Nats {
-    /// The wire value this grant swaps: password, token, public key, or user JWT.
-    credential: Credential,
-    /// The one scope this rule maps, carrying both legs' facts.
-    scope: Box<NatsScope>,
-  },
   /// One SSH identity mapping: the guest presents the decoy key, arkham
   /// presents the real key upstream. No wire substitution, so no credential.
   Ssh {
@@ -44,7 +35,7 @@ impl Grant {
   #[must_use]
   pub fn credential(&self) -> Option<&Credential> {
     match self {
-      Grant::Token { credential, .. } | Grant::Nats { credential, .. } => Some(credential),
+      Grant::Token { credential, .. } => Some(credential),
       Grant::Ssh { .. } => None,
     }
   }
@@ -54,7 +45,6 @@ impl Grant {
   pub fn matches(&self, scheme: Scheme, host: &str, port: u16) -> bool {
     match self {
       Grant::Token { allow, .. } => allow.iter().any(|entry| endpoint_match(entry, scheme, host, port)),
-      Grant::Nats { scope, .. } => NatsScope::matches(scope, scheme, host, port),
       Grant::Ssh { allow } => allow.iter().any(|entry| ssh_match(entry, scheme, host, port)),
     }
   }
@@ -70,13 +60,6 @@ impl Grant {
     allow
       .iter()
       .find(|entry| entry.scheme == scheme && entry.port == port && host.is_none_or(|host| entry.host.matches(host)))
-  }
-
-  /// NATS scope covering this downstream destination.
-  #[must_use]
-  pub fn nats(&self, host: Option<&str>, port: u16) -> Option<&NatsScope> {
-    let Grant::Nats { scope, .. } = self else { return None };
-    downstream_covers(&scope.downstream.host, scope.downstream.port, host, port).then(|| scope.as_ref())
   }
 
   /// The ssh scope whose port and host cover a destination, `host` optional
@@ -137,24 +120,6 @@ pub fn apply_guest_tls(rule: &RuleCfg) -> Result<GuestTlsMode, TlsRow> {
     mode = tls.guest_tls_mode;
   }
   Ok(mode)
-}
-
-/// Map a [`TlsRow`] onto the protocol's identity and trust errors.
-pub(crate) fn map_tls_row(label: &str, row: TlsRow, identity: Error, trust: Error) -> Error {
-  match row {
-    TlsRow::Mismatch { key, env } => Error::TlsEnvMismatch {
-      label: label.to_string(),
-      key,
-      env,
-    },
-    TlsRow::Identity => identity,
-    TlsRow::Trust => trust,
-  }
-}
-
-/// The fake connection string a rule states, or empty when it states none.
-pub(crate) fn stated_fake(rule: &RuleCfg) -> String {
-  rule.value.as_ref().map_or_default(|value| value.expose_secret().to_string())
 }
 
 fn endpoint_match(entry: &EndpointScope, scheme: Scheme, host: &str, port: u16) -> bool {
@@ -266,11 +231,6 @@ struct GrantCollector<'a> {
 impl GrantCollector<'_> {
   /// Fold one rule into the set, dispatching on the rule's kind.
   fn collect(&mut self, label: &str, rule: &RuleCfg) -> Result<(), Error> {
-    // A rule whose stated value is a connection string names its protocol;
-    // the vertical owns the rest of that rule's law.
-    if let Some(scheme) = rule.value_scheme() {
-      return self.connection_string(label, rule, scheme);
-    }
     if let Some(scheme) = rule.claimed_scheme(self.claimed) {
       return self.claimed_connection(label, rule, scheme);
     }
@@ -307,51 +267,6 @@ impl GrantCollector<'_> {
       return Err(Error::ConnectionStringValueMissing { label: label.to_string() });
     };
     Ok(Some((fake, real)))
-  }
-
-  /// Connection-string rule: the rule states the fake string in `value`;
-  /// the real one resolved from the secret source into `real`. The protocol
-  /// vertical assembles the grant.
-  fn connection_string(&mut self, label: &str, rule: &RuleCfg, scheme: Scheme) -> Result<(), Error> {
-    let Some((_, real)) = Self::connection_strings(label, rule)? else {
-      return Ok(());
-    };
-    let grant = match scheme {
-      Scheme::Nats => super::nats::grant(label, rule, real.expose_secret()),
-      _ => {
-        return Err(Error::ConnectionStringScheme {
-          label: label.to_string(),
-          scheme,
-        });
-      }
-    }?;
-    if let Grant::Nats { scope, .. } = &grant {
-      for existing in &self.grants {
-        let Grant::Nats {
-          credential,
-          scope: previous,
-        } = existing
-        else {
-          continue;
-        };
-        if previous.downstream != scope.downstream {
-          continue;
-        }
-        if previous.upstream != scope.upstream
-          || !previous.upstream_tls.same_dial(&scope.upstream_tls)
-          || previous.guest_tls != scope.guest_tls
-        {
-          return Err(Error::NatsSharedEndpoint {
-            previous: credential.label.clone(),
-            label: label.to_string(),
-            host: scope.downstream.host.clone(),
-            port: scope.downstream.port,
-          });
-        }
-      }
-    }
-    self.grants.push(grant);
-    Ok(())
   }
 
   /// Connection-string rule whose scheme a protocol crate claims: it passes

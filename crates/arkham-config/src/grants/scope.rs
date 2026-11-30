@@ -5,8 +5,6 @@ use secrecy::SecretString;
 use strum::EnumIter;
 use url::{Host, Url};
 
-use super::nats::NATS_DEFAULT_PORT;
-
 /// Host pattern: exact, `*.`-wildcard (subdomains only), or any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostPat {
@@ -71,9 +69,6 @@ pub enum Scheme {
   /// SSH. The proxy terminates the protocol on both legs; port defaults
   /// to 22 the way ssh itself defaults it.
   Ssh,
-  /// NATS, spelled `nats://` or `tls://` in a connection string. The real
-  /// string's spelling states the upstream TLS. Port defaults to 4222.
-  Nats,
 }
 
 impl Scheme {
@@ -85,7 +80,6 @@ impl Scheme {
       Self::Https => "https",
       Self::Tcp => "tcp",
       Self::Ssh => "ssh",
-      Self::Nats => "nats",
     }
   }
 
@@ -202,9 +196,6 @@ impl FromStr for EndpointScope {
       "https" => Scheme::Https,
       "tcp" => Scheme::Tcp,
       "ssh" => Scheme::Ssh,
-      "nats" | "tls" => {
-        return Err(connection_entry(entry));
-      }
       other => return Err(format!("unknown scheme `{other}`")),
     };
     if url.password().is_some() {
@@ -236,7 +227,6 @@ impl FromStr for EndpointScope {
       (None, Scheme::Https) => 443,
       (None, Scheme::Tcp) => return Err("tcp grant requires an explicit port".to_string()),
       (None, Scheme::Ssh) => 22,
-      (None, Scheme::Nats) => NATS_DEFAULT_PORT,
     };
     reject_endpoint_query(entry, &url)?;
     Ok(EndpointScope {

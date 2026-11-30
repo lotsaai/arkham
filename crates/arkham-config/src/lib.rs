@@ -22,9 +22,8 @@ pub use config::{
 pub use confine::{FsPolicy, WriteProfile, choose_runner, fs_policy, is_fnox_config_name, is_fnox_config_path, require_loopback_listen};
 pub use error::Error;
 pub use grants::{
-  ConnectionRule, Credential, EndpointScope, FieldPresence, Grant, GuestTlsMode, HostPat, NatsAuth, NatsField, NatsPlain, NatsScope,
-  NatsSeed, NatsTlsOrder, NatsTrust, NatsUpstream, ResolvedConfig, RootCert, Scheme, SshScope, TlsRow, apply_guest_tls, check_user_jwt,
-  decoy_for_rule, downstream_covers, resolve, uri_match,
+  ConnectionRule, Credential, EndpointScope, Grant, GuestTlsMode, HostPat, ResolvedConfig, RootCert, Scheme, SshScope, TlsRow,
+  apply_guest_tls, decoy_for_rule, downstream_covers, resolve, uri_match,
 };
 pub use import::{flow_from_oidc, flows_from_openapi, to_toml_fragment};
 pub use plugins::{PluginCfg, PluginDirection, ResolvedPlugin, resolve_plugins};

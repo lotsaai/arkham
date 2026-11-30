@@ -6,16 +6,16 @@
 //! that runner, draw each case with `Strategy::new_tree`, and await the case
 //! on the `#[tokio::test]` runtime.
 
-use arkham_config::{Grant, NatsSeed};
 use base64::Engine as _;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
 use secrecy::SecretString;
 
-use crate::transports::nats::fixtures::{mint_user, nats_grants};
-use crate::transports::nats::machine::{self, MAX_COMMAND as NATS_MAX_COMMAND, Nats};
-use crate::transports::nats::transport::server_info;
+use crate::config::{NatsScope, NatsSeed};
+use crate::fixture::{mint_user, nats_scope};
+use crate::machine::{self, MAX_COMMAND as NATS_MAX_COMMAND, Nats};
+use crate::transport::server_info;
 use arkham_test_support::{CutPend, feed_parts};
 
 fn count_bytes(hay: &[u8], needle: &[u8]) -> usize {
@@ -45,14 +45,14 @@ enum NatsLeg {
 }
 
 fn nats_leg(leg: NatsLeg) -> Nats {
-  let grants = nats_grants(
+  let grants = nats_scope(
     &format!("nats://agent:{NATS_FAKE}@{NATS_HOST}:{NATS_PORT}"),
     &format!("tls://agent:{NATS_REAL}@nats.upstream:{NATS_PORT}"),
   );
   match leg {
-    NatsLeg::DownSwap => Nats::downstream(&grants, NATS_HOST, NATS_PORT, true),
-    NatsLeg::DownClear => Nats::downstream(&grants, NATS_HOST, NATS_PORT, false),
-    NatsLeg::Up => Nats::upstream(&grants, NATS_HOST, NATS_PORT),
+    NatsLeg::DownSwap => Nats::downstream(&grants, "nats", true),
+    NatsLeg::DownClear => Nats::downstream(&grants, "nats", false),
+    NatsLeg::Up => Nats::upstream(&grants, "nats"),
   }
 }
 
@@ -533,9 +533,9 @@ fn info_line(nonce: &str) -> Vec<u8> {
   format!("INFO {{\"nonce\":{}}}\r\n", json_quote(nonce)).into_bytes()
 }
 
-async fn arm_nonce(grants: &[Grant], nonce: &str) -> Result<Nats, TestCaseError> {
-  let mut up = Nats::upstream(grants, NATS_HOST, NATS_PORT);
-  let mut down = Nats::downstream(grants, NATS_HOST, NATS_PORT, true);
+async fn arm_nonce(grants: &NatsScope, nonce: &str) -> Result<Nats, TestCaseError> {
+  let mut up = Nats::upstream(grants, "nats");
+  let mut down = Nats::downstream(grants, "nats", true);
   let info = info_line(nonce);
   let (out, _, closed) = feed_parts(&mut up, &info, &[]).await;
   prop_assert!(!closed && out == info, "opening INFO");
@@ -543,9 +543,9 @@ async fn arm_nonce(grants: &[Grant], nonce: &str) -> Result<Nats, TestCaseError>
   Ok(down)
 }
 
-async fn arm_absent(grants: &[Grant]) -> Nats {
-  let mut up = Nats::upstream(grants, NATS_HOST, NATS_PORT);
-  let mut down = Nats::downstream(grants, NATS_HOST, NATS_PORT, true);
+async fn arm_absent(grants: &NatsScope) -> Nats {
+  let mut up = Nats::upstream(grants, "nats");
+  let mut down = Nats::downstream(grants, "nats", true);
   let info = b"INFO {\"server_id\":\"N1\"}\r\n";
   let (out, _, closed) = feed_parts(&mut up, info, &[]).await;
   assert!(!closed && out == info, "opening INFO without a nonce");
@@ -596,12 +596,12 @@ async fn prop_nats_signed_connect_is_split_stable() {
       let fake_jwt = prop_user_jwt(&fake.public);
       let real_jwt = prop_user_jwt(&real.public);
       let grants = if jwt_kind {
-        nats_grants(
+        nats_scope(
           &format!("nats://creds:{}:{fake_jwt}@{NATS_HOST}:{NATS_PORT}", fake.raw),
           &format!("tls://creds:{}:{real_jwt}@nats.upstream:{NATS_PORT}", real.raw),
         )
       } else {
-        nats_grants(
+        nats_scope(
           &format!("nats://nkey:{}@{NATS_HOST}:{NATS_PORT}", fake.raw),
           &format!("tls://nkey:{}@nats.upstream:{NATS_PORT}", real.raw),
         )
@@ -700,12 +700,12 @@ async fn prop_nats_tampered_signed_connect_is_forwarded() {
       let real_jwt = prop_user_jwt(&real.public);
       let nkey_rule = matches!(tamper, SignedTamper::JwtOnNkey) || !jwt_kind;
       let grants = if nkey_rule {
-        nats_grants(
+        nats_scope(
           &format!("nats://nkey:{}@{NATS_HOST}:{NATS_PORT}", fake.raw),
           &format!("tls://nkey:{}@nats.upstream:{NATS_PORT}", real.raw),
         )
       } else {
-        nats_grants(
+        nats_scope(
           &format!("nats://creds:{}:{fake_jwt}@{NATS_HOST}:{NATS_PORT}", fake.raw),
           &format!("tls://creds:{}:{real_jwt}@nats.upstream:{NATS_PORT}", real.raw),
         )
@@ -745,14 +745,14 @@ async fn prop_nats_tampered_signed_connect_is_forwarded() {
         prop_assert!(line.len() > NATS_MAX_COMMAND);
       }
       let mut down = match tamper {
-        SignedTamper::Pending => Nats::downstream(&grants, NATS_HOST, NATS_PORT, true),
+        SignedTamper::Pending => Nats::downstream(&grants, "nats", true),
         SignedTamper::Absent => arm_absent(&grants).await,
         _ => arm_nonce(&grants, &nonce).await?,
       };
       let (out, hits, closed) = feed_parts(&mut down, &line, &nats_cuts(&cuts, &line)).await;
       let (once, once_hits, once_closed) = feed_parts(
         &mut match tamper {
-          SignedTamper::Pending => Nats::downstream(&grants, NATS_HOST, NATS_PORT, true),
+          SignedTamper::Pending => Nats::downstream(&grants, "nats", true),
           SignedTamper::Absent => arm_absent(&grants).await,
           _ => arm_nonce(&grants, &nonce).await?,
         },
@@ -783,11 +783,11 @@ async fn prop_nats_guest_output_hides_signed_material() {
   let real_jwt = prop_user_jwt(&real.public);
   let fake_public = fake.public.clone();
   let real_public = real.public.clone();
-  let nkey = nats_grants(
+  let nkey = nats_scope(
     &format!("nats://nkey:{fake_raw}@{NATS_HOST}:{NATS_PORT}"),
     &format!("tls://nkey:{real_raw}@nats.upstream:{NATS_PORT}"),
   );
-  let jwt = nats_grants(
+  let jwt = nats_scope(
     &format!("nats://creds:{fake_raw}:{fake_jwt}@{NATS_HOST}:{NATS_PORT}"),
     &format!("tls://creds:{real_raw}:{real_jwt}@nats.upstream:{NATS_PORT}"),
   );
@@ -822,8 +822,8 @@ async fn prop_nats_guest_output_hides_signed_material() {
         } else {
           format!("-ERR '{pre}{secret}{post}'\r\n").into_bytes()
         };
-        let mut once_up = Nats::upstream(&grants, NATS_HOST, NATS_PORT);
-        let mut split_up = Nats::upstream(&grants, NATS_HOST, NATS_PORT);
+        let mut once_up = Nats::upstream(&grants, "nats");
+        let mut split_up = Nats::upstream(&grants, "nats");
         let once = feed_parts(&mut once_up, &frame, &[]).await;
         let split = feed_parts(&mut split_up, &frame, &nats_cuts(&cuts, &frame)).await;
         for run in [&once, &split] {
