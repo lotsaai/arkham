@@ -80,7 +80,7 @@ A rule whose `value` states a `redis://` or `rediss://` connection string is a R
 
 `redis://` is cleartext. `rediss://` is TLS. The scheme states the transport; a `sslmode` or `sslnegotiation` query is rejected. The default port is `6379`. A real `redis://` or `rediss://` string may carry `sslrootcert` (a PEM path, or `system` for the platform store) and `sslcert`/`sslkey` together (the upstream client certificate). Arkham reads that query and removes it before dialing. The guest leg's mode is `[rules.<label>.tls."<env>"]`, keyed by the rule's env name: `guest_tls_mode` is `tls` (default) or `mtls`. `mtls` on a `redis://` fake loads. AUTH is rewritten on cleartext the same way as on TLS.
 
-The wire machine swaps the fake password for the real one on `AUTH` and `HELLO`. When the two strings name different users, the user swaps too.
+`AUTH` and `HELLO` carry the real password upstream. When the two strings name different users, the user swaps too.
 
 ```toml
 [rules.cache]
@@ -106,9 +106,7 @@ A rule whose `value` states an `smtp://` or `smtps://` connection string is an S
 
 `guest_tls_mode = mtls` on an `smtp://` fake loads, including when the real string is `smtps://`. AUTH is rewritten on that session, including `AUTH` before `STARTTLS`. When the guest upgrades, `mtls` still demands a client certificate.
 
-`DATA` passes bytes until the terminating dot, and `BDAT n` passes the next `n` octets. Neither payload is buffered. Upstream replies redact an equal-length password and leave the username as the server wrote it. A `334` challenge is not rewritten.
-
-The wire machine rewrites `AUTH PLAIN` (inline or after `334`), `AUTH LOGIN` (two-step, or with the username inline), `AUTH XOAUTH2`, and `AUTH OAUTHBEARER`. `AUTH CRAM-MD5` and `AUTH DIGEST-MD5` are relayed unchanged. The guest leg's mode is `[rules.<label>.tls."<env>"]`, keyed by the rule's env name.
+`AUTH PLAIN`, `AUTH LOGIN`, `AUTH XOAUTH2`, and `AUTH OAUTHBEARER` carry the real credential upstream. `AUTH CRAM-MD5` and `AUTH DIGEST-MD5` pass through unchanged, and mail bodies are never rewritten. The guest leg's mode is `[rules.<label>.tls."<env>"]`, keyed by the rule's env name.
 
 ```toml
 [rules.smtp]
@@ -130,7 +128,7 @@ A rule whose `value` states an `ldap://` or `ldaps://` connection string is an L
 
 `ldap://` is cleartext and may upgrade with StartTLS. `ldaps://` is TLS from the first byte. The scheme states the transport. A `sslmode` or `sslnegotiation` query is rejected. The default port is `389` for `ldap://` and `636` for `ldaps://`. Both schemes may carry `sslrootcert` (a PEM path, or `system` for the platform store) and `sslcert`/`sslkey` together. `ldaps://` uses that material on connect. `ldap://` uses it after StartTLS, because the cleartext leg becomes TLS. Arkham reads the query off the real string and does not send it to the directory. The guest leg's mode is `[rules.<label>.tls."<env>"]`, keyed by the rule's env name: `guest_tls_mode` is `tls` (default) or `mtls`. `mtls` on an `ldap://` fake loads, including when the real string is `ldaps://`. A bind is rewritten on cleartext the same way as after StartTLS and on `ldaps://`. When the guest upgrades, `mtls` still demands a client certificate.
 
-The wire machine swaps the fake simple-bind password for the real one and reframes the BER message, so the two passwords need not be the same length. When the bind DN equals the fake string's DN and the real string names a different DN, the DN swaps too. A bind whose password is not the decoy is forwarded byte-identical. SASL binds are forwarded unchanged.
+A simple bind whose password is the decoy carries the real password upstream, and the real DN when the strings name different DNs. Other binds, including SASL binds, pass through unchanged.
 
 ```toml
 [rules.directory]
@@ -152,7 +150,7 @@ A rule whose `value` states a `nats://` or `tls://` connection string is a NATS 
 
 The fake string takes no query; its spelling does not matter, because the guest picks its own TLS after the server's INFO line. The real string states how arkham reaches the server. `nats://` is cleartext: the leg never upgrades, and CONNECT swaps the real credential the same way as on TLS. `tls_required` on that INFO line does not close the session. `tls://` reads the server's cleartext INFO line and upgrades the upstream leg before CONNECT. With `handshake_first=true`, both legs do TLS before any protocol byte. A real `tls://` string may carry `sslrootcert` (a PEM path, or `system` for the platform store) and `sslcert`/`sslkey` together. Arkham reads the query off the real string and does not send it to the server. The guest leg's mode is `[rules.<label>.tls."<env>"]`, keyed by the rule's env name: `guest_tls_mode` is `tls` (default) or `mtls`. That table rejects `root_cert`, `client_cert`, and `client_key`, because upstream trust and identity belong on the real string.
 
-The wire machine swaps a user/password or token CONNECT when every mapped field holds the decoy, and re-encodes that CONNECT as compact JSON. Those kinds ignore the INFO nonce. Unmapped `nkey`, `jwt`, and `sig` fields are copied through that re-encode. An nkey CONNECT is swapped only after the first INFO line has been read and it carried a nonce, `nkey` equals the decoy public key, `jwt` is absent, and `sig` verifies under the decoy public key over the nonce bytes. The rewritten line sets `nkey` to the real public key and `sig` to the raw URL base64 signature of the nonce under the real seed. A user-JWT CONNECT uses the same nonce and signature check against the decoy JWT. `nkey` may be absent. When `nkey` is present it must equal the decoy public key, and the rewritten line sets it to the real public key along with the real JWT and the new `sig`. That is the CONNECT `credsAuthenticator` sends. A foreign `nkey`, a bad signature, a missing nonce, or a line longer than 16 KiB is forwarded byte-identical. PUB and HPUB payloads stream untouched. Server lines such as INFO and `-ERR` redact the real password, token, public key, or user JWT back to the decoy. MSG and HMSG payloads are never rewritten. A payload that carries the real public key or the real JWT closes the connection. A payload that carries the seed is left as it is.
+A CONNECT whose credential fields hold the decoy carries the real user and password, token, nkey, or user JWT upstream. Nkey and user-JWT CONNECTs also need the server's nonce, signed under the decoy. Any other CONNECT passes through unchanged. Messages are never rewritten. Server lines show the decoy instead of the real credential.
 
 ```toml
 [rules.bus]
@@ -168,7 +166,7 @@ A rule whose `value` states an `amqp://` or `amqps://` connection string is an A
 
 `amqp://` is cleartext. `amqps://` is TLS from the first byte. There is no in-band upgrade: a 1.0 client that asks for TLS inside the stream (protocol id 2) is forwarded without a swap. The scheme states the transport. A `sslmode`, `ssl`, or `sslnegotiation` query is rejected, and so is any other unknown query key. The default port is `5672` for `amqp://` and `5671` for `amqps://`. Only `amqps://` may carry `sslrootcert` (a PEM path, or `system` for the platform store) and `sslcert`/`sslkey` together. Arkham reads the query off the real string and does not send it to the broker. The guest leg's mode is `[rules.<label>.tls."<env>"]`, keyed by the rule's env name: `guest_tls_mode` is `tls` (default) or `mtls`. `mtls` on an `amqp://` fake loads.
 
-The PLAIN response is rewritten on cleartext the same way as on `amqps://`. The fake string's scheme does not decide the swap. The wire machine reads the 0-9-1 `connection.start-ok` and the 1.0 `sasl-init` (or the `sasl-response` that carries the initial response). When the mechanism is `PLAIN` and the password is the decoy, it writes the real string's user and password, keeps the client's authorization identity, and re-encodes the frame, so the two passwords need not be the same length. A `PLAIN` response whose password is not the decoy is forwarded byte-identical. `AMQPLAIN`, `EXTERNAL`, `ANONYMOUS`, and `RABBIT-CR-DEMO` are forwarded unchanged. Server close and error texts (0-9-1 `connection.close` and `channel.close`, 1.0 `close`, `end`, and `detach`) that carry the real password reach the client with the decoy instead. The real password anywhere else in server bytes closes the connection. Content and transfer frames are not buffered.
+The PLAIN response is rewritten on cleartext the same way as on `amqps://`: a `PLAIN` login whose password is the decoy carries the real user and password upstream. Other mechanisms pass through unchanged. Server close and error texts show the decoy instead of the real password.
 
 ```toml
 [rules.broker]

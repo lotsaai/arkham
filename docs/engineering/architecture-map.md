@@ -138,7 +138,7 @@ flowchart TD
 
 ### 2f. Fakes, OAuth, mint
 
-- `fake_for(seed, pattern)` in `config.rs`: SHA-256 of the seed through a template, default `{hex:32}`. Wrappers: `Registry::decoy`, `decoy_for_rule`, `ContextIdentity::secret` (`context.rs`), `MintStore::mint`.
+- `fake_for(seed, pattern)` in `config.rs`: SHA-256 of the seed through a template, default `{hex:32}`. Wrappers: `Registry::decoy`, `decoy_for_rule`, `MintStore::mint`. Named contexts (kube, talos, nats) take their label from `arkham_tool_config::context_label`.
 - `OAuthFlow` (`registry.rs`) rides on `Grant::Token.oauth2`; `flow_from_oidc` and `flows_from_openapi` in `import.rs` import flows.
 - `mint_plan_for` and `mint_and_redact` (`transport/engine/scan.rs`) mint decoys for token responses through `MintStore` (`transport/mint.rs`). Only the HTTP h1 and h2 machines use it.
 - `MintBucket` (`transport/mint.rs`, `ProxyState.mint`, `Conn.mint`) is the leaf-issuance burst guard (20 per 10 s), not OAuth.

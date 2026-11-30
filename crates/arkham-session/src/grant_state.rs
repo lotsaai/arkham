@@ -137,7 +137,7 @@ mod tests {
 
   #[tokio::test]
   async fn state_writes_and_stale_ones_prune() {
-    use arkham_tool_config::{ContextRef, identities};
+    use arkham_tool_config::context_label;
     use arkham_tool_kube::USER_TAG;
     let source = Path::new("/home/ivan/.kube/k3s.yaml");
     let doc = crate::test_support::KUBE_DOC
@@ -151,14 +151,7 @@ mod tests {
       );
     let ca = CertAuthority::generate().unwrap();
     let adapted = arkham_tool_kube::adapt(source, doc.as_bytes(), &ca).await.unwrap().unwrap();
-    let label = identities(&[ContextRef {
-      source,
-      tag: USER_TAG,
-      name: "admin",
-    }])
-    .unwrap()
-    .remove(0)
-    .label;
+    let label = context_label(source, USER_TAG, "admin").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let grants = dir.path().join("grants");
     write_state(&grants, &[adapted]).unwrap();

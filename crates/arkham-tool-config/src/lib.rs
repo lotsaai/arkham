@@ -1,16 +1,11 @@
 //! Shared types and helpers for tool configuration adaptation.
 
-mod context;
-
-pub use context::{
-  AmbiguousContexts, ContextCollision, ContextIdentity, ContextRef, NameFault, PathFault, Presented, identities, require_distinct,
-};
-
 use arkham_config::GuestTlsMode;
 use arkham_config::{HostSshCfg, HostTlsCfg, IfMissing, RewriteFormat};
 use arkham_paths::slug;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -54,37 +49,6 @@ pub enum Error {
   /// A byte rewrite position is outside its input.
   #[error("file rewrite position is outside the input")]
   RewriteBounds,
-  /// A source path cannot identify a context.
-  #[error("source path `{}` {fault}", path.display())]
-  ContextPathInvalid {
-    /// Path the adapter passed.
-    path: PathBuf,
-    /// Why the path was rejected.
-    #[source]
-    fault: PathFault,
-  },
-  /// A context name cannot become a label.
-  #[error("context `{name}` in `{}` on {tag} {fault}", path.display())]
-  ContextNameInvalid {
-    /// Path the adapter passed.
-    path: PathBuf,
-    /// Adapter tag of the context.
-    tag: &'static str,
-    /// Original name.
-    name: String,
-    /// Why the name was rejected.
-    #[source]
-    fault: NameFault,
-  },
-  /// Two different contexts share a label.
-  #[error(transparent)]
-  ContextCollision(Box<ContextCollision>),
-  /// Two contexts present the same host, port, and decoy bytes.
-  #[error(transparent)]
-  AmbiguousContexts(Box<AmbiguousContexts>),
-  /// A presented destination host is empty after trimming.
-  #[error("wire host is empty")]
-  WireHostEmpty,
 }
 
 /// Result of tool configuration adaptation.
@@ -96,14 +60,7 @@ impl Error {
   pub fn registration_summary(&self) -> &'static str {
     match self {
       Self::SerializeFragment { .. } | Self::SerializeDecoy { .. } => "session files could not be prepared",
-      Self::RewriteInvalid { .. }
-      | Self::SourceInvalid { .. }
-      | Self::RewriteBounds
-      | Self::ContextPathInvalid { .. }
-      | Self::ContextNameInvalid { .. }
-      | Self::ContextCollision(_)
-      | Self::AmbiguousContexts(_)
-      | Self::WireHostEmpty => "configuration could not be read",
+      Self::RewriteInvalid { .. } | Self::SourceInvalid { .. } | Self::RewriteBounds => "configuration could not be read",
     }
   }
 }
@@ -307,6 +264,30 @@ pub fn rewrite_label(source: &Path, name: &str) -> Result<String> {
   Ok(format!("{}-{}-{}", path_slug, clean(&stem), clean(name)))
 }
 
+/// Grant label for one named context: `{tag}-{hex}`, the first 16 bytes of
+/// SHA-256 over tag, path, and name joined by U+001F. Case and punctuation
+/// stay distinct, so two contexts never share a label.
+///
+/// # Errors
+///
+/// Returns [`Error::SourceInvalid`] when the path is empty or not Unicode,
+/// or the path or name is empty or contains U+001F.
+pub fn context_label(source: &Path, tag: &str, name: &str) -> Result<String> {
+  let invalid = |detail: String| Error::SourceInvalid {
+    file: source.to_path_buf(),
+    detail,
+  };
+  let path = source
+    .to_str()
+    .filter(|path| !path.is_empty())
+    .ok_or_else(|| invalid("path is empty or not unicode".to_string()))?;
+  if name.is_empty() || [path, name].iter().any(|part| part.contains('\u{001f}')) {
+    return Err(invalid(format!("context `{name}` on {tag} is empty or contains a unit separator")));
+  }
+  let digest = Sha256::digest([tag, path, name].join("\u{001f}"));
+  Ok(format!("{tag}-{}", hex::encode(digest.get(..16).unwrap_or_default())))
+}
+
 /// One selected env var with its decoy value.
 #[derive(Debug)]
 pub struct Decoy {
@@ -367,6 +348,32 @@ mod tests {
   #[test]
   fn names_rewrite_outputs_stably() {
     assert_eq!(rewrite_file_name(3, Path::new("/home/u/.npmrc")), PathBuf::from("03-.npmrc"));
+  }
+
+  #[test]
+  fn context_label_is_the_digest_and_keeps_case_and_tag_distinct() {
+    let source = Path::new("/home/ivan/.ssh/config");
+    assert_eq!(context_label(source, "ssh", "git").unwrap(), "ssh-13786934f8941a5f07bb7b5b084cc9e8");
+    let kube = Path::new("/home/ivan/.kube/config");
+    let prod = context_label(kube, "kube-user", "prod").unwrap();
+    assert_ne!(prod, context_label(kube, "kube-user", "Prod").unwrap());
+    assert_ne!(prod, context_label(kube, "kube-user", "prod!").unwrap());
+    assert_ne!(prod, context_label(kube, "kube-cluster", "prod").unwrap());
+    assert_ne!(prod, context_label(Path::new("/home/b/.kube/config"), "kube-user", "prod").unwrap());
+  }
+
+  #[test]
+  fn context_label_rejects_empty_and_separator_parts() {
+    let source = Path::new("/home/ivan/.talos/config");
+    for (path, name) in [
+      (source, ""),
+      (source, "a\u{001f}b"),
+      (Path::new(""), "prod"),
+      (Path::new("/a\u{001f}b"), "prod"),
+    ] {
+      let err = context_label(path, "talos", name).unwrap_err();
+      assert!(matches!(err, Error::SourceInvalid { .. }), "{err}");
+    }
   }
 
   #[test]

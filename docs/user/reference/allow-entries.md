@@ -1,6 +1,6 @@
 # Allow entry reference
 
-An allow entry names the one authority a rule's real value may travel to. Grammar and semantics, as `EndpointScope` parses them in `crates/arkham-config/src/grants/mod.rs`.
+An allow entry names the one authority a rule's real value may travel to.
 
 ## Form
 

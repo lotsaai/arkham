@@ -22,7 +22,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_yaml::{Mapping, Value, from_str};
 
-use arkham_tool_config::{ContextIdentity, ContextRef, Presented, identities, require_distinct};
+use arkham_tool_config::context_label;
 use arkham_tool_config::{GrantFragment, RewriteAdapted, decode, materialize_client_tls, render_decoy, render_fragment};
 
 /// Prefix used for Talos client material in the grants state directory.
@@ -168,24 +168,31 @@ pub fn adapt(source: &Path, content: &[u8], ca: &CertAuthority, guests_dir: &Pat
   if prepared.is_empty() {
     return Err(invalid(format!("context `{}` did not produce a grant", doc.context)));
   }
-  let refs = prepared
+  let labels = prepared
     .iter()
-    .map(|item| ContextRef {
-      source,
-      tag: CONTEXT_TAG,
-      name: item.name.as_str(),
-    })
-    .collect::<Vec<_>>();
-  let ids = identities(&refs)?;
+    .map(|item| context_label(source, CONTEXT_TAG, &item.name).map_err(Error::from))
+    .collect::<Result<Vec<_>>>()?;
   let mut guest_certs = Vec::with_capacity(prepared.len());
   let mut guest_keys = Vec::with_capacity(prepared.len());
-  for id in &ids {
-    let (cert_path, key_path) = load_or_generate_client_pair(ca, guests_dir, &id.label)?;
+  for label in &labels {
+    let (cert_path, key_path) = load_or_generate_client_pair(ca, guests_dir, label)?;
     guest_certs.push(fs::read(&cert_path).map_err(|source| Error::ReadFile { path: cert_path, source })?);
     guest_keys.push(fs::read(&key_path).map_err(|source| Error::ReadFile { path: key_path, source })?);
   }
-  let mut presented = Vec::new();
-  for (item, id) in prepared.iter().zip(ids.iter()) {
+  require_distinct_endpoints(&prepared, invalid)?;
+  let decoy = decoy_doc(&text, source, ca, &prepared, &guest_certs, &guest_keys, &stripped)?;
+  let mut grants = Vec::with_capacity(prepared.len());
+  for (item, label) in prepared.iter().zip(labels.iter()) {
+    grants.push(one_grant(source, item, label, &decoy)?);
+  }
+  Ok(grants)
+}
+
+/// The endpoint selects the grant, so two contexts on one host and port
+/// cannot be told apart.
+fn require_distinct_endpoints(prepared: &[Prepared], invalid: impl Fn(String) -> Error) -> Result<()> {
+  let mut owners: BTreeMap<(String, u16), &str> = BTreeMap::new();
+  for item in prepared {
     for allow in &item.allows {
       let HostPat::Exact(host) = &allow.scope.host else {
         return Err(invalid(format!(
@@ -193,24 +200,21 @@ pub fn adapt(source: &Path, content: &[u8], ca: &CertAuthority, guests_dir: &Pat
           item.name, allow.entry
         )));
       };
-      presented.push(Presented {
-        identity: id,
-        host: host.as_str(),
-        port: allow.scope.port,
-        decoy: b"",
-      });
+      let key = (host.to_ascii_lowercase(), allow.scope.port);
+      match owners.get(&key) {
+        Some(owner) if *owner != item.name => {
+          return Err(invalid(format!(
+            "contexts `{owner}` and `{}` share endpoint {}:{}",
+            item.name, key.0, key.1
+          )));
+        }
+        _ => {
+          owners.insert(key, &item.name);
+        }
+      }
     }
   }
-  require_distinct(&presented)?;
-  let decoy = decoy_doc(&text, source, ca, &prepared, &guest_certs, &guest_keys, &stripped)?;
-  if ids.len() != prepared.len() {
-    return Err(invalid("talos context identities did not cover every granted context".to_string()));
-  }
-  let mut grants = Vec::with_capacity(prepared.len());
-  for (item, id) in prepared.iter().zip(ids.iter()) {
-    grants.push(one_grant(source, item, id, &decoy)?);
-  }
-  Ok(grants)
+  Ok(())
 }
 
 /// Validate one context. `None` when it has nothing to substitute. A bad
@@ -343,8 +347,7 @@ fn client_key_pem(raw: &[u8]) -> Vec<u8> {
 /// # Errors
 ///
 /// Returns an error when the fragment fails to serialize.
-fn one_grant(source: &Path, item: &Prepared, id: &ContextIdentity, decoy: &str) -> Result<RewriteAdapted> {
-  let label = &id.label;
+fn one_grant(source: &Path, item: &Prepared, label: &str, decoy: &str) -> Result<RewriteAdapted> {
   let value = String::from_utf8_lossy(&item.crt).into_owned();
   let (tls, materialized) = materialize_client_tls(label, Some((item.crt.clone(), client_key_pem(&item.key))), Some(item.ca.clone()));
   let allows = item.allows.iter().map(|allow| allow.entry.clone()).collect::<Vec<_>>();
@@ -352,7 +355,7 @@ fn one_grant(source: &Path, item: &Prepared, id: &ContextIdentity, decoy: &str) 
     source,
     label,
     &GrantFragment {
-      env: id.env(),
+      env: label.replace('-', "_").to_ascii_uppercase(),
       registry: false,
       allow: allows.clone(),
       value: Some(value),
@@ -374,7 +377,7 @@ fn one_grant(source: &Path, item: &Prepared, id: &ContextIdentity, decoy: &str) 
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_tool_config::{Error as SharedError, GRANTS_STATE_DIR};
+  use arkham_tool_config::GRANTS_STATE_DIR;
   use rustls::pki_types::pem::PemObject as _;
 
   const SOURCE: &str = "/home/ivan/.talos/config";
@@ -399,16 +402,7 @@ mod tests {
   }
 
   fn prod_label() -> String {
-    identities(&[ContextRef {
-      source: Path::new(SOURCE),
-      tag: CONTEXT_TAG,
-      name: "prod",
-    }])
-    .unwrap()
-    .into_iter()
-    .next()
-    .unwrap()
-    .label
+    context_label(Path::new(SOURCE), CONTEXT_TAG, "prod").unwrap()
   }
 
   fn ed25519_pkcs8() -> Vec<u8> {
@@ -612,10 +606,12 @@ mod tests {
     );
     let dir = tempfile::tempdir().unwrap();
     let err = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), dir.path()).expect_err("shared endpoint");
-    let Error::Shared(source) = err else {
-      panic!("expected the context collision, got {err}");
-    };
-    assert!(matches!(source, SharedError::AmbiguousContexts(_)), "{source}");
+    assert!(
+      err
+        .to_string()
+        .contains("contexts `prod` and `staging` share endpoint 10.5.0.6:50000"),
+      "{err}"
+    );
   }
 
   #[test]

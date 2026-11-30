@@ -19,7 +19,7 @@ use std::path::Path;
 use arkham_config::{EndpointScope, GuestTlsMode, HostPat, Scheme, decoy_for_rule};
 use arkham_config::{RewriteFormat, fake_for};
 use arkham_pki::CertAuthority;
-use arkham_tool_config::{ContextIdentity, ContextRef, Presented, identities, require_distinct};
+use arkham_tool_config::context_label;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http::{Request, Uri};
 use kube_client::client::{AuthError, ConfigExt};
@@ -85,10 +85,9 @@ pub async fn adapt(source: &Path, content: &[u8], ca: &CertAuthority) -> Result<
     return Ok(None);
   };
   let opened = open_all(&config, source).await?;
-  let users = identities(&refs(source, USER_TAG, opened.iter().map(|item| item.user.as_str())))?;
-  let clusters = identities(&refs(source, CLUSTER_TAG, opened.iter().map(|item| item.cluster.as_str())))?;
+  let users = subjects(source, USER_TAG, opened.iter().map(|item| item.user.as_str()))?;
+  let clusters = subjects(source, CLUSTER_TAG, opened.iter().map(|item| item.cluster.as_str()))?;
   let decoys = decoys(&opened, &users);
-  require_presented(source, &opened, &users, &decoys)?;
   let (fragment, materialized) = render(source, &opened, &users, &clusters)?;
   let decoy = decoy_doc(&text, source, ca, &decoys)?;
   Ok(Some(RewriteAdapted {
@@ -106,8 +105,6 @@ struct Opened {
   user: String,
   cluster: String,
   server: String,
-  host: String,
-  port: u16,
   scope: EndpointScope,
   token: Option<String>,
   pair: Option<ClientPair>,
@@ -165,9 +162,9 @@ async fn open_one(entry: &kube_client::config::NamedContext, config: &Kubeconfig
     return Err(invalid(file, format!("cluster `{}` states no `server`", cluster.name)));
   };
   let scope = server_scope(file, server)?;
-  let HostPat::Exact(host) = &scope.host else {
+  if !matches!(scope.host, HostPat::Exact(_)) {
     return Err(invalid(file, format!("server `{server}` is not an exact host")));
-  };
+  }
   let Some(named) = config.auth_infos.iter().find(|item| item.name == user_name) else {
     return Err(invalid(file, format!("unknown user `{user_name}`")));
   };
@@ -190,8 +187,6 @@ async fn open_one(entry: &kube_client::config::NamedContext, config: &Kubeconfig
     user: user_name.to_owned(),
     cluster: cluster.name.clone(),
     server: server.to_owned(),
-    host: host.clone(),
-    port: scope.port,
     scope,
     token,
     pair,
@@ -329,15 +324,32 @@ async fn echo_authorization(
   Ok(http::Response::new(header))
 }
 
-fn refs<'a>(file: &'a Path, tag: &'static str, names: impl Iterator<Item = &'a str>) -> Vec<ContextRef<'a>> {
+/// One kube user or cluster and its grant label.
+struct Subject {
+  name: String,
+  label: String,
+}
+
+impl Subject {
+  fn env(&self) -> String {
+    self.label.replace('-', "_").to_ascii_uppercase()
+  }
+}
+
+fn subjects<'a>(file: &Path, tag: &str, names: impl Iterator<Item = &'a str>) -> Result<Vec<Subject>> {
   let mut seen = BTreeSet::new();
   names
     .filter(|name| seen.insert(*name))
-    .map(|name| ContextRef { source: file, tag, name })
+    .map(|name| {
+      Ok(Subject {
+        name: name.to_string(),
+        label: context_label(file, tag, name)?,
+      })
+    })
     .collect()
 }
 
-fn decoys(opened: &[Opened], users: &[ContextIdentity]) -> BTreeMap<String, String> {
+fn decoys(opened: &[Opened], users: &[Subject]) -> BTreeMap<String, String> {
   let mut decoys = BTreeMap::new();
   for id in users {
     let Some(first) = opened.iter().find(|item| item.user == id.name) else {
@@ -354,26 +366,6 @@ fn decoys(opened: &[Opened], users: &[ContextIdentity]) -> BTreeMap<String, Stri
     decoys.insert(id.name.clone(), token);
   }
   decoys
-}
-
-fn require_presented(file: &Path, opened: &[Opened], users: &[ContextIdentity], decoys: &BTreeMap<String, String>) -> Result<()> {
-  let mut presented = Vec::new();
-  for item in opened {
-    let Some(token) = decoys.get(&item.user) else {
-      return Err(invalid(file, format!("user `{}` has no decoy", item.user)));
-    };
-    let Some(identity) = users.iter().find(|id| id.name == item.user) else {
-      return Err(invalid(file, format!("user `{}` has no identity", item.user)));
-    };
-    presented.push(Presented {
-      identity,
-      host: item.host.as_str(),
-      port: item.port,
-      decoy: token.as_bytes(),
-    });
-  }
-  require_distinct(&presented)?;
-  Ok(())
 }
 
 fn grant_value(item: &Opened) -> String {
@@ -396,7 +388,7 @@ fn single_line(value: &str) -> String {
     .to_owned()
 }
 
-fn render(file: &Path, opened: &[Opened], users: &[ContextIdentity], clusters: &[ContextIdentity]) -> Result<(String, Materialized)> {
+fn render(file: &Path, opened: &[Opened], users: &[Subject], clusters: &[Subject]) -> Result<(String, Materialized)> {
   let mut fragment = String::new();
   let mut materialized = Vec::new();
   for id in users {
@@ -557,16 +549,11 @@ users:
     toml_edit::de::from_str::<RulesDoc>(fragment).expect("fragment parses").rules
   }
 
-  fn user_id(name: &str) -> ContextIdentity {
-    identities(&[ContextRef {
-      source: Path::new(SOURCE),
-      tag: USER_TAG,
-      name,
-    }])
-    .unwrap()
-    .into_iter()
-    .next()
-    .unwrap()
+  fn user_id(name: &str) -> Subject {
+    Subject {
+      name: name.to_string(),
+      label: context_label(Path::new(SOURCE), USER_TAG, name).unwrap(),
+    }
   }
 
   #[tokio::test]
