@@ -18,6 +18,7 @@ use arkham_amqp::Amqp;
 use arkham_config::{Cli, CliCommand, ProxyBackend};
 use arkham_fnox::FnoxSource;
 use arkham_ldap::Ldap;
+use arkham_nats::Nats;
 use arkham_postgres::Postgres;
 use arkham_proxy::ProxyState;
 use arkham_redis::Redis;
@@ -78,7 +79,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Protocol crates this binary serves. The scheme a rule's connection string
 /// states picks one.
-const PROTOCOLS: &[&dyn Protocol] = &[&Amqp, &Ldap, &Postgres, &Redis, &Smtp];
+const PROTOCOLS: &[&dyn Protocol] = &[&Amqp, &Ldap, &Nats, &Postgres, &Redis, &Smtp];
 
 /// Schemes the protocol crates claim.
 fn claimed_schemes() -> Vec<&'static str> {

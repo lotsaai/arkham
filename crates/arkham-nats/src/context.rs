@@ -11,56 +11,27 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::result::Result as StdResult;
 use std::sync::LazyLock;
 
 use arkham_config::IfMissing;
-use arkham_config::{NatsPlain, NatsScope, NatsSeed, check_user_jwt};
-use regex::Regex;
+use arkham_paths::{normalize, path_under_home};
+use arkham_tool_config::{
+  DecoyFile, Error as ToolError, GRANTS_STATE_DIR, GrantFragment, Redacted, RewriteAdapted, render_fragment, rewrite_label,
+};
+use regex::{Error as RegexError, Regex};
 use secrecy::SecretString;
 use serde_json::{Map, Value};
 use url::Url;
 
-use arkham_paths::{normalize, path_under_home};
-use arkham_tool_config::{DecoyFile, GRANTS_STATE_DIR, GrantFragment, Redacted, RewriteAdapted, render_fragment, rewrite_label};
+use crate::config::{NatsPlain, NatsScope, NatsSeed, check_user_jwt};
+use crate::{Error, Result};
 
 /// Prefix used for NATS-owned grant and decoy files.
 pub const BLOB_PREFIX_NATS: &str = "nats-";
 
-/// Failures while adapting NATS contexts.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-  /// A shared adapter operation failed.
-  #[error(transparent)]
-  Shared(#[from] arkham_tool_config::Error),
-  /// The decoy seed could not be minted. The source may contain a seed.
-  #[error("nats decoy seed could not be minted")]
-  NatsDecoy,
-  /// The credentials parser could not be initialized.
-  #[error("NATS credentials parser could not be initialized")]
-  CredentialsRegex {
-    /// The regex compilation failure.
-    #[source]
-    source: regex::Error,
-  },
-}
-
-/// Result of a NATS adapter operation.
-pub type Result<T> = std::result::Result<T, Error>;
-
-impl Error {
-  /// Return a safe summary for the registering client.
-  #[must_use]
-  pub fn registration_summary(&self) -> &'static str {
-    match self {
-      Self::Shared(source) => source.registration_summary(),
-      Self::NatsDecoy => "registration failed",
-      Self::CredentialsRegex { .. } => "configuration could not be read",
-    }
-  }
-}
-
 /// The credentials-file regex from async-nats 0.50 `auth_utils`.
-static USER_CONFIG_RE: LazyLock<std::result::Result<Regex, regex::Error>> =
+static USER_CONFIG_RE: LazyLock<StdResult<Regex, RegexError>> =
   LazyLock::new(|| Regex::new(r"\s*(?:(?:[-]{3,}.*[-]{3,}\r?\n)([\w\-.=]+)(?:\r?\n[-]{3,}.*[-]{3,}\r?\n))"));
 
 fn user_config_re() -> Result<&'static Regex> {
@@ -268,7 +239,7 @@ fn map_context(
     },
   )?;
   let decoy_doc = decoy_context(doc, &dial, guest.as_ref(), &fake_auth);
-  let decoy = serde_json::to_string_pretty(&decoy_doc).map_err(|err| arkham_tool_config::Error::SourceInvalid {
+  let decoy = serde_json::to_string_pretty(&decoy_doc).map_err(|err| ToolError::SourceInvalid {
     file: path.to_path_buf(),
     detail: format!("context json: {err}"),
   })?;
@@ -301,7 +272,7 @@ struct FoundCred {
 }
 
 fn wire_auth(found: &FoundCred, env: &str, host_home: &Path, home: &str, label: &str) -> Result<(NatsPlain, Option<GuestCred>)> {
-  let prepared = found.real.prepare(env).map_err(|_source| Error::NatsDecoy)?;
+  let prepared = found.real.prepare(env).map_err(|_source| Error::Decoy)?;
   let guest = prepared.file.map(|file| {
     let (written, container) = guest_file(found.source.as_deref(), host_home, home, &format!("{label}.{}", file.suffix));
     GuestCred {
@@ -567,6 +538,8 @@ fn decoy_context(doc: &Map<String, Value>, dial: &Url, guest: Option<&GuestCred>
 
 #[cfg(test)]
 mod tests {
+  use std::error::Error as StdError;
+
   use arkham_config::RuleCfg;
   use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
   use pretty_assertions::assert_eq;
@@ -616,12 +589,12 @@ mod tests {
   }
   #[test]
   fn adapter_errors_preserve_safe_summaries() {
-    let regex_error = regex::Error::Syntax("unclosed group".to_owned());
+    let regex_error = RegexError::Syntax("unclosed group".to_owned());
     let error = Error::CredentialsRegex { source: regex_error };
     assert_eq!(error.registration_summary(), "configuration could not be read");
-    assert!(std::error::Error::source(&error).is_some());
-    assert_eq!(Error::NatsDecoy.registration_summary(), "registration failed");
-    assert!(std::error::Error::source(&Error::NatsDecoy).is_none());
+    assert!(StdError::source(&error).is_some());
+    assert_eq!(Error::Decoy.registration_summary(), "registration failed");
+    assert!(StdError::source(&Error::Decoy).is_none());
   }
 
   #[test]

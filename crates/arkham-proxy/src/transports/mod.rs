@@ -8,16 +8,12 @@
 
 mod engine;
 mod http;
-mod nats;
 mod ssh;
 mod tcp;
 
 #[cfg(test)]
 pub use http::machine::Http;
 pub use http::transport::{HttpTransport, HttpsTransport, MAX_HEAD, http_pair};
-#[cfg(test)]
-pub use nats::fixtures::{mint_user, nats_grants};
-pub use nats::transport::NatsTransport;
 pub use ssh::transport::SshTransport;
 pub use tcp::transport::{TcpTransport, splice};
 

@@ -15,4 +15,4 @@ e2e_up nats nats-jwt
 bash integration/nats-discovery.sh
 NATS_DISCOVERED=1 e2e_client
 bash integration/nats-client-hides-real.sh
-e2e_covered nats
+e2e_covered nats tls

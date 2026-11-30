@@ -77,6 +77,7 @@ arkham-fnox = { path = "crates/arkham-fnox" }
 arkham-git-config = { path = "crates/arkham-git-config" }
 arkham-launch-plan = { path = "crates/arkham-launch-plan" }
 arkham-ldap = { path = "crates/arkham-ldap" }
+arkham-nats = { path = "crates/arkham-nats" }
 arkham-paths = { path = "crates/arkham-paths" }
 arkham-pki = { path = "crates/arkham-pki" }
 arkham-plugin = { path = "crates/arkham-plugin" }
@@ -94,7 +95,6 @@ arkham-tool-config = { path = "crates/arkham-tool-config" }
 arkham-tool-git = { path = "crates/arkham-tool-git" }
 arkham-tool-jj = { path = "crates/arkham-tool-jj" }
 arkham-tool-kube = { path = "crates/arkham-tool-kube" }
-arkham-tool-nats = { path = "crates/arkham-tool-nats" }
 arkham-tool-ssh = { path = "crates/arkham-tool-ssh" }
 arkham-tool-talos = { path = "crates/arkham-tool-talos" }
 arkham-transport = { path = "crates/arkham-transport" }
@@ -200,6 +200,7 @@ arkham-config = { workspace = true }
 arkham-fnox = { workspace = true }
 arkham-launch-plan = { workspace = true }
 arkham-ldap = { workspace = true }
+arkham-nats = { workspace = true }
 arkham-pki = { workspace = true }
 arkham-postgres = { workspace = true }
 arkham-proxy = { workspace = true }
@@ -228,6 +229,7 @@ arkham-ebpf = { workspace = true }
 amq-protocol = { workspace = true }
 arkham-test-support = { workspace = true }
 async-compat = { workspace = true }
+async-nats = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 fe2o3-amqp = { workspace = true }
@@ -236,6 +238,7 @@ futures = { workspace = true }
 lapin = { workspace = true }
 ldap3 = { workspace = true }
 lettre = { workspace = true }
+nkeys = { workspace = true }
 pgwire = { workspace = true, features = ["server-api-aws-lc-rs"] }
 rasn = { workspace = true }
 rasn-ldap = { workspace = true }

@@ -80,7 +80,7 @@ pub fn mint_plan_for(grants: &[Grant], scheme: Scheme, host: &str, port: u16) ->
 fn grant_pattern(grant: &Grant) -> Option<String> {
   match grant {
     Grant::Token { pattern, .. } => pattern.clone(),
-    Grant::Nats { .. } | Grant::Ssh { .. } => None,
+    Grant::Ssh { .. } => None,
   }
 }
 

@@ -1,20 +1,16 @@
-use std::collections::BTreeMap;
 pub(super) use std::net::{IpAddr, SocketAddr};
 pub(super) use std::sync::Arc;
 pub(super) use std::time::Duration;
 
-use arkham_config::resolve;
-use arkham_config::{AppConfig, HostTlsCfg, IfMissing, ProxyCfg, WorkspaceCfg};
 pub(super) use arkham_config::{Credential, EndpointScope, Grant, GuestTlsMode, ResolvedConfig, Scheme};
 pub(super) use arkham_config::{PluginDirection, ResolvedPlugin};
 pub(super) use arkham_pki::{CertAuthority, install_crypto_provider};
 pub(super) use rustls::pki_types::ServerName;
-use secrecy::SecretString;
-pub(super) use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+pub(super) use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 pub(super) use tokio::net::{TcpListener, TcpStream};
 pub(super) use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-pub(super) use super::super::{ProxyState, bind_explicit, parse_authority, serve, serve_connect_stream, serve_transparent_stream};
+pub(super) use super::super::{ProxyState, bind_explicit, parse_authority, serve, serve_transparent_stream};
 pub(super) use crate::transports::Http;
 pub(super) use arkham_transport::relay_guarded;
 pub(super) use arkham_transport::{Direction, Rewritten, Wire};
@@ -22,58 +18,6 @@ pub(super) use arkham_transport::{Direction, Rewritten, Wire};
 /// Test helper: bound address of a listener.
 pub(super) fn local_addr(listener: &TcpListener) -> SocketAddr {
   listener.local_addr().expect("listener has an address")
-}
-
-/// Resolve one connection-string rule with `guest_tls_mode = mtls`, the
-/// same path `serve` uses. `Err` is the cleartext-fake rejection.
-pub(super) fn resolve_mtls_grants(env: &str, fake: &str, real: &str) -> Result<Vec<Grant>, Box<arkham_config::Error>> {
-  let mut tls = BTreeMap::new();
-  tls.insert(
-    env.to_string(),
-    HostTlsCfg {
-      client_cert: None,
-      client_key: None,
-      root_cert: None,
-      guest_tls_mode: GuestTlsMode::Mtls,
-      guest_cert: None,
-      guest_key: None,
-    },
-  );
-  let mut rules = BTreeMap::new();
-  rules.insert(
-    "t".to_string(),
-    arkham_config::RuleCfg {
-      env: env.to_string(),
-      value: Some(SecretString::from(fake)),
-      real: Some(SecretString::from(real)),
-      generated: false,
-      fnox_key: None,
-      allow: Vec::new(),
-      pattern: None,
-      registry: None,
-      oauth2: None,
-      ssh: BTreeMap::new(),
-      tls,
-      if_missing: IfMissing::default(),
-    },
-  );
-  let cfg = AppConfig {
-    proxy: ProxyCfg {
-      listen: "127.0.0.1:8080".parse().unwrap(),
-      handoff_socket: None,
-      handoff_uid: None,
-      ca_file: None,
-      ssh_host_key: None,
-      ssh_known_hosts: None,
-      root_certs: Vec::new(),
-      handshake_timeout_secs: 10,
-    },
-    workspace: WorkspaceCfg::default(),
-    rules,
-    plugins: BTreeMap::new(),
-    tools: BTreeMap::new(),
-  };
-  resolve(&cfg, &[]).map(|resolved| resolved.grants).map_err(Box::new)
 }
 
 /// Three-byte H2 frame-length prefix (big-endian, capped at 24 bits).

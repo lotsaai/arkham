@@ -9,16 +9,11 @@ publish = false
 
 [dependencies]
 base62 = { workspace = true }
-base64 = { workspace = true }
 clap = { workspace = true }
 code-workspace = { workspace = true }
 confique = { workspace = true }
-# nkeys disables default features; retain accelerated Ed25519 operations.
-curve25519-dalek = { workspace = true }
 dirs = { workspace = true }
 hex = { workspace = true }
-nkeys = { workspace = true }
-percent-encoding = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

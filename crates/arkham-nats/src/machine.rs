@@ -51,11 +51,14 @@
 //! rewritten: a payload that carries the real value closes the leg.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+use crate::config::NatsScope;
+use crate::config::{FieldPresence, NatsAuth, NatsField, NatsSeed};
 use actson::feeder::PushJsonFeeder;
 use actson::{JsonEvent, JsonParser};
-use arkham_config::{FieldPresence, Grant, NatsAuth, NatsField, NatsSeed};
 use atoi::FromRadix10Checked as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -439,48 +442,50 @@ struct CloseLeg;
 
 /// One NATS direction leg.
 pub(crate) enum Nats {
-  Down(Down),
+  Down(Box<Down>),
   Up(Box<Up>),
   /// A leg that closed stays closed.
   Closed,
 }
 
 impl Nats {
-  /// Guest-to-server leg. `swap` installs the grant's auth fields. With swap
-  /// off, CONNECT is forwarded unchanged.
-  pub(crate) fn downstream(grants: &[Grant], host: &str, port: u16, swap: bool) -> Self {
+  /// Guest-to-server leg for one rule's scope.
+  #[cfg(test)]
+  pub(crate) fn downstream(scope: &NatsScope, label: &str, swap: bool) -> Self {
+    Self::shared_downstream(&[(label, &scope.auth)], swap)
+  }
+
+  /// Server-to-guest leg for one rule's scope.
+  #[cfg(test)]
+  pub(crate) fn upstream(scope: &NatsScope, label: &str) -> Self {
+    Self::shared_upstream(&[(label, &scope.auth)])
+  }
+
+  /// Guest-to-server leg for every rule served on one endpoint. `swap`
+  /// installs their auth fields; CONNECT takes the first rule whose decoys
+  /// it holds. With swap off, CONNECT is forwarded unchanged.
+  pub(crate) fn shared_downstream(rules: &[(&str, &NatsAuth)], swap: bool) -> Self {
     let policy = if swap {
-      let auths: Vec<SwapGrant> = grants
-        .iter()
-        .filter_map(|grant| {
-          let scope = grant.nats(Some(host), port)?;
-          let label = grant.credential()?.label.clone();
-          Some(SwapGrant {
-            label,
-            auth: scope.auth.clone(),
-          })
-        })
-        .collect();
-      if auths.is_empty() {
-        Policy::Forward
-      } else {
-        Policy::Swap { auths }
+      Policy::Swap {
+        rules: rules.iter().map(|(label, auth)| ((*label).to_string(), (*auth).clone())).collect(),
       }
     } else {
       Policy::Forward
     };
-    Self::Down(Down {
+    Self::Down(Box::new(Down {
       framer: Framer::new(Side::Client),
       policy,
       connect: Vec::new(),
       spilling: false,
       nonce: NonceSlot::Pending,
-    })
+    }))
   }
 
-  /// Server-to-guest leg. Lines redact every real auth field. Payloads close on it.
-  pub(crate) fn upstream(grants: &[Grant], host: &str, port: u16) -> Self {
-    let pairs = upstream_pairs(grants, host, port);
+  /// Server-to-guest leg for every rule served on one endpoint. Lines redact
+  /// each rule's real auth fields. Payloads close on them.
+  pub(crate) fn shared_upstream(rules: &[(&str, &NatsAuth)]) -> Self {
+    let mut pairs: Vec<CredentialPair> = rules.iter().flat_map(|(label, auth)| upstream_pairs(auth, label)).collect();
+    pairs.sort_by_key(|pair| Reverse(pair.needle.len()));
     Self::Up(Box::new(Up {
       framer: Framer::new(Side::Server),
       lines: Raw::from_pairs(pairs.clone()),
@@ -509,33 +514,29 @@ impl Wire for Nats {
   }
 }
 
-/// One NATS grant that covers this endpoint. Several can share a host and port.
-#[derive(Debug)]
-struct SwapGrant {
-  label: String,
-  auth: NatsAuth,
-}
-
 /// Whether CONNECT carries the real values.
 #[derive(Debug)]
 enum Policy {
   /// Swap is off, so CONNECT is forwarded unchanged.
   Forward,
-  /// Each grant is tried until one CONNECT matches.
-  Swap { auths: Vec<SwapGrant> },
+  /// Each rule's auth replaces a CONNECT that holds that rule's decoys.
+  Swap {
+    /// Rule label, for hits, and both legs' credential values.
+    rules: Vec<(String, NatsAuth)>,
+  },
 }
 
 impl Policy {
   fn swap(&self, line: &[u8], nonce: &NonceSlot) -> Option<(Vec<u8>, Hit)> {
-    let Self::Swap { auths } = self else {
+    let Self::Swap { rules } = self else {
       return None;
     };
-    auths.iter().find_map(|grant| {
-      let swapped = swap_connect(line, &grant.auth, nonce)?;
+    rules.iter().find_map(|(label, auth)| {
+      let swapped = swap_connect(line, auth, nonce)?;
       Some((
         swapped,
         Hit {
-          label: grant.label.clone(),
+          label: label.clone(),
           location: Location::Header,
         },
       ))
@@ -566,27 +567,15 @@ pub(crate) fn arm_opening(up: &mut Nats, down: &mut Nats) {
 /// Real values to hide from the guest: every mapped auth field whose fake
 /// and real differ. An unchanged username is not a needle, so a payload
 /// that names it stays open.
-fn upstream_pairs(grants: &[Grant], host: &str, port: u16) -> Vec<CredentialPair> {
-  let mut pairs = Vec::new();
-  for grant in grants {
-    let Some(scope) = grant.nats(Some(host), port) else {
-      continue;
-    };
-    let Some(credential) = grant.credential() else {
-      continue;
-    };
-    for (fake, real) in redaction_pairs(&scope.auth) {
-      if fake == real || fake.is_empty() || real.is_empty() {
-        continue;
-      }
-      pairs.push(CredentialPair {
-        needle: real.into_bytes(),
-        replacement: fake.into_bytes(),
-        label: credential.label.clone(),
-      });
-    }
-  }
-  pairs
+fn upstream_pairs(auth: &NatsAuth, label: &str) -> Vec<CredentialPair> {
+  redaction_pairs(auth)
+    .into_iter()
+    .map(|(fake, real)| CredentialPair {
+      needle: real.into_bytes(),
+      replacement: fake.into_bytes(),
+      label: label.to_string(),
+    })
+    .collect()
 }
 
 /// Real values a server line may echo, paired with the decoy. Longer real
@@ -602,7 +591,7 @@ fn redaction_pairs(auth: &NatsAuth) -> Vec<(String, String)> {
     pairs.push((fake.to_string(), real.to_string()));
   }
   pairs.retain(|(fake, real)| !fake.is_empty() && !real.is_empty() && fake != real);
-  pairs.sort_by_key(|pair| std::cmp::Reverse(pair.1.len()));
+  pairs.sort_by_key(|pair| Reverse(pair.1.len()));
   pairs
 }
 
@@ -1089,13 +1078,13 @@ impl Guard {
 
 #[cfg(test)]
 mod tests {
-  use arkham_config::Grant;
   use pretty_assertions::assert_eq;
 
   use strum::IntoEnumIterator as _;
 
   use super::{ClientVerb, MAX_COMMAND, Nats, ServerVerb};
-  use crate::transports::nats::fixtures::{mint_user, nats_grants};
+  use crate::config::NatsScope;
+  use crate::fixture::{mint_user, nats_scope};
   use arkham_transport::{Rewritten, Wire};
 
   const FAKE_PASS: &str = "arkham_fake_nats_pass"; // betterleaks:allow
@@ -1116,26 +1105,26 @@ mod tests {
     assert!(matches!("hmsg".parse::<ServerVerb>(), Ok(ServerVerb::Hmsg)));
   }
 
-  fn user_pass() -> Vec<Grant> {
-    nats_grants(
+  fn user_pass() -> NatsScope {
+    nats_scope(
       &format!("nats://agent:{FAKE_PASS}@nats.internal:4222"),
       &format!("tls://agent:{REAL_PASS}@nats.upstream:4222"),
     )
   }
 
-  fn token() -> Vec<Grant> {
-    nats_grants(
+  fn token() -> NatsScope {
+    nats_scope(
       &format!("nats://{FAKE_TOKEN}@nats.internal:4222"),
       &format!("tls://{REAL_TOKEN}@nats.upstream:4222"),
     )
   }
 
-  fn down(grants: &[Grant], swap: bool) -> Nats {
-    Nats::downstream(grants, "nats.internal", 4222, swap)
+  fn down(scope: &NatsScope, swap: bool) -> Nats {
+    Nats::downstream(scope, "nats", swap)
   }
 
-  fn up(grants: &[Grant]) -> Nats {
-    Nats::upstream(grants, "nats.internal", 4222)
+  fn up(scope: &NatsScope) -> Nats {
+    Nats::upstream(scope, "nats")
   }
 
   #[derive(Debug, PartialEq, Eq)]
@@ -1281,7 +1270,7 @@ mod tests {
 
   #[tokio::test]
   async fn real_username_is_redacted_on_lines_and_closes_a_payload() {
-    let grants = nats_grants(
+    let grants = nats_scope(
       "nats://agent:arkham_fake_nats_pass@nats.internal:4222", // betterleaks:allow
       "tls://real-nats-user:real-nats-pass-is-longer@nats.upstream:4222", // betterleaks:allow
     );
@@ -1397,7 +1386,7 @@ mod tests {
     assert_eq!(feed(&mut machine, huge.as_bytes()).await, (emit(&huge), 0));
   }
 
-  use arkham_config::NatsSeed;
+  use crate::config::NatsSeed;
   use base64::Engine as _;
 
   struct Minted {
@@ -1424,15 +1413,15 @@ mod tests {
     b64(&seed.pair.sign(nonce).expect("seed signs"))
   }
 
-  fn nkey_grants(fake: &Minted, real: &Minted) -> Vec<Grant> {
-    nats_grants(
+  fn nkey_grants(fake: &Minted, real: &Minted) -> NatsScope {
+    nats_scope(
       &format!("nats://nkey:{}@nats.internal:4222", fake.raw),
       &format!("tls://nkey:{}@nats.upstream:4222", real.raw),
     )
   }
 
-  fn jwt_grants(fake: &Minted, real: &Minted, fake_jwt: &str, real_jwt: &str) -> Vec<Grant> {
-    nats_grants(
+  fn jwt_grants(fake: &Minted, real: &Minted, fake_jwt: &str, real_jwt: &str) -> NatsScope {
+    nats_scope(
       &format!("nats://creds:{}:{fake_jwt}@nats.internal:4222", fake.raw),
       &format!("tls://creds:{}:{real_jwt}@nats.upstream:4222", real.raw),
     )
@@ -1511,38 +1500,6 @@ mod tests {
     assert!(out.contains(real_jwt.as_str()), "{out}");
     let parsed: serde_json::Value = serde_json::from_str(out.trim().strip_prefix("CONNECT").expect("verb").trim()).expect("json");
     assert!(parsed.get("nkey").is_none(), "{out}");
-  }
-
-  /// A password grant and an nkey grant can share one host and port. The
-  /// CONNECT fields pick the grant. The password grant is first here, which
-  /// is the integration file order.
-  #[tokio::test]
-  async fn nkey_connect_swaps_when_a_password_grant_is_first() {
-    let fake = minted();
-    let real = minted();
-    let mut grants = user_pass();
-    grants.extend(nkey_grants(&fake, &real));
-    let nonce = b"N0NCE";
-    let mut guest_down = down(&grants, true);
-    let mut guest_up = up(&grants);
-    arm_info(&mut guest_up, &mut guest_down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
-    let line = nkey_line(fake.seed.public.as_str(), &sig_of(&fake.seed, nonce));
-    let (out, hits) = feed(&mut guest_down, line.as_bytes()).await;
-    let out = text_of(out);
-    assert_eq!(hits, 1, "{out}");
-    let value: serde_json::Value = serde_json::from_str(out.trim().strip_prefix("CONNECT").expect("verb")).expect("json");
-    assert_eq!(
-      value.get("nkey").and_then(serde_json::Value::as_str),
-      Some(real.seed.public.as_str())
-    );
-    let sig = value.get("sig").and_then(serde_json::Value::as_str).expect("sig");
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sig).expect("sig bytes");
-    assert!(NatsSeed::verify(real.seed.public.as_str(), nonce, &raw));
-    assert!(!out.contains(fake.seed.public.as_str()), "{out}");
-    let mut pass_down = down(&grants, true);
-    let input = user_connect("agent", FAKE_PASS);
-    let swapped = format!("CONNECT {{\"name\":\"agent-app\",\"pass\":\"{REAL_PASS}\",\"user\":\"agent\",\"verbose\":false}}\r\n");
-    assert_eq!(feed(&mut pass_down, input.as_bytes()).await, (emit(&swapped), 1));
   }
 
   #[tokio::test]

@@ -1,0 +1,42 @@
+[package]
+name = "arkham-nats"
+version = "0.3.41"
+edition = "2024"
+description = "NATS protocol crate for Arkham: connection-string config, CONNECT credential swap, and NATS CLI context adaptation"
+license = "Apache-2.0"
+repository = "https://github.com/casualjim/arkham"
+publish = false
+
+[dependencies]
+actson = { workspace = true }
+arkham-config = { workspace = true }
+arkham-paths = { workspace = true }
+arkham-tool-config = { workspace = true }
+arkham-transport = { workspace = true }
+atoi = { workspace = true }
+base64 = { workspace = true }
+# nkeys disables default features; retain accelerated Ed25519 operations.
+curve25519-dalek = { workspace = true }
+memchr = { workspace = true }
+nkeys = { workspace = true }
+percent-encoding = { workspace = true }
+regex = { workspace = true }
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+strum = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+arkham-pki = { workspace = true }
+arkham-test-support = { workspace = true }
+pretty_assertions = { workspace = true }
+proptest = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true

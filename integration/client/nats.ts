@@ -40,7 +40,7 @@ if (NATS_URL) {
   // authenticates with the decoy proves the swap. The published body carries
   // the decoy, and msg.string() must return that same body. Payloads are
   // never rewritten.
-  await once("nats", "nats tls CONNECT swaps the decoy password; publish and receive", async () => {
+  await once("tls", "nats tls CONNECT swaps the decoy password; publish and receive", async () => {
     const nc = await openNats(NATS_URL, parts.pass);
     try {
       const subject = "arkham.demo";

@@ -1,33 +1,31 @@
-//! NATS vertical: the protocol's scope types, its connection-string law,
-//! and the rule-to-scope assembly.
+//! NATS connection-string config: both legs of one rule's mapping, and the
+//! credential kinds the context adapter mints decoys for.
 //!
 //! `nats://` and `tls://` are the two spellings official NATS clients
-//! accept, and both are [`Scheme::Nats`]. A `nats://` real string is a
-//! cleartext upstream, and CONNECT swaps the real credential the same way
-//! it does on TLS. A `tls://` real
+//! accept. A `nats://` real string is a cleartext upstream, and CONNECT
+//! swaps the real credential the same way it does on TLS. A `tls://` real
 //! string is a TLS upstream: the server sends one cleartext INFO line and
 //! the client upgrades before CONNECT, or with `handshake_first=true` both
 //! legs do TLS before any protocol byte.
 
+use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use arkham_config::{ConnectionRule, GuestTlsMode, RootCert, TlsRow, apply_guest_tls, fake_for};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use strum::{EnumIter, IntoEnumIterator as _, IntoStaticStr};
 use url::Url;
 
-use super::{Credential, Grant, GuestTlsMode, RootCert, Scheme, apply_guest_tls, downstream_covers, map_tls_row, stated_fake};
-use crate::config::{RuleCfg, fake_for};
-use crate::error::Error;
+use crate::{Error, Leg, Result};
 
 /// Port a NATS string means when it names none.
 pub const NATS_DEFAULT_PORT: u16 = 4222;
 
-/// The URL spellings official NATS clients accept. Both are
-/// [`Scheme::Nats`]; `tls` never becomes a scheme of its own, because
-/// `Expect::Tls` already means HTTPS inside the proxy.
+/// The URL spellings official NATS clients accept. `tls` is a NATS
+/// spelling, so the crate claims both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
 pub(crate) enum NatsUriScheme {
   Nats,
@@ -42,8 +40,7 @@ impl NatsUriScheme {
     }
   }
 
-  /// The spelling `entry` starts with. `RuleCfg::value_scheme` and
-  /// `NatsUri::from_str` both read it, so the prefix list has one home.
+  /// The spelling `entry` starts with, so the prefix list has one home.
   pub(crate) fn of(entry: &str) -> Option<Self> {
     Self::iter().find(|scheme| entry.starts_with(scheme.prefix()))
   }
@@ -221,8 +218,8 @@ impl NatsPlain {
   ///
   /// # Errors
   ///
-  /// [`NatsUriError::Decoy`] when the decoy user seed cannot be minted.
-  pub fn prepare(&self, env: &str) -> Result<NatsPrepared, NatsUriError> {
+  /// [`Error::Decoy`] when the decoy user seed cannot be minted.
+  pub fn prepare(&self, env: &str) -> Result<NatsPrepared> {
     match self {
       Self::UserPass { user, pass } => {
         let decoy_pass = if pass.is_empty() { String::new() } else { fake_for(env, None) };
@@ -241,7 +238,7 @@ impl NatsPlain {
         signs: false,
       }),
       Self::Nkey(_) => {
-        let seed = nkeys::KeyPair::new_user().seed().map_err(|_source| NatsUriError::Decoy)?;
+        let seed = nkeys::KeyPair::new_user().seed().map_err(|_source| Error::Decoy)?;
         Ok(NatsPrepared {
           decoy: Self::Nkey(seed.clone()),
           file: Some(NatsGuestFile {
@@ -252,7 +249,7 @@ impl NatsPlain {
         })
       }
       Self::Creds { .. } => {
-        let seed = nkeys::KeyPair::new_user().seed().map_err(|_source| NatsUriError::Decoy)?;
+        let seed = nkeys::KeyPair::new_user().seed().map_err(|_source| Error::Decoy)?;
         let public = NatsSeed::from_seed(SecretString::from(seed.clone()))?.public.clone();
         let jwt = decoy_user_jwt(&public);
         Ok(NatsPrepared {
@@ -295,9 +292,9 @@ impl NatsPlain {
     }
   }
 
-  fn pair(self, real: Self) -> Result<NatsAuth, NatsUriError> {
+  fn pair(self, real: Self) -> Result<NatsAuth> {
     if std::mem::discriminant(&self) != std::mem::discriminant(&real) {
-      return Err(NatsUriError::AuthKindMismatch);
+      return Err(Error::AuthKindMismatch);
     }
     match (self, real) {
       (
@@ -324,8 +321,8 @@ impl NatsPlain {
         real: SecretString::from(real),
       })),
       (Self::Nkey(fake), Self::Nkey(real)) => {
-        let fake_seed = NatsSeed::from_seed(SecretString::from(fake.clone()))?;
-        let real = NatsSeed::from_seed(SecretString::from(real))?;
+        let fake_seed = NatsSeed::from_seed(SecretString::from(fake.clone())).map_err(|err| err.on(Leg::Fake))?;
+        let real = NatsSeed::from_seed(SecretString::from(real)).map_err(|err| err.on(Leg::Real))?;
         Ok(NatsAuth::Nkey {
           public_key: NatsPair {
             fake: fake_seed.public.clone(),
@@ -345,10 +342,10 @@ impl NatsPlain {
           jwt: real_jwt,
         },
       ) => {
-        let fake = NatsSeed::from_seed(SecretString::from(fake_seed.clone()))?;
-        check_user_jwt(&fake_jwt, &fake.public)?;
-        let real = NatsSeed::from_seed(SecretString::from(real_seed))?;
-        check_user_jwt(&real_jwt, &real.public)?;
+        let fake = NatsSeed::from_seed(SecretString::from(fake_seed.clone())).map_err(|err| err.on(Leg::Fake))?;
+        check_user_jwt(&fake_jwt, &fake.public).map_err(|err| err.on(Leg::Fake))?;
+        let real = NatsSeed::from_seed(SecretString::from(real_seed)).map_err(|err| err.on(Leg::Real))?;
+        check_user_jwt(&real_jwt, &real.public).map_err(|err| err.on(Leg::Real))?;
         Ok(NatsAuth::UserJwt {
           jwt: NatsPair {
             fake: fake_jwt,
@@ -362,7 +359,7 @@ impl NatsPlain {
           decoy_seed: SecretString::from(fake_seed),
         })
       }
-      _ => Err(NatsUriError::AuthKindMismatch),
+      _ => Err(Error::AuthKindMismatch),
     }
   }
 }
@@ -407,13 +404,13 @@ impl NatsSeed {
   ///
   /// # Errors
   ///
-  /// [`NatsUriError::Seed`] when the text is not an nkey seed.
-  /// [`NatsUriError::UserSeed`] when the seed is not a user nkey.
-  pub fn from_seed(raw: SecretString) -> Result<Self, NatsUriError> {
+  /// [`Error::Seed`] when the text is not an nkey seed.
+  /// [`Error::UserSeed`] when the seed is not a user nkey.
+  pub fn from_seed(raw: SecretString) -> Result<Self, Error> {
     // `nkeys` errors can echo the seed, so the failure stays a static variant.
-    let pair = nkeys::KeyPair::from_seed(raw.expose_secret()).map_err(|_source| NatsUriError::Seed)?;
+    let pair = nkeys::KeyPair::from_seed(raw.expose_secret()).map_err(|_source| Error::Seed)?;
     if pair.key_pair_type() != nkeys::KeyPairType::User {
-      return Err(NatsUriError::UserSeed);
+      return Err(Error::UserSeed);
     }
     Ok(Self {
       public: pair.public_key(),
@@ -595,17 +592,6 @@ impl NatsAuth {
       Self::UserPass { .. } | Self::Token(_) => None,
     }
   }
-
-  /// The value the grant records. A signature seed is not it.
-  #[must_use]
-  pub fn credential(&self) -> (&str, &SecretString) {
-    match self {
-      Self::UserPass { pass, .. } => (&pass.fake, &pass.real),
-      Self::Token(token) => (&token.fake, &token.real),
-      Self::Nkey { public_key, .. } => (&public_key.fake, &public_key.real),
-      Self::UserJwt { jwt, .. } => (&jwt.fake, &jwt.real),
-    }
-  }
 }
 
 /// How the proxy reaches the real server. Only the real string states it.
@@ -622,22 +608,12 @@ pub enum NatsUpstream {
   },
 }
 
-/// Where TLS sits relative to the first protocol byte.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NatsTlsOrder {
-  /// Cleartext INFO, then the client's TLS handshake, then CONNECT.
-  AfterInfo,
-  /// `handshake_first=true`. TLS before any protocol byte, on both legs.
-  HandshakeFirst,
-}
-
 impl NatsUpstream {
-  /// Same upstream dial for one fake endpoint.
-  ///
-  /// Root CA paths compare by file bytes, so a copied bundle and the path it
-  /// was copied from are one trust anchor. A path that cannot be read does
-  /// not match a different path. Client identity paths stay path identity.
-  pub(crate) fn same_dial(&self, other: &Self) -> bool {
+  /// Same upstream dial. Root CA paths compare by file bytes, so a copied
+  /// bundle and the path it was copied from are one trust anchor. A path
+  /// that cannot be read does not match a different path. Client identity
+  /// paths stay path identity.
+  fn same_dial(&self, other: &Self) -> bool {
     match (self, other) {
       (Self::Cleartext, Self::Cleartext) => true,
       (
@@ -659,9 +635,18 @@ fn root_certs_match(left: &RootCert, right: &RootCert) -> bool {
   match (left, right) {
     (RootCert::System, RootCert::System) => true,
     (RootCert::Path(left), RootCert::Path(right)) if left == right => true,
-    (RootCert::Path(left), RootCert::Path(right)) => std::fs::read(left).ok().zip(std::fs::read(right).ok()).is_some_and(|(a, b)| a == b),
+    (RootCert::Path(left), RootCert::Path(right)) => fs::read(left).ok().zip(fs::read(right).ok()).is_some_and(|(a, b)| a == b),
     (RootCert::System, RootCert::Path(_)) | (RootCert::Path(_), RootCert::System) => false,
   }
+}
+
+/// Where TLS sits relative to the first protocol byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatsTlsOrder {
+  /// Cleartext INFO, then the client's TLS handshake, then CONNECT.
+  AfterInfo,
+  /// `handshake_first=true`. TLS before any protocol byte, on both legs.
+  HandshakeFirst,
 }
 
 /// Upstream verification material. It lives only inside
@@ -699,109 +684,6 @@ pub struct NatsScope {
   pub guest_tls: GuestTlsMode,
 }
 
-/// Why one `nats://` or `tls://` string, or a pair of them, was rejected.
-///
-/// The text names the field or the problem. It never includes the string,
-/// because the string carries the credential.
-#[derive(Debug, thiserror::Error)]
-pub enum NatsUriError {
-  /// The string is not `nats://` or `tls://`.
-  #[error("bad connection string: expected nats:// or tls://")]
-  Scheme,
-  /// `url` could not parse the string.
-  #[error("bad connection string: {source}")]
-  Url {
-    /// Parser failure.
-    #[source]
-    source: url::ParseError,
-  },
-  /// The string has no host.
-  #[error("bad connection string: empty host")]
-  EmptyHost,
-  /// The userinfo component is not UTF-8 after percent-decoding.
-  #[error("bad connection string: the {label} is not valid UTF-8")]
-  UserinfoUtf8 {
-    /// `user`, `password`, or `token`.
-    label: &'static str,
-    /// Decoder failure.
-    #[source]
-    source: std::str::Utf8Error,
-  },
-  /// The string has no userinfo.
-  #[error("bad connection string: a string with no userinfo maps nothing")]
-  CredentialRequired,
-  /// The userinfo has a password and no user.
-  #[error("bad connection string: a password needs a user; a lone value is a token")]
-  UserRequired,
-  /// A NATS string carries a path.
-  #[error("bad connection string: a NATS string has no path")]
-  Path,
-  /// `handshake_first` on a cleartext `nats://` string.
-  #[error("bad connection string: handshake_first belongs on tls://")]
-  HandshakeFirstOnCleartext,
-  /// `handshake_first` was not `true`.
-  #[error("bad connection string: handshake_first is `true` or absent, not `{value}`")]
-  HandshakeFirstValue {
-    /// The rejected value.
-    value: String,
-  },
-  /// A path query was empty.
-  #[error("bad connection string: {key} needs a path")]
-  EmptyMaterial {
-    /// `sslrootcert`, `sslcert`, or `sslkey`.
-    key: &'static str,
-  },
-  /// The query key is not one a NATS string accepts.
-  #[error("bad connection string: unknown query `{key}`")]
-  UnknownQuery {
-    /// The rejected key.
-    key: String,
-  },
-  /// Trust material on a cleartext `nats://` string.
-  #[error("bad connection string: cleartext `nats://` carries no TLS state; trust belongs on `tls://`")]
-  TrustOnCleartext,
-  /// Client identity on a cleartext `nats://` string.
-  #[error("bad connection string: cleartext `nats://` carries no TLS state; identity belongs on `tls://`")]
-  IdentityOnCleartext,
-  /// `sslcert` and `sslkey` were not paired.
-  #[error("bad connection string: sslcert and sslkey come together")]
-  CertKeyPair,
-  /// The fake string carried an option only the real string may set.
-  #[error("bad connection string: `{key}` belongs on the real connection string")]
-  FakeRealOnly {
-    /// The rejected key.
-    key: String,
-  },
-  /// The fake string carried a query key it does not accept.
-  #[error("bad connection string: the fake connection string does not accept `{key}`")]
-  FakeUnknown {
-    /// The rejected key.
-    key: String,
-  },
-  /// The two strings use different auth kinds.
-  #[error("bad connection strings: fake and real use different auth kinds")]
-  AuthKindMismatch,
-  /// A decoy user seed could not be minted.
-  #[error("decoy nkey seed could not be minted")]
-  Decoy,
-  /// The `nkey` or `creds` password is not a parseable nkey seed.
-  #[error("bad connection string: nkey seed does not parse")]
-  Seed,
-  /// The seed parses and its public key is not a user key.
-  #[error("bad connection string: nkey seed is not a user nkey")]
-  UserSeed,
-  /// The `creds` password is not `seed:jwt` with a three-segment user JWT.
-  #[error("bad connection string: user jwt must be three segments with a string sub")]
-  UserJwt,
-  /// The JWT `sub` and the seed's public key differ.
-  #[error("bad connection string: user jwt sub does not match the nkey seed")]
-  JwtSeedMismatch,
-  /// An nkey seed is a user, a password, a token, or a password segment
-  /// other than the `nkey` password or the `creds` seed half.
-  #[error("bad connection string: nkey seed is outside the nkey or creds field")]
-  MisplacedSeed,
-}
-
 /// One parsed NATS string. Callers only ever see [`NatsScope`].
 #[derive(Debug)]
 struct NatsUri {
@@ -812,28 +694,28 @@ struct NatsUri {
 }
 
 impl FromStr for NatsUri {
-  type Err = NatsUriError;
+  type Err = Error;
 
   /// Parse one NATS string. A username of `nkey` or `creds` selects that
   /// kind. Any other `user:pass` is a user and password. A lone value is a
   /// token, and no userinfo maps nothing.
   fn from_str(entry: &str) -> Result<Self, Self::Err> {
-    let scheme = NatsUriScheme::of(entry).ok_or(NatsUriError::Scheme)?;
-    let url = Url::parse(entry).map_err(|source| NatsUriError::Url { source })?;
+    let scheme = NatsUriScheme::of(entry).ok_or(Error::Scheme)?;
+    let url = Url::parse(entry).map_err(|source| Error::Url { source })?;
     let host = match url.host() {
       Some(url::Host::Domain(domain)) => domain.to_ascii_lowercase(),
       Some(url::Host::Ipv4(addr)) => addr.to_string(),
       Some(url::Host::Ipv6(addr)) => addr.to_string(),
-      None => return Err(NatsUriError::EmptyHost),
+      None => return Err(Error::EmptyHost),
     };
     let (user, password) = userinfo_parts(entry)?;
     let auth = match password {
-      None if nkey_material(&user) => return Err(NatsUriError::MisplacedSeed),
+      None if nkey_material(&user) => return Err(Error::MisplacedSeed),
       None => NatsPlain::Token(user),
       Some(pass) => classify_userinfo(user, pass)?,
     };
     if url.path() != "" && url.path() != "/" {
-      return Err(NatsUriError::Path);
+      return Err(Error::Path);
     }
     let query = url
       .query_pairs()
@@ -853,57 +735,57 @@ impl FromStr for NatsUri {
 
 /// `Url` leaves userinfo percent-encoded. A `%` that is not two hex digits
 /// stays literal; only invalid UTF-8 fails.
-fn decode(raw: &str, label: &'static str) -> Result<String, NatsUriError> {
+fn decode(raw: &str, label: &'static str) -> Result<String, Error> {
   percent_encoding::percent_decode_str(raw)
     .decode_utf8()
     .map(std::borrow::Cow::into_owned)
-    .map_err(|source| NatsUriError::UserinfoUtf8 { label, source })
+    .map_err(|source| Error::UserinfoUtf8 { label, source })
 }
 
 /// Userinfo from the raw string. `url` drops the colon of an empty password,
 /// so this split is the only read of that form. `None` is a token.
-fn userinfo_parts(entry: &str) -> Result<(String, Option<String>), NatsUriError> {
-  let rest = entry.split_once("://").ok_or(NatsUriError::Scheme)?.1;
-  let info = rest.split_once('@').ok_or(NatsUriError::CredentialRequired)?.0;
+fn userinfo_parts(entry: &str) -> Result<(String, Option<String>), Error> {
+  let rest = entry.split_once("://").ok_or(Error::Scheme)?.1;
+  let info = rest.split_once('@').ok_or(Error::CredentialRequired)?.0;
   if info.is_empty() {
-    return Err(NatsUriError::CredentialRequired);
+    return Err(Error::CredentialRequired);
   }
   match info.split_once(':') {
     None => Ok((decode(info, "token")?, None)),
     Some((user, pass)) => {
       if user.is_empty() {
-        return Err(NatsUriError::UserRequired);
+        return Err(Error::UserRequired);
       }
       Ok((decode(user, "user")?, Some(decode(pass, "password")?)))
     }
   }
 }
 
-fn classify_userinfo(user: String, pass: String) -> Result<NatsPlain, NatsUriError> {
+fn classify_userinfo(user: String, pass: String) -> Result<NatsPlain, Error> {
   if user == NatsPlain::NKEY_USER {
     return match NatsSeed::from_seed(SecretString::from(pass.clone())) {
       Ok(_) => Ok(NatsPlain::Nkey(pass)),
-      Err(NatsUriError::Seed) => ordinary_userinfo(user, pass),
+      Err(Error::Seed) => ordinary_userinfo(user, pass),
       Err(err) => Err(err),
     };
   }
   if user == NatsPlain::CREDS_USER {
     return match plain_creds(&pass) {
       Ok(plain) => Ok(plain),
-      Err(NatsUriError::UserJwt) => match creds_parsed_seed(&pass) {
+      Err(Error::UserJwt) => match creds_parsed_seed(&pass) {
         Some(err) => Err(err),
         None => ordinary_userinfo(user, pass),
       },
-      Err(NatsUriError::Seed) => ordinary_userinfo(user, pass),
+      Err(Error::Seed) => ordinary_userinfo(user, pass),
       Err(err) => Err(err),
     };
   }
   ordinary_userinfo(user, pass)
 }
 
-fn ordinary_userinfo(user: String, pass: String) -> Result<NatsPlain, NatsUriError> {
+fn ordinary_userinfo(user: String, pass: String) -> Result<NatsPlain, Error> {
   if nkey_material(&user) || pass.split(':').any(nkey_material) {
-    return Err(NatsUriError::MisplacedSeed);
+    return Err(Error::MisplacedSeed);
   }
   Ok(NatsPlain::UserPass { user, pass })
 }
@@ -914,11 +796,11 @@ fn nkey_material(text: &str) -> bool {
   }
   matches!(
     NatsSeed::from_seed(SecretString::from(text.to_string())),
-    Ok(_) | Err(NatsUriError::UserSeed)
+    Ok(_) | Err(Error::UserSeed)
   )
 }
 
-fn creds_parsed_seed(password: &str) -> Option<NatsUriError> {
+fn creds_parsed_seed(password: &str) -> Option<Error> {
   let seed = match password.split_once(':') {
     Some((seed, _)) => seed,
     None => password,
@@ -927,13 +809,13 @@ fn creds_parsed_seed(password: &str) -> Option<NatsUriError> {
     return None;
   }
   match NatsSeed::from_seed(SecretString::from(seed.to_string())) {
-    Ok(_) => Some(NatsUriError::UserJwt),
-    Err(NatsUriError::UserSeed) => Some(NatsUriError::UserSeed),
+    Ok(_) => Some(Error::UserJwt),
+    Err(Error::UserSeed) => Some(Error::UserSeed),
     Err(_) => None,
   }
 }
 
-fn plain_creds(password: &str) -> Result<NatsPlain, NatsUriError> {
+fn plain_creds(password: &str) -> Result<NatsPlain, Error> {
   let (seed, jwt) = split_creds(password)?;
   let signer = NatsSeed::from_seed(SecretString::from(seed.clone()))?;
   check_user_jwt(&jwt, &signer.public)?;
@@ -941,12 +823,12 @@ fn plain_creds(password: &str) -> Result<NatsPlain, NatsUriError> {
 }
 
 /// `seed:jwt`. The seed has no colon, so the first colon is the split.
-fn split_creds(password: &str) -> Result<(String, String), NatsUriError> {
+fn split_creds(password: &str) -> Result<(String, String), Error> {
   let Some((seed, jwt)) = password.split_once(':') else {
-    return Err(NatsUriError::UserJwt);
+    return Err(Error::UserJwt);
   };
   if seed.is_empty() || jwt.is_empty() {
-    return Err(NatsUriError::UserJwt);
+    return Err(Error::UserJwt);
   }
   Ok((seed.to_string(), jwt.to_string()))
 }
@@ -970,28 +852,28 @@ struct UserJwtClaims {
 ///
 /// # Errors
 ///
-/// [`NatsUriError::UserJwt`] when the text is not that JWT.
-/// [`NatsUriError::JwtSeedMismatch`] when `sub` is a different public key.
-pub fn check_user_jwt(jwt: &str, public: &str) -> Result<(), NatsUriError> {
+/// [`Error::UserJwt`] when the text is not that JWT.
+/// [`Error::JwtSeedMismatch`] when `sub` is a different public key.
+pub fn check_user_jwt(jwt: &str, public: &str) -> Result<(), Error> {
   let mut parts = jwt.split('.');
-  let header = parts.next().ok_or(NatsUriError::UserJwt)?;
-  let claims = parts.next().ok_or(NatsUriError::UserJwt)?;
+  let header = parts.next().ok_or(Error::UserJwt)?;
+  let claims = parts.next().ok_or(Error::UserJwt)?;
   if parts.next().is_none() || parts.next().is_some() {
-    return Err(NatsUriError::UserJwt);
+    return Err(Error::UserJwt);
   }
   let decoder = base64::engine::GeneralPurpose::new(
     &base64::alphabet::URL_SAFE,
     base64::engine::GeneralPurposeConfig::new().with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
   );
-  let header = decoder.decode(header).map_err(|_source| NatsUriError::UserJwt)?;
-  let header: UserJwtHeader = serde_json::from_slice(&header).map_err(|_source| NatsUriError::UserJwt)?;
-  let claims = decoder.decode(claims).map_err(|_source| NatsUriError::UserJwt)?;
-  let claims: UserJwtClaims = serde_json::from_slice(&claims).map_err(|_source| NatsUriError::UserJwt)?;
+  let header = decoder.decode(header).map_err(|_source| Error::UserJwt)?;
+  let header: UserJwtHeader = serde_json::from_slice(&header).map_err(|_source| Error::UserJwt)?;
+  let claims = decoder.decode(claims).map_err(|_source| Error::UserJwt)?;
+  let claims: UserJwtClaims = serde_json::from_slice(&claims).map_err(|_source| Error::UserJwt)?;
   if header.alg != "ed25519-nkey" || header.typ != "JWT" {
-    return Err(NatsUriError::UserJwt);
+    return Err(Error::UserJwt);
   }
   if claims.sub != public {
-    return Err(NatsUriError::JwtSeedMismatch);
+    return Err(Error::JwtSeedMismatch);
   }
   Ok(())
 }
@@ -1022,44 +904,44 @@ impl NatsQuery {
 }
 
 /// The fake string takes no query. Its guest TLS mode is the rule `tls` table.
-fn reject_fake_query(uri: &NatsUri) -> Result<(), NatsUriError> {
+fn reject_fake_query(uri: &NatsUri) -> Result<(), Error> {
   let Some((key, _)) = uri.query.first() else {
     return Ok(());
   };
   if NatsQuery::parse(key).is_some() {
-    return Err(NatsUriError::FakeRealOnly { key: key.clone() });
+    return Err(Error::FakeRealOnly { key: key.clone() });
   }
-  Err(NatsUriError::FakeUnknown { key: key.clone() })
+  Err(Error::FakeUnknown { key: key.clone() })
 }
 
 /// The real string's TLS law. `nats://` takes no query. `tls://` is
 /// [`NatsTlsOrder::AfterInfo`] unless `handshake_first=true`.
-fn upstream_law(uri: &NatsUri) -> Result<NatsUpstream, NatsUriError> {
+fn upstream_law(uri: &NatsUri) -> Result<NatsUpstream, Error> {
   match uri.scheme {
     NatsUriScheme::Nats => match uri.query.first() {
       None => Ok(NatsUpstream::Cleartext),
       Some((key, _)) => Err(match NatsQuery::parse(key) {
-        None => NatsUriError::UnknownQuery { key: key.clone() },
-        Some(NatsQuery::HandshakeFirst) => NatsUriError::HandshakeFirstOnCleartext,
-        Some(NatsQuery::SslRootCert) => NatsUriError::TrustOnCleartext,
-        Some(NatsQuery::SslCert | NatsQuery::SslKey) => NatsUriError::IdentityOnCleartext,
+        None => Error::UnknownQuery { key: key.clone() },
+        Some(NatsQuery::HandshakeFirst) => Error::HandshakeFirstOnCleartext,
+        Some(NatsQuery::SslRootCert) => Error::TrustOnCleartext,
+        Some(NatsQuery::SslCert | NatsQuery::SslKey) => Error::IdentityOnCleartext,
       }),
     },
     NatsUriScheme::Tls => tls_upstream(&uri.query),
   }
 }
 
-fn tls_upstream(query: &[(String, String)]) -> Result<NatsUpstream, NatsUriError> {
+fn tls_upstream(query: &[(String, String)]) -> Result<NatsUpstream, Error> {
   let mut order = NatsTlsOrder::AfterInfo;
   let mut root_cert = RootCert::System;
   let mut cert = None;
   let mut key = None;
   for (name, value) in query {
-    let parsed = NatsQuery::parse(name).ok_or_else(|| NatsUriError::UnknownQuery { key: name.clone() })?;
+    let parsed = NatsQuery::parse(name).ok_or_else(|| Error::UnknownQuery { key: name.clone() })?;
     match parsed {
       NatsQuery::HandshakeFirst => {
         if value != "true" {
-          return Err(NatsUriError::HandshakeFirstValue { value: value.clone() });
+          return Err(Error::HandshakeFirstValue { value: value.clone() });
         }
         order = NatsTlsOrder::HandshakeFirst;
       }
@@ -1072,7 +954,7 @@ fn tls_upstream(query: &[(String, String)]) -> Result<NatsUpstream, NatsUriError
   let identity = match (cert, key) {
     (None, None) => None,
     (Some(cert), Some(key)) => Some(NatsClientIdentity { cert, key }),
-    (Some(_), None) | (None, Some(_)) => return Err(NatsUriError::CertKeyPair),
+    (Some(_), None) | (None, Some(_)) => return Err(Error::CertKeyPair),
   };
   Ok(NatsUpstream::Tls {
     order,
@@ -1080,11 +962,34 @@ fn tls_upstream(query: &[(String, String)]) -> Result<NatsUpstream, NatsUriError
   })
 }
 
-fn material(query: NatsQuery, value: &str) -> Result<PathBuf, NatsUriError> {
+fn material(query: NatsQuery, value: &str) -> Result<PathBuf, Error> {
   if value.is_empty() {
-    return Err(NatsUriError::EmptyMaterial { key: query.as_str() });
+    return Err(Error::EmptyMaterial { key: query.as_str() });
   }
   Ok(PathBuf::from(value))
+}
+
+/// One NATS connection string, whole, behind [`SecretString`]. The real
+/// string carries the upstream credential, so the string never leaves this
+/// type: `Debug` redacts it, there is no `Display`, and only parsing
+/// exposes it.
+#[derive(Debug, Clone)]
+pub struct NatsUrl {
+  leg: Leg,
+  value: SecretString,
+}
+
+impl NatsUrl {
+  /// Wrap one of a rule's two strings.
+  #[must_use]
+  pub fn new(leg: Leg, value: SecretString) -> Self {
+    Self { leg, value }
+  }
+
+  /// Parse into connection facts; a failure names this string's leg.
+  fn parse(&self) -> Result<NatsUri> {
+    self.value.expose_secret().parse::<NatsUri>().map_err(|err| err.on(self.leg))
+  }
 }
 
 impl NatsScope {
@@ -1095,11 +1000,11 @@ impl NatsScope {
   ///
   /// Either string is not a NATS string, the fake carries a query, the real
   /// query breaks [`upstream_law`], or the two userinfo kinds differ.
-  pub fn from_strings(fake: &str, real: &str) -> Result<Self, NatsUriError> {
-    let downstream = fake.parse::<NatsUri>()?;
-    let upstream = real.parse::<NatsUri>()?;
-    reject_fake_query(&downstream)?;
-    let upstream_tls = upstream_law(&upstream)?;
+  pub fn from_urls(fake: &NatsUrl, real: &NatsUrl) -> Result<Self> {
+    let downstream = fake.parse()?;
+    let upstream = real.parse()?;
+    reject_fake_query(&downstream).map_err(|err| err.on(Leg::Fake))?;
+    let upstream_tls = upstream_law(&upstream).map_err(|err| err.on(Leg::Real))?;
     let auth = downstream.auth.pair(upstream.auth)?;
     Ok(Self {
       downstream: downstream.endpoint,
@@ -1110,56 +1015,233 @@ impl NatsScope {
     })
   }
 
-  /// Grant-level match for a concrete request: scheme + port + host.
-  pub(super) fn matches(scope: &Self, scheme: Scheme, host: &str, port: u16) -> bool {
-    scheme == Scheme::Nats && downstream_covers(&scope.downstream.host, scope.downstream.port, Some(host), port)
+  /// [`Self::from_urls`] over two strings already in hand.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::from_urls`].
+  pub fn from_strings(fake: &str, real: &str) -> Result<Self> {
+    Self::from_urls(
+      &NatsUrl::new(Leg::Fake, SecretString::from(fake)),
+      &NatsUrl::new(Leg::Real, SecretString::from(real)),
+    )
   }
 }
 
-/// Assemble one NATS grant from its rule.
-///
-/// # Errors
-///
-/// Returns an error when either string fails the law above, or when a
-/// `tls` row tries to state what only the real string may state.
-pub(super) fn grant(label: &str, rule: &RuleCfg, real: &str) -> Result<Grant, Error> {
-  let mut scope = NatsScope::from_strings(&stated_fake(rule), real).map_err(|source| Error::NatsScope {
-    label: label.to_string(),
-    source,
-  })?;
-  scope.guest_tls = apply_guest_tls(rule).map_err(|row| {
-    map_tls_row(
-      label,
-      row,
-      Error::NatsIdentity { label: label.to_string() },
-      Error::NatsTrust { label: label.to_string() },
-    )
-  })?;
-  let (fake, value) = scope.auth.credential();
-  let (fake, value) = (fake.to_string(), value.clone());
-  let credential = Credential {
-    label: label.to_string(),
-    fake,
-    value,
-  };
-  Ok(Grant::Nats {
-    credential,
-    scope: Box::new(scope),
-  })
+/// One NATS rule, parsed: its label for hits, both legs, and the other rules
+/// served on the same legs.
+#[derive(Debug)]
+pub(crate) struct NatsRoute {
+  /// Rule label, for hits.
+  pub(crate) label: String,
+  /// Both legs.
+  pub(crate) scope: NatsScope,
+  /// Labels and auth of the other rules with this guest endpoint, upstream,
+  /// server-leg TLS, and guest-leg mode. CONNECT swaps with whichever
+  /// rule's decoys it holds.
+  pub(crate) peers: Vec<(String, NatsAuth)>,
+}
+
+impl NatsRoute {
+  /// Parse one claimed rule: the scope from its two strings, the guest-leg
+  /// mode from its `tls` table keyed by its env name.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when either string fails the law above, or when a
+  /// `tls` row states what only the real string may state.
+  pub(crate) fn parse(rule: &ConnectionRule) -> Result<Self> {
+    let fake = NatsUrl::new(Leg::Fake, SecretString::from(rule.fake()));
+    let real = NatsUrl::new(Leg::Real, rule.real().clone());
+    let mut scope = NatsScope::from_urls(&fake, &real)?;
+    scope.guest_tls = apply_guest_tls(rule.rule()).map_err(|row| match row {
+      TlsRow::Mismatch { key, env } => Error::TlsEnvMismatch { key, env },
+      TlsRow::Identity => Error::Identity,
+      TlsRow::Trust => Error::Trust,
+    })?;
+    Ok(Self {
+      label: rule.label().to_string(),
+      scope,
+      peers: Vec::new(),
+    })
+  }
+
+  /// Parse every claimed rule, then give each route its peers. A rule whose
+  /// server leg differs is never a peer, so its real credential only
+  /// reaches its own server.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first rule [`Self::parse`] rejects, with why.
+  pub(crate) fn parse_all<'r>(rules: &[&'r ConnectionRule]) -> Result<Vec<Self>, (&'r ConnectionRule, Error)> {
+    let mut routes = rules
+      .iter()
+      .map(|rule| Self::parse(rule).map_err(|err| (*rule, err)))
+      .collect::<Result<Vec<_>, _>>()?;
+    let peers: Vec<Vec<(String, NatsAuth)>> = routes
+      .iter()
+      .enumerate()
+      .map(|(at, route)| {
+        routes
+          .iter()
+          .enumerate()
+          .filter(|(other_at, other)| *other_at != at && other.scope.shares_legs(&route.scope))
+          .map(|(_, other)| (other.label.clone(), other.scope.auth.clone()))
+          .collect()
+      })
+      .collect();
+    for (route, peers) in routes.iter_mut().zip(peers) {
+      route.peers = peers;
+    }
+    Ok(routes)
+  }
+}
+
+impl NatsScope {
+  /// Same guest endpoint, upstream dial, and guest-leg mode.
+  fn shares_legs(&self, other: &Self) -> bool {
+    self.downstream == other.downstream
+      && self.upstream == other.upstream
+      && self.upstream_tls.same_dial(&other.upstream_tls)
+      && self.guest_tls == other.guest_tls
+  }
 }
 
 #[cfg(test)]
 mod tests {
+  use std::collections::BTreeMap;
   use std::path::PathBuf;
 
+  use arkham_config::{AppConfig, ConnectionRule, GuestTlsMode, HostTlsCfg, RootCert, resolve};
+  use arkham_transport::{Protocol as _, Route as _};
   use pretty_assertions::assert_eq;
-  use secrecy::ExposeSecret as _;
+  use secrecy::{ExposeSecret as _, SecretString};
 
   use super::{
-    NATS_DEFAULT_PORT, NatsAuth, NatsClientIdentity, NatsEndpoint, NatsPlain, NatsScope, NatsTlsOrder, NatsTrust, NatsUpstream, NatsUri,
-    NatsUriError,
+    Error, NATS_DEFAULT_PORT, NatsAuth, NatsClientIdentity, NatsEndpoint, NatsPlain, NatsRoute, NatsScope, NatsTlsOrder, NatsTrust,
+    NatsUpstream, NatsUri,
   };
-  use crate::grants::RootCert;
+  use crate::Nats;
+  use crate::fixture::cfg_with_nats;
+
+  /// The failure itself, past the leg it names.
+  fn kind(err: &Error) -> &Error {
+    match err {
+      Error::Leg { source, .. } => source.as_ref(),
+      other => other,
+    }
+  }
+
+  /// The one rule, claimed by config the way serve resolves it, then parsed here.
+  fn route(cfg: &AppConfig) -> crate::Result<NatsRoute> {
+    let resolved = resolve(cfg, Nats.schemes()).unwrap();
+    let [rule] = resolved.connections.as_slice() else {
+      panic!("one claimed rule, got {:?}", resolved.connections);
+    };
+    NatsRoute::parse(rule)
+  }
+
+  /// Rules on one guest endpoint and one server leg serve each other's
+  /// CONNECT. A rule with another upstream is not a peer.
+  #[test]
+  fn only_rules_sharing_both_legs_are_peers() {
+    let mut cfg = cfg_with_nats("nats://agent:fake-a@nats.internal", "tls://agent:real-a@nats.upstream"); // betterleaks:allow
+    let base = cfg.rules.get("t").cloned().unwrap();
+    for (label, env, fake, real) in [
+      (
+        "u",
+        "NATS_B",
+        "nats://agent:fake-b@nats.internal", // betterleaks:allow
+        "tls://agent:real-b@nats.upstream",  // betterleaks:allow
+      ),
+      (
+        "v",
+        "NATS_C",
+        "nats://agent:fake-c@nats.internal", // betterleaks:allow
+        "tls://agent:real-c@nats.elsewhere", // betterleaks:allow
+      ),
+    ] {
+      let mut rule = base.clone();
+      rule.env = env.into();
+      rule.value = Some(SecretString::from(fake));
+      rule.real = Some(SecretString::from(real));
+      cfg.rules.insert(label.into(), rule);
+    }
+    let resolved = resolve(&cfg, Nats.schemes()).unwrap();
+    let rules: Vec<&ConnectionRule> = resolved.connections.iter().collect();
+    let routes = NatsRoute::parse_all(&rules).unwrap();
+    let peers = |label: &str| -> Vec<String> {
+      let route = routes.iter().find(|route| route.label == label).unwrap();
+      route.peers.iter().map(|(peer, _)| peer.clone()).collect()
+    };
+    assert_eq!(peers("t"), vec!["u".to_string()]);
+    assert_eq!(peers("u"), vec!["t".to_string()]);
+    assert_eq!(peers("v"), Vec::<String>::new());
+  }
+
+  #[test]
+  fn a_rule_covers_its_fake_host_and_port() {
+    let route = route(&cfg_with_nats(
+      "nats://agent:fake@nats.internal",                               // betterleaks:allow
+      "tls://agent:real@nats.upstream:4443?sslrootcert=/certs/ca.crt", // betterleaks:allow
+    ))
+    .unwrap();
+    assert!(route.covers(Some("NATS.internal"), NATS_DEFAULT_PORT));
+    assert!(route.covers(None, NATS_DEFAULT_PORT), "port alone routes");
+    assert!(!route.covers(Some("nats.internal"), 4443));
+    assert!(
+      !route.covers(Some("nats.upstream"), NATS_DEFAULT_PORT),
+      "the real host is not a guest destination"
+    );
+    assert_eq!(route.label, "t");
+    assert_eq!(route.scope.upstream.port, 4443);
+  }
+
+  #[test]
+  fn the_tls_spelling_is_claimed() {
+    let route = route(&cfg_with_nats("tls://fake-token@nats.internal", "tls://real-token@nats.upstream")).unwrap(); // betterleaks:allow
+    let NatsAuth::Token(token) = &route.scope.auth else {
+      panic!("a lone value is a token");
+    };
+    assert_eq!((token.fake.as_str(), token.real.expose_secret()), ("fake-token", "real-token"));
+  }
+
+  #[test]
+  fn rule_table_states_only_the_guest_leg() {
+    let mut cfg = cfg_with_nats(
+      "nats://agent:fake@nats.internal", // betterleaks:allow
+      "tls://agent:real@nats.upstream",  // betterleaks:allow
+    );
+    let entry = || HostTlsCfg {
+      client_cert: None,
+      client_key: None,
+      root_cert: None,
+      guest_tls_mode: GuestTlsMode::Mtls,
+      guest_cert: None,
+      guest_key: None,
+    };
+    let mut trust = entry();
+    trust.root_cert = Some(PathBuf::from("/certs/ca.crt"));
+    cfg.rules.get_mut("t").unwrap().tls = BTreeMap::from([("NATS_URL".to_string(), trust)]);
+    let err = route(&cfg).unwrap_err().to_string();
+    assert!(err.contains("nats states upstream trust"), "{err}");
+    let mut identity = entry();
+    identity.client_cert = Some(PathBuf::from("/c.pem"));
+    identity.client_key = Some(PathBuf::from("/c.key"));
+    cfg.rules.get_mut("t").unwrap().tls = BTreeMap::from([("NATS_URL".to_string(), identity)]);
+    let err = route(&cfg).unwrap_err().to_string();
+    assert!(err.contains("nats states the upstream identity"), "{err}");
+    cfg.rules.get_mut("t").unwrap().tls = BTreeMap::from([("NATS_URL".to_string(), entry())]);
+    assert_eq!(route(&cfg).unwrap().scope.guest_tls, GuestTlsMode::Mtls);
+  }
+
+  #[test]
+  fn a_failure_names_its_leg() {
+    let err = NatsScope::from_strings("http://agent:fake@nats.internal", "nats://agent:real@nats.upstream").unwrap_err(); // betterleaks:allow
+    assert_eq!(err.to_string(), "fake connection string: expected nats:// or tls://");
+    let err = NatsScope::from_strings("nats://agent:fake@nats.internal", "nats://nats.upstream").unwrap_err(); // betterleaks:allow
+    assert_eq!(err.to_string(), "real connection string: a string with no userinfo maps nothing");
+  }
 
   #[test]
   fn userinfo_round_trips_a_literal_percent() {
@@ -1356,11 +1438,11 @@ mod tests {
         Err(err) => err,
       };
       let matched = matches!(
-        (case.expect, &err),
-        (SeedReject::JwtSeedMismatch, NatsUriError::JwtSeedMismatch)
-          | (SeedReject::UserJwt, NatsUriError::UserJwt)
-          | (SeedReject::UserSeed, NatsUriError::UserSeed)
-          | (SeedReject::MisplacedSeed, NatsUriError::MisplacedSeed)
+        (case.expect, kind(&err)),
+        (SeedReject::JwtSeedMismatch, Error::JwtSeedMismatch)
+          | (SeedReject::UserJwt, Error::UserJwt)
+          | (SeedReject::UserSeed, Error::UserSeed)
+          | (SeedReject::MisplacedSeed, Error::MisplacedSeed)
       );
       assert!(matched, "{}: {err}", case.label);
       let secrets: Vec<&str> = case.secrets.iter().map(String::as_str).collect();
@@ -1512,9 +1594,9 @@ mod tests {
     let err = format!("http://agent:{FAKE_PASS}@nats.internal")
       .parse::<NatsUri>()
       .expect_err("http://");
-    assert!(matches!(err, NatsUriError::Scheme), "{err}");
+    assert!(matches!(err, Error::Scheme), "{err}");
     let err = "nats://nats.internal:4222".parse::<NatsUri>().expect_err("no userinfo");
-    assert!(matches!(err, NatsUriError::CredentialRequired), "{err}");
+    assert!(matches!(err, Error::CredentialRequired), "{err}");
   }
 
   #[test]
@@ -1564,11 +1646,6 @@ mod tests {
       for secret in [FAKE_PASS, REAL_PASS, REAL_TOKEN, fake.as_str(), real.as_str()] {
         assert!(!text.contains(secret), "{text} contains {secret}");
       }
-      let wrapped = crate::Error::NatsScope {
-        label: "NATS_URL".into(),
-        source: err,
-      };
-      assert!(!wrapped.to_string().contains(REAL_PASS), "{wrapped}");
     }
   }
 
@@ -1591,7 +1668,7 @@ mod tests {
     format!("{header}.{payload}.{sig}")
   }
 
-  fn hides(err: &NatsUriError, secrets: &[&str]) {
+  fn hides(err: &Error, secrets: &[&str]) {
     let text = err.to_string();
     for secret in secrets {
       assert!(!secret.is_empty(), "the check needs the material");
@@ -1695,7 +1772,7 @@ mod tests {
       format!("{header}.!.sig"),
       format!("{header}.{}.sig", b64_nopad(b"not json")),
     ] {
-      assert!(matches!(super::check_user_jwt(&token, &public), Err(NatsUriError::UserJwt)));
+      assert!(matches!(super::check_user_jwt(&token, &public), Err(Error::UserJwt)));
     }
   }
 
@@ -1705,7 +1782,6 @@ mod tests {
     assert_nkey_round_trip(&case);
     assert_user_jwt_round_trip(&case);
     assert_lone_userinfo(&case);
-    assert_grant_stores_public_material(&case);
     assert_signed_kinds_reject(&case);
   }
 
@@ -1778,7 +1854,7 @@ mod tests {
       &format!("nats://{}@nats.upstream:4222", case.real_seed),
     )
     .expect_err("lone seed");
-    assert!(matches!(err, NatsUriError::MisplacedSeed), "{err}");
+    assert!(matches!(kind(&err), Error::MisplacedSeed), "{err}");
     hides(&err, &[case.fake_seed.as_str(), case.real_seed.as_str()]);
     for name in ["nkey", "creds"] {
       let token = NatsScope::from_strings(
@@ -1799,71 +1875,59 @@ mod tests {
     assert!(matches!(user.auth, NatsAuth::UserPass { .. }));
   }
 
-  fn assert_grant_stores_public_material(case: &SignedStrings) {
-    let rule: crate::config::RuleCfg = toml::from_str(&format!("env = \"NATS_NKEY_URL\"\nvalue = {:?}\n", case.fake_nkey)).expect("rule");
-    let grant = super::grant("nats-nkey", &rule, &case.real_nkey).expect("grant");
-    let credential = grant.credential().expect("credential");
-    assert_eq!(credential.fake, case.fake_public);
-    assert_eq!(credential.value.expose_secret(), case.real_public);
-    assert!(!credential.value.expose_secret().contains(&case.real_seed));
-    let rule: crate::config::RuleCfg = toml::from_str(&format!("env = \"NATS_CREDS_URL\"\nvalue = {:?}\n", case.fake_creds)).expect("rule");
-    let grant = super::grant("nats-creds", &rule, &case.real_creds).expect("grant");
-    let credential = grant.credential().expect("credential");
-    assert_eq!(credential.fake, case.fake_jwt);
-    assert_eq!(credential.value.expose_secret(), case.real_jwt);
-    assert!(!credential.value.expose_secret().contains(&case.real_seed));
-  }
-
   fn assert_signed_kinds_reject(case: &SignedStrings) {
     let account_seed = nkeys::KeyPair::new_account().seed().expect("account seed");
     let other_public = user_material().1;
     let bad_sub = user_jwt(&other_public, br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
     let rejected = [
-      (case.fake_nkey.clone(), case.real_creds.clone(), NatsUriError::AuthKindMismatch),
+      (case.fake_nkey.clone(), case.real_creds.clone(), Error::AuthKindMismatch),
       (
         case.fake_nkey.clone(),
         format!("tls://agent:{REAL_PASS}@nats.upstream:4222"),
-        NatsUriError::AuthKindMismatch,
+        Error::AuthKindMismatch,
       ),
       (
         format!("nats://agent:{FAKE_PASS}@nats.internal:4222"),
         case.real_nkey.clone(),
-        NatsUriError::AuthKindMismatch,
+        Error::AuthKindMismatch,
       ),
       (
         format!("nats://nkey:{account_seed}@nats.internal:4222"),
         case.real_nkey.clone(),
-        NatsUriError::UserSeed,
+        Error::UserSeed,
       ),
       (
         "nats://nkey:not-a-seed@nats.internal:4222".to_string(),
         case.real_nkey.clone(),
-        NatsUriError::AuthKindMismatch,
+        Error::AuthKindMismatch,
       ),
       (
         format!("nats://creds:{}@nats.internal:4222", case.fake_seed),
         case.real_creds.clone(),
-        NatsUriError::UserJwt,
+        Error::UserJwt,
       ),
       (
         format!("nats://creds:{account_seed}:{}@nats.internal:4222", case.fake_jwt),
         case.real_creds.clone(),
-        NatsUriError::UserSeed,
+        Error::UserSeed,
       ),
       (
         format!("nats://creds:{}:{bad_sub}@nats.internal:4222", case.fake_seed),
         case.real_creds.clone(),
-        NatsUriError::JwtSeedMismatch,
+        Error::JwtSeedMismatch,
       ),
       (
         format!("nats://creds:{}:aaaa.bbbb@nats.internal:4222", case.fake_seed),
         case.real_creds.clone(),
-        NatsUriError::UserJwt,
+        Error::UserJwt,
       ),
     ];
-    for (fake, real, kind) in rejected {
+    for (fake, real, kind_of) in rejected {
       let err = NatsScope::from_strings(&fake, &real).expect_err("rejected");
-      assert!(std::mem::discriminant(&err) == std::mem::discriminant(&kind), "{err} != {kind}");
+      assert!(
+        std::mem::discriminant(kind(&err)) == std::mem::discriminant(&kind_of),
+        "{err} != {kind_of}"
+      );
       hides(
         &err,
         &[
