@@ -354,6 +354,8 @@ mod tests {
         route: &route,
         conn: Conn {
           host: None,
+          dial_host: "nats.internal",
+          port: 4222,
           initial: connect,
           budget: Duration::from_secs(10),
           mint: &mint,

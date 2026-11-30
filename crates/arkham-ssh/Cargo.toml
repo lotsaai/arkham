@@ -1,8 +1,8 @@
 [package]
-name = "arkham-tool-ssh"
+name = "arkham-ssh"
 version = "0.3.41"
 edition = "2024"
-description = "SSH configuration adaptation"
+description = "SSH protocol crate for Arkham: decoy-key guest leg, real-identity upstream leg, and ssh config adaptation"
 license = "Apache-2.0"
 repository = "https://github.com/casualjim/arkham"
 publish = false
@@ -12,7 +12,11 @@ arkham-config = { workspace = true }
 arkham-paths = { workspace = true }
 arkham-pki = { workspace = true }
 arkham-tool-config = { workspace = true }
+arkham-transport = { workspace = true }
+dashmap = { workspace = true }
+russh = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

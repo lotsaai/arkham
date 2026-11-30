@@ -26,13 +26,13 @@ Maps the code as it is on `main`. Locations are file paths and symbol names, not
 | `arkham-profiles` | Profile mount selection | `profile_mounts` |
 | `arkham-paths` | Host and guest path operations | `Mount`, `translate`, `canonicalize_dir` |
 | `arkham-tool-config` | Shared adapter output types | `RewriteAdapted`, `GrantFragment`, `DecoyFile`, `render_fragment` |
-| `arkham-tool-{git,jj,kube,ssh,talos}` | Per-tool config adapters (host config to guest decoy) | one `adapt` per crate |
+| `arkham-tool-{git,jj,kube,talos}` | Per-tool config adapters (host config to guest decoy) | one `adapt` per crate |
 | `arkham-git-config` | Git config discovery | `resolve` |
 | `arkham-ebpf` | eBPF capture, userspace half | `run_ebpf` (`lib.rs`); `serve` (`tcp.rs`); `FlowTables` (`flow.rs`) |
 | `arkham-ebpf-programs` | Kernel-side programs, bpf target only | `connect4` / `connect6` hooks and map ABI |
 | `arkham-test-support` | Test-only env isolation and the wire-machine split drivers | `IsolatedHome`; `run_split`, `run_split_parts`, `feed_parts`, `block_on`, `CutPend` (`wire.rs`) |
 
-A protocol crate (`arkham-postgres`, `arkham-redis`, `arkham-smtp`, `arkham-ldap`, `arkham-amqp`, `arkham-nats`) holds its whole protocol, including its tool config adapter when it has one. The other protocols are still spread across `proxy/transports/<p>/` and an `arkham-tool-*` adapter.
+A protocol crate (`arkham-postgres`, `arkham-redis`, `arkham-smtp`, `arkham-ldap`, `arkham-amqp`, `arkham-nats`, `arkham-ssh`) holds its whole protocol, including its tool config adapter when it has one. HTTP, HTTPS and TCP stay in `proxy/transports/<p>/`.
 
 The crate graph has one shared layer and no edge between the proxy and a protocol crate:
 
@@ -130,7 +130,7 @@ flowchart TD
 ### 2e. Grants: `arkham-config/src/grants/`
 
 - `scope.rs`: `HostPat` (`Exact`, `Wildcard`, `Any`), `Scheme` (4 variants; `arkham schemes` prints them plus the schemes protocol crates claim), `Credential`, `GuestTlsMode`, `EndpointScope` and its `FromStr`, `SshScope`, `RootCert`.
-- `resolve.rs`: `Grant` (`Token`, `Ssh`); `Grant::matches`, `endpoint`, and the ssh lookup; `uri_match`; `resolve` into `ResolvedConfig`; `GrantCollector` with `claimed_connection`, `ssh`, `token`; `ConnectionRule`; `decoy_for_rule` (equal length for `tcp://`).
+- `resolve.rs`: `Grant` (`Token`, `Ssh`); `Grant::matches` and `endpoint`; `uri_match`; `resolve` into `ResolvedConfig`; `GrantCollector` with `claimed_connection`, `ssh`, `token`; `ConnectionRule`; `decoy_for_rule` (equal length for `tcp://`). `SshScope::covers` in `scope.rs` is the ssh lookup.
 - `RuleCfg::claimed_scheme` in `config.rs` routes the schemes protocol crates claim to `ConnectionRule`, unparsed; fnox reads the same split through `RuleCfg::is_connection_string`.
 - `mod.rs` is module declarations and re-exports only.
 
@@ -149,15 +149,15 @@ flowchart TD
 
 ### 2h. Tool adapters (host config to guest decoy)
 
-Each `arkham-tool-*` crate exposes one `adapt` returning `RewriteAdapted` (talos returns `TalosAdapted`). `arkham_nats::adapt` returns `AdaptedNats`. `arkham-session` calls them while preparing a session. Their grant fragments are written under `GRANTS_STATE_DIR` and merged before `grants::resolve`.
+Each `arkham-tool-*` crate exposes one `adapt` returning `RewriteAdapted` (talos returns `TalosAdapted`). `arkham_nats::adapt` returns `AdaptedNats`; `arkham_ssh::adapt` returns `RewriteAdapted`. `arkham-session` calls them while preparing a session. Their grant fragments are written under `GRANTS_STATE_DIR` and merged before `grants::resolve`.
 
 ### 2i. Protocol crates: `transport/protocol.rs`
 
 | Item | Role |
 |---|---|
-| `Protocol` | `schemes()`, `route(&ConnectionRule) -> Box<dyn Route>`, and `routes(&[&ConnectionRule])`, which hands a crate all its rules at once (NATS overrides it so rules on one endpoint share CONNECT): the scheme a rule's connection string states picks the crate |
+| `Protocol` | `schemes()` and `routes(&ResolvedConfig, &[&ConnectionRule])`: the scheme a rule's connection string states picks the crate, which builds one route per rule (`parse_each` parses each alone; NATS pools rules that share an endpoint). `arkham-ssh` claims no scheme and builds its routes from the config's `Grant::Ssh` entries |
 | `Route` | `covers(host, port)` and `serve(guest, Conn) -> Result<(), arkham_transport::Error>`: one parsed rule, served by the crate that parsed it |
-| `Conn<'a>` | `{ host, initial, budget, mint, fwmark, tls }`: what a route reads of one guest stream. The proxy builds it from `CandidateParams::conn`; `open_flagged` and the protocol crate's TLS legs read it. |
+| `Conn<'a>` | `{ host, dial_host, port, initial, budget, mint, fwmark, tls }`: what a route reads of one guest stream. The proxy builds it from `CandidateParams::conn`; `open_flagged` and the protocol crate's TLS legs read it. |
 | `Snapshot` | Resolved config plus its routes, built in `ProxyState::new` and `register_project` (`proxy/snapshot.rs`) |
 
 The face lists the crates in `PROTOCOLS` (`src/main.rs`) and passes their schemes to `arkham_fnox::resolve`, `arkham_config::resolve`, and `prepare_session`, which classify a rule by them. `expect` checks the routes first, grouped by protocol in `PROTOCOLS` order and in rule order within each, then the proxy's own protocol lookups. The end-to-end tests that drive a protocol crate through the proxy live in the project's `tests/e2e/` target (one module per protocol, fixtures in `tests/e2e/support.rs`), because only the `arkham` package sees both. Property tests drive a machine through the `arkham-test-support` split drivers.
@@ -169,7 +169,7 @@ The face lists the crates in `PROTOCOLS` (`src/main.rs`) and passes their scheme
 | http | `http/transport.rs`, `http/machine.rs` | `HttpTransport` → `http_pair` → `relay_guarded` | No grant: `raw_tcp_pair` |
 | https | `http/transport.rs`, `http/machine.rs`, `http/h2.rs` | rama/boring, §2c | Mint and plugins |
 | tcp | `tcp/` | `TcpTransport` → `Raw` → `relay_guarded` | Reference implementation |
-| ssh | `ssh/transport.rs`, `ssh/legs.rs` | russh on both legs | No `TlsHalves`, no engine. Own `DashMap` key cache. |
+| ssh | `crates/arkham-ssh` | `Route::serve` → SSH-2.0 banner or `splice` → russh on both legs | Own crate, with the ssh config adapter. No `TlsHalves`, no engine. Own `DashMap` key cache |
 | postgres | `crates/arkham-postgres` | `Route::serve` → `read_guest_opening`, `request_upstream_tls` → `settle` → `auth::settle` → `relay_guarded` | Own crate. ALPN `postgresql`; `client_builder` uses `EgressCertVerifier` for libpq sslmodes |
 | redis | `crates/arkham-redis` | `Route::serve` → `open_flagged` → `settle` → `relay_guarded` | Own crate |
 | smtp | `crates/arkham-smtp` | `Route::serve` → `open_flagged` → `settle` → `Dialogue::open` (cleartext guest) or `Dialogue::relay` | Own crate. `STARTTLS` upgrades inside the opening; replies redact through `Raw::from_pairs` |
@@ -189,8 +189,8 @@ A new protocol still edits these:
 
 - `proxy/transports/engine/mod.rs` re-exports the proxy's protocol machines.
 - `transport/engine/scan.rs` `grant_pattern` lists every `Grant` variant.
-- `identity.rs` `Expect` has one arm per protocol, and `expect` and `Expect::serve` match on it.
-- `lib.rs` `ProxyState` has one transport field per protocol.
+- `identity.rs` `Expect` has one arm per proxy-owned protocol, and `expect` and `Expect::serve` match on it.
+- `lib.rs` `ProxyState` has one transport field per proxy-owned protocol.
 - `grants/scope.rs` and `grants/resolve.rs`.
 
 Cleartext swaps the same credential as TLS. `proxy/cleartext_guard.rs` is a test that fails if a cleartext-only refusal comes back.
@@ -208,15 +208,14 @@ flowchart LR
   CS --> E{expect}
   CAP --> E
   TS --> E
-  E -->|Splice| SPL[tcp::splice]
+  E -->|Splice| SPL[arkham_transport::splice]
   E -->|Raw| TCP[TcpTransport]
   E -->|Tls| HTTPS[HttpsTransport]
   E -->|Plain| HTTP[HttpTransport]
   E -->|Route| R["protocol crate Route"]
-  E -->|Ssh| SSH[SshTransport]
 ```
 
-`expect` checks the protocol lookups first (protocol-crate routes, ssh), then https, http and tcp endpoints, and otherwise splices. CONNECT with no grant is spliced in `dispatch` before `serve_connect_stream`. `serve_captured_stream` selects the session's snapshot with `Projects::snapshot_for(cgroup)`; cgroup 0 or an unknown id uses the process-level snapshot.
+`expect` checks the protocol-crate routes first, then https, http and tcp endpoints, and otherwise splices. CONNECT with no grant is spliced in `dispatch` before `serve_connect_stream`. `serve_captured_stream` selects the session's snapshot with `Projects::snapshot_for(cgroup)`; cgroup 0 or an unknown id uses the process-level snapshot.
 
 A granted HTTPS request captured by eBPF:
 

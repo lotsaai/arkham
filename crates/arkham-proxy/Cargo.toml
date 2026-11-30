@@ -10,7 +10,6 @@ publish = false
 [dependencies]
 base64 = { workspace = true }
 bytes = { workspace = true }
-dashmap = { workspace = true }
 arkham-config = { workspace = true }
 arkham-pki = { workspace = true }
 arkham-plugin = { workspace = true }
@@ -18,7 +17,6 @@ arkham-transport = { workspace = true }
 httlib-hpack = { workspace = true }
 httparse = { workspace = true }
 rama = { workspace = true, features = ["boring", "tcp", "haproxy"] }
-russh = { workspace = true }
 rustls = { workspace = true }
 secrecy = { workspace = true }
 thiserror = { workspace = true }

@@ -151,6 +151,15 @@ pub struct SshScope {
   pub guest_key: PathBuf,
 }
 
+impl SshScope {
+  /// Whether this entry covers a destination. `host` None matches any host
+  /// on the port: transparent capture knows the port before the host.
+  #[must_use]
+  pub fn covers(&self, host: Option<&str>, port: u16) -> bool {
+    self.port == port && host.is_none_or(|host| self.host.matches(host))
+  }
+}
+
 /// Upstream trust anchor an entry names with `sslrootcert`: a PEM path, or
 /// libpq's `system` spelling for the platform trust store.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

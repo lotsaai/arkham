@@ -11,8 +11,8 @@ mod transport;
 #[cfg(test)]
 mod fixture;
 
-use arkham_config::{ConnectionRule, downstream_covers};
-use arkham_transport::{BoxFuture, Conn, Error as TransportError, GuestStream, Protocol, Route, RuleError};
+use arkham_config::{ConnectionRule, ResolvedConfig, downstream_covers};
+use arkham_transport::{BoxFuture, Conn, Error as TransportError, GuestStream, Protocol, Rejected, Route, parse_each};
 
 use config::PostgresRoute;
 
@@ -28,8 +28,8 @@ impl Protocol for Postgres {
     &["postgres"]
   }
 
-  fn route(&self, rule: &ConnectionRule) -> Result<Box<dyn Route>, RuleError> {
-    Ok(Box::new(PostgresRoute::parse(rule)?))
+  fn routes<'r>(&self, _config: &ResolvedConfig, rules: &[&'r ConnectionRule]) -> Result<Vec<Box<dyn Route>>, Rejected<'r>> {
+    parse_each(rules, PostgresRoute::parse)
   }
 }
 

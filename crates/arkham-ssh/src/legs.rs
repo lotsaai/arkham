@@ -109,12 +109,12 @@ impl LegKeys {
   /// when either key file cannot be read or parsed.
   pub(crate) fn load(files: SshLegsFiles<'_>) -> Result<Self, Error> {
     let host_key = Arc::new(arkham_pki::load_or_generate_host_key(files.host_key)?.into_private());
-    let identity_text = std::fs::read_to_string(files.identity).map_err(|source| Error::SshRead {
+    let identity_text = std::fs::read_to_string(files.identity).map_err(|source| Error::Read {
       path: files.identity.to_path_buf(),
       source,
     })?;
     let identity = Arc::new(decode_secret_key(&identity_text, None).map_err(RusshError::from)?);
-    let guest_line = std::fs::read_to_string(files.guest_key).map_err(|source| Error::SshRead {
+    let guest_line = std::fs::read_to_string(files.guest_key).map_err(|source| Error::Read {
       path: files.guest_key.to_path_buf(),
       source,
     })?;

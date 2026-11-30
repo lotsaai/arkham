@@ -1,14 +1,15 @@
 //! The contract a protocol crate implements. A protocol crate claims URL
-//! schemes; the proxy hands it each connection-string rule stating one of
-//! them and serves the routes it returns. The proxy holds `&dyn Protocol`
-//! and `Box<dyn Route>` and names no protocol crate.
+//! schemes; the proxy hands it the resolved config and each
+//! connection-string rule stating one of them, and serves the routes it
+//! returns. The proxy holds `&dyn Protocol` and `Box<dyn Route>` and names
+//! no protocol crate.
 
 use std::error::Error as StdError;
 use std::fmt::Debug;
 use std::pin::Pin;
 use std::time::Duration;
 
-use arkham_config::ConnectionRule;
+use arkham_config::{ConnectionRule, ResolvedConfig};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::halves::TlsCache;
@@ -27,13 +28,17 @@ pub trait GuestStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> GuestStream for T {}
 
 /// What the proxy knows about one guest stream and hands a [`Route`]: the
-/// identity, the replay buffer, and the shared state a TLS leg and the
-/// dial read.
+/// identity, the dial target, the replay buffer, and the shared state a TLS
+/// leg and the dial read.
 #[derive(Clone, Copy, Debug)]
 pub struct Conn<'a> {
   /// Identity the ingress already knows, or `None` when only the capture
   /// destination is known and the identity has to be read from the protocol.
   pub host: Option<&'a str>,
+  /// The destination the guest dialed.
+  pub dial_host: &'a str,
+  /// The port the guest dialed.
+  pub port: u16,
   /// Pipelined bytes read past the ingress head.
   pub initial: &'a [u8],
   /// Budget for one handshake.
@@ -46,31 +51,43 @@ pub struct Conn<'a> {
   pub tls: &'a TlsCache,
 }
 
+/// A rule a protocol crate rejects, with why.
+pub type Rejected<'r> = (&'r ConnectionRule, RuleError);
+
 /// A protocol crate. The binary lists each one once.
 pub trait Protocol: Send + Sync {
   /// Schemes this crate claims in a rule's connection string.
   fn schemes(&self) -> &'static [&'static str];
 
-  /// Parse one connection-string rule into this crate's own config.
+  /// Build this crate's routes: one per connection-string rule it claims,
+  /// in rule order, plus any it serves from the grants `config` resolved.
   ///
   /// # Errors
   ///
-  /// Returns an error when the rule breaks this crate's connection-string law.
-  fn route(&self, rule: &ConnectionRule) -> Result<Box<dyn Route>, RuleError>;
+  /// Returns the first rule that breaks this crate's connection-string law.
+  fn routes<'r>(&self, config: &ResolvedConfig, rules: &[&'r ConnectionRule]) -> Result<Vec<Box<dyn Route>>, Rejected<'r>>;
+}
 
-  /// Parse every rule this crate claims, in rule order, into one route per
-  /// rule. The default parses each rule alone; a crate whose rules share
-  /// an endpoint overrides it so each route knows the others.
-  ///
-  /// # Errors
-  ///
-  /// Returns the first rule this crate rejects, with why.
-  fn routes<'r>(&self, rules: &[&'r ConnectionRule]) -> Result<Vec<Box<dyn Route>>, (&'r ConnectionRule, RuleError)> {
-    rules
-      .iter()
-      .map(|rule| self.route(rule).map_err(|source| (*rule, source)))
-      .collect()
-  }
+/// One route per rule, each parsed alone by `parse`.
+///
+/// # Errors
+///
+/// Returns the first rule `parse` rejects, with why.
+pub fn parse_each<'r, R, E>(
+  rules: &[&'r ConnectionRule],
+  parse: impl Fn(&ConnectionRule) -> Result<R, E>,
+) -> Result<Vec<Box<dyn Route>>, Rejected<'r>>
+where
+  R: Route + 'static,
+  E: StdError + Send + Sync + 'static,
+{
+  rules
+    .iter()
+    .map(|rule| match parse(rule) {
+      Ok(route) => Ok(Box::new(route) as Box<dyn Route>),
+      Err(source) => Err((*rule, Box::new(source) as RuleError)),
+    })
+    .collect()
 }
 
 /// One rule's config, served by the protocol crate that parsed it.

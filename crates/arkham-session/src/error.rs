@@ -18,7 +18,7 @@ pub enum Error {
   Git(#[from] arkham_tool_git::Error),
   /// SSH adaptation failed.
   #[error(transparent)]
-  Ssh(#[from] arkham_tool_ssh::Error),
+  Ssh(#[from] arkham_ssh::Error),
   /// NATS adaptation failed.
   #[error(transparent)]
   Nats(#[from] arkham_nats::Error),

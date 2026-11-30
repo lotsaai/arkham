@@ -7,6 +7,7 @@ use arkham_nats::Nats;
 use arkham_postgres::Postgres;
 use arkham_redis::Redis;
 use arkham_smtp::Smtp;
+use arkham_ssh::Ssh;
 use arkham_transport::Protocol;
 
 mod amqp;
@@ -18,4 +19,4 @@ mod smtp;
 mod support;
 
 /// The protocols the proxy under test serves, as the binary lists them.
-const PROTOCOLS: &[&dyn Protocol] = &[&Amqp, &Ldap, &Nats, &Postgres, &Redis, &Smtp];
+const PROTOCOLS: &[&dyn Protocol] = &[&Amqp, &Ldap, &Nats, &Postgres, &Redis, &Smtp, &Ssh];

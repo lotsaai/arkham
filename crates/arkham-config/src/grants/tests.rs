@@ -348,11 +348,16 @@ fn ssh_rule_resolves_with_its_key_material() {
 fn transparent_capture_finds_the_ssh_scope_before_the_host_is_known() {
   let cfg = cfg_with_ssh(&["ssh://git.example:2222"], ssh_material("ssh://git.example:2222"));
   let resolved = resolve(&cfg, &[]).unwrap();
-  let grant = &resolved.grants[0];
-  let scope = grant.ssh(None, 2222).expect("the port alone narrows the scope");
+  let Some(Grant::Ssh { allow }) = resolved.grants.first() else {
+    panic!("an ssh rule resolves to an ssh grant");
+  };
+  let [scope] = allow.as_slice() else {
+    panic!("one ssh entry");
+  };
+  assert!(scope.covers(None, 2222), "the port alone narrows the scope");
   assert!(matches!(&scope.host, HostPat::Exact(host) if host == "git.example"));
-  assert!(grant.ssh(Some("elsewhere.example"), 2222).is_none());
-  assert!(grant.ssh(None, 22).is_none());
+  assert!(!scope.covers(Some("elsewhere.example"), 2222));
+  assert!(!scope.covers(None, 22));
 }
 
 #[test]

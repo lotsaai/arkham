@@ -12,7 +12,7 @@ use std::path::Path;
 pub(crate) const ADAPTER_BLOB_PREFIXES: &[&str] = &[
   arkham_tool_kube::BLOB_PREFIX_KUBE,
   arkham_tool_talos::BLOB_PREFIX_TALOS,
-  arkham_tool_ssh::BLOB_PREFIX_SSH,
+  arkham_ssh::BLOB_PREFIX_SSH,
   arkham_tool_git::BLOB_PREFIX_GIT,
   arkham_nats::BLOB_PREFIX_NATS,
 ];

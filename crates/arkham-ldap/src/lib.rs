@@ -14,8 +14,8 @@ mod props;
 #[cfg(test)]
 mod relay_tests;
 
-use arkham_config::{ConnectionRule, downstream_covers};
-use arkham_transport::{BoxFuture, Conn, Error as TransportError, GuestStream, Protocol, Route, RuleError};
+use arkham_config::{ConnectionRule, ResolvedConfig, downstream_covers};
+use arkham_transport::{BoxFuture, Conn, Error as TransportError, GuestStream, Protocol, Rejected, Route, parse_each};
 
 use config::LdapRoute;
 
@@ -30,8 +30,8 @@ impl Protocol for Ldap {
     &["ldap", "ldaps"]
   }
 
-  fn route(&self, rule: &ConnectionRule) -> Result<Box<dyn Route>, RuleError> {
-    Ok(Box::new(LdapRoute::parse(rule)?))
+  fn routes<'r>(&self, _config: &ResolvedConfig, rules: &[&'r ConnectionRule]) -> Result<Vec<Box<dyn Route>>, Rejected<'r>> {
+    parse_each(rules, LdapRoute::parse)
   }
 }
 

@@ -2,7 +2,7 @@ use arkham_config::Scheme;
 
 use arkham_transport::{Direction, Raw};
 use arkham_transport::{dial_marked, relay_guarded};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::super::PairCtx;
 use super::super::{ServeStream, Transport};
@@ -13,11 +13,9 @@ use crate::Error;
 pub struct TcpTransport;
 
 impl Transport for TcpTransport {
-  type Scope = ();
-
   /// The `tcp://` arm: nothing is read, the machines scan as the stream
   /// arrives.
-  async fn serve<G>(&self, ServeStream { guest, params, .. }: ServeStream<'_, G, ()>) -> Result<(), Error>
+  async fn serve<G>(&self, ServeStream { guest, params }: ServeStream<'_, G>) -> Result<(), Error>
   where
     G: AsyncRead + AsyncWrite + Unpin,
   {
@@ -27,21 +25,6 @@ impl Transport for TcpTransport {
     relay_guarded(guest, upstream, &mut downstream_machine, &mut upstream_machine, params.initial, &[]).await?;
     Ok(())
   }
-}
-
-/// Copy bytes unchanged, replaying whatever was already read past the ingress
-/// head so no guest byte is dropped. Every vertical that declines a stream
-/// hands it here.
-pub async fn splice<G>(mut guest: G, dial_host: &str, port: u16, fwmark: Option<u32>, read: &[u8]) -> Result<(), Error>
-where
-  G: AsyncRead + AsyncWrite + Unpin,
-{
-  let mut upstream = dial_marked(dial_host, port, fwmark).await?;
-  if !read.is_empty() {
-    upstream.write_all(read).await?;
-  }
-  tokio::io::copy_bidirectional(&mut guest, &mut upstream).await?;
-  Ok(())
 }
 
 /// Cleartext non-HTTP bytes: raw equal-length swap on tcp grants.

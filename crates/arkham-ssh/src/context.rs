@@ -18,33 +18,10 @@ use arkham_pki::SshKey;
 
 use arkham_tool_config::{DecoyFile, GRANTS_STATE_DIR, GrantFragment, RewriteAdapted, render_fragment, rewrite_label};
 
+use crate::Result;
+
 /// Prefix for SSH identity material.
 pub const BLOB_PREFIX_SSH: &str = "ssh-";
-
-/// SSH configuration adaptation failure.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-  /// Shared tool configuration failure.
-  #[error(transparent)]
-  Shared(#[from] arkham_tool_config::Error),
-  /// SSH key generation or encoding failure.
-  #[error(transparent)]
-  Pki(#[from] arkham_pki::Error),
-}
-
-/// Result of SSH configuration adaptation.
-pub type Result<T> = std::result::Result<T, Error>;
-
-impl Error {
-  /// Return a safe registration failure category.
-  #[must_use]
-  pub fn registration_summary(&self) -> &'static str {
-    match self {
-      Self::Shared(source) => source.registration_summary(),
-      Self::Pki(_) => "configuration could not be read",
-    }
-  }
-}
 
 /// One `Host` block as the config states it.
 #[derive(Debug, Default)]

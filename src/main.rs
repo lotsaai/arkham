@@ -23,6 +23,7 @@ use arkham_postgres::Postgres;
 use arkham_proxy::ProxyState;
 use arkham_redis::Redis;
 use arkham_smtp::Smtp;
+use arkham_ssh::Ssh;
 use arkham_transport::Protocol;
 use clap::{Parser, Subcommand};
 
@@ -78,8 +79,8 @@ enum Command {
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Protocol crates this binary serves. The scheme a rule's connection string
-/// states picks one.
-const PROTOCOLS: &[&dyn Protocol] = &[&Amqp, &Ldap, &Nats, &Postgres, &Redis, &Smtp];
+/// states picks one; `ssh` serves the `ssh://` grants config resolved.
+const PROTOCOLS: &[&dyn Protocol] = &[&Amqp, &Ldap, &Nats, &Postgres, &Redis, &Smtp, &Ssh];
 
 /// Schemes the protocol crates claim.
 fn claimed_schemes() -> Vec<&'static str> {
