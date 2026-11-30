@@ -11,6 +11,7 @@ publish = false
 actson = { workspace = true }
 arkham-config = { workspace = true }
 arkham-paths = { workspace = true }
+arkham-pki = { workspace = true }
 arkham-tool-config = { workspace = true }
 arkham-transport = { workspace = true }
 atoi = { workspace = true }
@@ -31,7 +32,6 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-arkham-pki = { workspace = true }
 arkham-test-support = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }

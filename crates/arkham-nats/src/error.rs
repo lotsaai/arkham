@@ -7,6 +7,7 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::result::Result as StdResult;
 use std::str::Utf8Error;
 
+use arkham_pki::Error as PkiError;
 use arkham_tool_config::Error as ToolError;
 use regex::Error as RegexError;
 use url::ParseError as UrlError;
@@ -155,6 +156,9 @@ pub enum Error {
   /// A shared adapter operation failed.
   #[error(transparent)]
   Shared(#[from] ToolError),
+  /// A decoy client pair could not be minted.
+  #[error(transparent)]
+  Pki(#[from] PkiError),
   /// The credentials parser could not be initialized.
   #[error("NATS credentials parser could not be initialized")]
   CredentialsRegex {
@@ -178,7 +182,7 @@ impl Error {
   pub fn registration_summary(&self) -> &'static str {
     match self {
       Self::Shared(source) => source.registration_summary(),
-      Self::CredentialsRegex { .. } => "configuration could not be read",
+      Self::CredentialsRegex { .. } | Self::Pki(_) => "configuration could not be read",
       _ => "registration failed",
     }
   }

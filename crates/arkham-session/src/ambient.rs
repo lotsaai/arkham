@@ -208,26 +208,25 @@ impl AmbientDeriver<'_> {
     }
   }
 
-  /// The selected NATS CLI context under `~/.config/nats`.
+  /// Every NATS CLI context under `~/.config/nats`, each its own decoy twin.
   ///
   /// # Errors
   ///
-  /// Returns an error when the twin output cannot be written. A context
-  /// that does not map warns and derives nothing.
+  /// Returns an error when a context cannot be rewritten, the guest CA cannot
+  /// be loaded, or a twin output cannot be written.
   fn nats(&mut self) -> Result<(), Error> {
     let root = self.host_home.join(".config").join("nats");
-    let selected = root.join("context.txt");
-    if self.declared.iter().any(|path| path == &root || path.starts_with(&root)) || !selected.is_file() {
+    if self.declared.iter().any(|path| path == &root || path.starts_with(&root)) || !root.join("context").is_dir() {
       return Ok(());
     }
-    match nats::adapt(&root, self.home, self.host_home) {
-      Ok(Some(found)) => self.collector.twin(found.adapted, "nats-context", &found.context_dest),
-      Ok(None) => Ok(()),
-      Err(err) => {
-        tracing::warn!(source = %root.display(), %err, "nats source skipped");
-        Ok(())
-      }
+    let (home, host_home) = (self.home, self.host_home);
+    let contexts = nats::adapt(&root, home, host_home, self.ca()?)?;
+    for context in contexts {
+      self
+        .collector
+        .twin(vec![context.adapted], &context.twin_name, &context.context_dest)?;
     }
+    Ok(())
   }
 
   /// The kubeconfig and talosconfig at their default paths, honoring a
@@ -288,8 +287,8 @@ impl AmbientDeriver<'_> {
     Ok(())
   }
 
-  /// The guest CA for the kubeconfig and talosconfig adapters, loaded on
-  /// first use.
+  /// The guest CA for the kubeconfig, talosconfig, and NATS adapters, loaded
+  /// on first use.
   ///
   /// # Errors
   ///
@@ -298,7 +297,7 @@ impl AmbientDeriver<'_> {
   fn ca(&mut self) -> Result<&CertAuthority, Error> {
     if self.ca.is_none() {
       self.ca = Some(load_guest_ca(
-        "ambient kubeconfig derivation needs the arkham config directory to load the CA from",
+        "ambient kubeconfig, talosconfig, and nats derivation needs the arkham config directory to load the CA from",
       )?);
     }
     self.ca.as_ref().ok_or_else(|| Error::ConfigDir {
@@ -553,10 +552,10 @@ mod tests {
     assert!(!mounted_text(&derived.outputs, "context/demo.json").contains(&seed));
   }
 
-  /// The selected `~/.config/nats` context becomes one grant. The guest
-  /// mounts that context only.
+  /// Every `~/.config/nats` context becomes its own decoy twin and grant,
+  /// beside the selection.
   #[tokio::test]
-  async fn derive_sources_mounts_the_selected_nats_context() {
+  async fn derive_sources_mounts_every_nats_context() {
     let host = tempdir().unwrap();
     token_context(host.path());
     let work = tempdir().unwrap();
@@ -576,10 +575,13 @@ mod tests {
     .await
     .unwrap();
     let containers: Vec<String> = outputs.mounts.iter().map(|mount| mount.container.display().to_string()).collect();
-    for expected in ["/home/eng/.config/nats/context.txt", "/home/eng/.config/nats/context/demo.json"] {
+    for expected in [
+      "/home/eng/.config/nats/context.txt",
+      "/home/eng/.config/nats/context/demo.json",
+      "/home/eng/.config/nats/context/other.json",
+    ] {
       assert!(containers.contains(&expected.to_string()), "{expected} missing from {containers:?}");
     }
-    assert!(!containers.iter().any(|path| path.ends_with("other.json")), "{containers:?}");
     let context = outputs
       .mounts
       .iter()
@@ -588,8 +590,9 @@ mod tests {
     let twin = fs::read_to_string(&context.host).unwrap();
     assert!(twin.contains("app"), "{twin}");
     assert!(!twin.contains("real-token"), "{twin}");
-    assert!(outputs.grants.iter().any(|grant| grant.fragment.contains("real-token")));
-    assert!(!outputs.grants.iter().any(|grant| grant.fragment.contains("other-real")));
+    for real in ["real-token", "other-real"] {
+      assert!(outputs.grants.iter().any(|grant| grant.fragment.contains(real)), "{real}");
+    }
   }
 
   /// A declared path under `~/.config/nats` stays with that declaration.
