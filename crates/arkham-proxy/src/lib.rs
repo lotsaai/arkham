@@ -44,7 +44,6 @@ mod projects;
 mod snapshot;
 mod transports;
 
-use transports::AmqpTransport;
 use transports::NatsTransport;
 use transports::SshTransport;
 use transports::TcpTransport;
@@ -75,7 +74,6 @@ pub struct ProxyState {
   tcp: TcpTransport,
   ssh: SshTransport,
   nats: NatsTransport,
-  amqp: AmqpTransport,
   mint: MintBucket,
   /// Runtime token-mint store. Clones share the pair map.
   mint_store: MintStore,
@@ -171,7 +169,6 @@ impl ProxyState {
       tcp: TcpTransport,
       ssh: SshTransport::default(),
       nats: NatsTransport::new(tls.clone()),
-      amqp: AmqpTransport::new(tls.clone()),
       mint: MintBucket::new(),
       mint_store: MintStore::default(),
       fwmark: None,

@@ -75,7 +75,7 @@ flowchart TD
 
 | Item | Role |
 |---|---|
-| `open_flagged` / `FlaggedScope` / `FlaggedOpen` | Guest TLS opening when the scope is TLS, then `dial_marked` upstream; reads a `Conn`. `FlaggedScope` is implemented for AMQP, and by `arkham-redis`, `arkham-smtp` and `arkham-ldap`. |
+| `open_flagged` / `FlaggedScope` / `FlaggedOpen` | Guest TLS opening when the scope is TLS, then `dial_marked` upstream; reads a `Conn`. `FlaggedScope` is implemented by `arkham-redis`, `arkham-smtp`, `arkham-ldap` and `arkham-amqp`. |
 | `Settled` | `Clear`, `GuestTls`, `ServerTls`, `Both` |
 | `relay_settled!` | Relays whichever `Settled` combination came back |
 
@@ -129,9 +129,9 @@ flowchart TD
 
 ### 2e. Grants: `arkham-config/src/grants/`
 
-- `scope.rs`: `HostPat` (`Exact`, `Wildcard`, `Any`), `Scheme` (7 variants; `arkham schemes` prints them plus the schemes protocol crates claim), `Credential`, `GuestTlsMode`, `EndpointScope` and its `FromStr`, `SshScope`, `RootCert`.
-- `resolve.rs`: `Grant` (`Token`, `Nats`, `Amqp`, `Ssh`); `Grant::matches`, `endpoint`, and one lookup per protocol; `uri_match`; `resolve` into `ResolvedConfig`; `GrantCollector` with `connection_string`, `claimed_connection`, `ssh`, `token`; `ConnectionRule`; `decoy_for_rule` (equal length for `tcp://`).
-- `<p>.rs` for nats, amqp: leg and scope types, `from_strings`, `matches`, `grant`.
+- `scope.rs`: `HostPat` (`Exact`, `Wildcard`, `Any`), `Scheme` (5 variants; `arkham schemes` prints them plus the schemes protocol crates claim), `Credential`, `GuestTlsMode`, `EndpointScope` and its `FromStr`, `SshScope`, `RootCert`.
+- `resolve.rs`: `Grant` (`Token`, `Nats`, `Ssh`); `Grant::matches`, `endpoint`, and one lookup per protocol; `uri_match`; `resolve` into `ResolvedConfig`; `GrantCollector` with `connection_string`, `claimed_connection`, `ssh`, `token`; `ConnectionRule`; `decoy_for_rule` (equal length for `tcp://`).
+- `nats.rs`: leg and scope types, `from_strings`, `matches`, `grant`.
 - `RuleCfg::value_scheme` in `config.rs` routes connection-string values to `GrantCollector::connection_string`. `RuleCfg::claimed_scheme` routes the schemes protocol crates claim to `ConnectionRule`, unparsed; fnox reads the same split through `RuleCfg::is_connection_string`.
 - `mod.rs` is module declarations and re-exports only.
 
@@ -175,14 +175,14 @@ The face lists the crates in `PROTOCOLS` (`src/main.rs`) and passes their scheme
 | redis | `crates/arkham-redis` | `Route::serve` → `open_flagged` → `settle` → `relay_guarded` | Own crate |
 | smtp | `crates/arkham-smtp` | `Route::serve` → `open_flagged` → `settle` → `Dialogue::open` (cleartext guest) or `Dialogue::relay` | Own crate. `STARTTLS` upgrades inside the opening; replies redact through `Raw::from_pairs` |
 | ldap | `crates/arkham-ldap` | `Route::serve` → `open_flagged` → `relay_stop` → StartTLS, or `settle` → `relay_guarded` | Own crate. A cleartext opening reads only the first message to recognize `StartTLS` |
-| amqp | `amqp/` | `open_flagged` → `relay_guarded` | |
+| amqp | `crates/arkham-amqp` | `Route::serve` → `open_flagged` → `settle` → `relay_guarded` | Own crate. No in-band upgrade; each string's scheme states its leg |
 | nats | `nats/` | Own `ServerLeg`, `after_info`, `handshake_first` | Not on `FlaggedScope` |
 | kube, talos | none | `Grant::Token` with an `https://` allow entry plus per-host mTLS | Adapter crates only |
 | git, jj | none | HTTPS token grants plus SSH grants | Adapter crates only |
 
 ### Duplication
 
-Each `grants/<p>.rs` (amqp), `arkham-postgres/src/config.rs`, `arkham-redis/src/config.rs`, `arkham-smtp/src/config.rs`, and `arkham-ldap/src/config.rs` defines its own leg and scope struct with the same host, port, password, TLS flag, cert and `guest_tls` fields. No shared type exists.
+`grants/nats.rs`, `arkham-postgres/src/config.rs`, `arkham-redis/src/config.rs`, `arkham-smtp/src/config.rs`, `arkham-ldap/src/config.rs`, and `arkham-amqp/src/config.rs` each define their own leg and scope struct with the same host, port, password, TLS flag, cert and `guest_tls` fields. No shared type exists.
 
 ### Protocol knowledge in shared files
 
@@ -213,12 +213,12 @@ flowchart LR
   E -->|Raw| TCP[TcpTransport]
   E -->|Tls| HTTPS[HttpsTransport]
   E -->|Plain| HTTP[HttpTransport]
-  E -->|"Nats, Amqp"| P["protocol Transport"]
+  E -->|Nats| P["protocol Transport"]
   E -->|Route| R["protocol crate Route"]
   E -->|Ssh| SSH[SshTransport]
 ```
 
-`expect` checks the protocol lookups first (protocol-crate routes, nats, amqp, ssh), then https, http and tcp endpoints, and otherwise splices. CONNECT with no grant is spliced in `dispatch` before `serve_connect_stream`. `serve_captured_stream` selects the session's snapshot with `Projects::snapshot_for(cgroup)`; cgroup 0 or an unknown id uses the process-level snapshot.
+`expect` checks the protocol lookups first (protocol-crate routes, nats, ssh), then https, http and tcp endpoints, and otherwise splices. CONNECT with no grant is spliced in `dispatch` before `serve_connect_stream`. `serve_captured_stream` selects the session's snapshot with `Projects::snapshot_for(cgroup)`; cgroup 0 or an unknown id uses the process-level snapshot.
 
 A granted HTTPS request captured by eBPF:
 

@@ -6,14 +6,12 @@
 //! strategy in one place. The shared TLS leg, relay, and needle engine live
 //! in `arkham-transport`.
 
-mod amqp;
 mod engine;
 mod http;
 mod nats;
 mod ssh;
 mod tcp;
 
-pub use amqp::transport::AmqpTransport;
 #[cfg(test)]
 pub use http::machine::Http;
 pub use http::transport::{HttpTransport, HttpsTransport, MAX_HEAD, http_pair};

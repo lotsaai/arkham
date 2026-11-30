@@ -14,7 +14,7 @@ pub(super) use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub(super) use tokio::net::{TcpListener, TcpStream};
 pub(super) use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-pub(super) use super::super::{Error, ProxyState, bind_explicit, parse_authority, serve, serve_connect_stream, serve_transparent_stream};
+pub(super) use super::super::{ProxyState, bind_explicit, parse_authority, serve, serve_connect_stream, serve_transparent_stream};
 pub(super) use crate::transports::Http;
 pub(super) use arkham_transport::relay_guarded;
 pub(super) use arkham_transport::{Direction, Rewritten, Wire};

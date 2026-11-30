@@ -9,7 +9,6 @@ publish = false
 
 [dependencies]
 actson = { workspace = true }
-amq-protocol = { workspace = true }
 atoi = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
@@ -18,7 +17,6 @@ arkham-config = { workspace = true }
 arkham-pki = { workspace = true }
 arkham-plugin = { workspace = true }
 arkham-transport = { workspace = true }
-fe2o3-amqp-types = { workspace = true }
 httlib-hpack = { workspace = true }
 httparse = { workspace = true }
 memchr = { workspace = true }
@@ -26,7 +24,6 @@ rama = { workspace = true, features = ["boring", "tcp", "haproxy"] }
 russh = { workspace = true }
 rustls = { workspace = true }
 secrecy = { workspace = true }
-serde_amqp = { workspace = true }
 serde_json = { workspace = true }
 strum = { workspace = true }
 thiserror = { workspace = true }
@@ -39,13 +36,11 @@ url = { workspace = true }
 arkham-test-support = { workspace = true }
 async-compat = { workspace = true }
 async-nats = { workspace = true }
-fe2o3-amqp = { workspace = true }
 futures = { workspace = true }
 h2 = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
-lapin = { workspace = true }
 nkeys = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }

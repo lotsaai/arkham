@@ -70,6 +70,7 @@ unused_result_ok = "warn"
 
 [workspace.dependencies]
 arkham-agent = { path = "crates/arkham-agent" }
+arkham-amqp = { path = "crates/arkham-amqp" }
 arkham-config = { path = "crates/arkham-config" }
 arkham-ebpf = { path = "crates/arkham-ebpf" }
 arkham-fnox = { path = "crates/arkham-fnox" }
@@ -194,6 +195,7 @@ zbus = { version = "6", default-features = false, features = ["proxy", "tokio"] 
 
 [dependencies]
 arkham-agent = { workspace = true }
+arkham-amqp = { workspace = true }
 arkham-config = { workspace = true }
 arkham-fnox = { workspace = true }
 arkham-launch-plan = { workspace = true }
@@ -223,10 +225,15 @@ tracing-subscriber = { workspace = true }
 arkham-ebpf = { workspace = true }
 
 [dev-dependencies]
+amq-protocol = { workspace = true }
 arkham-test-support = { workspace = true }
+async-compat = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
+fe2o3-amqp = { workspace = true }
+fe2o3-amqp-types = { workspace = true }
 futures = { workspace = true }
+lapin = { workspace = true }
 ldap3 = { workspace = true }
 lettre = { workspace = true }
 pgwire = { workspace = true, features = ["server-api-aws-lc-rs"] }

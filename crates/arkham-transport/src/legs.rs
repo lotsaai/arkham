@@ -1,4 +1,3 @@
-use arkham_config::AmqpScope;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -40,30 +39,6 @@ pub trait FlaggedScope {
   /// Whether the upstream leg is TLS from the first byte.
   fn is_upstream_tls(&self) -> bool;
 }
-
-macro_rules! flagged_scope {
-  ($($ty:ty),+ $(,)?) => {$(
-    impl FlaggedScope for $ty {
-      fn downstream_host(&self) -> &str {
-        self.downstream.host.as_str()
-      }
-      fn is_downstream_tls(&self) -> bool {
-        self.is_downstream_tls
-      }
-      fn upstream_host(&self) -> &str {
-        self.upstream.host.as_str()
-      }
-      fn upstream_port(&self) -> u16 {
-        self.upstream.port
-      }
-      fn is_upstream_tls(&self) -> bool {
-        self.is_upstream_tls
-      }
-    }
-  )+};
-}
-
-flagged_scope!(AmqpScope);
 
 /// Open the downstream leg and dial upstream. `Ok(None)` closes quietly.
 ///
