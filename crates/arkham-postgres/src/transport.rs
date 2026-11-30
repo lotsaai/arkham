@@ -324,6 +324,8 @@ mod tests {
         Box::new(guest),
         Conn {
           host: Some("localhost"),
+          dial_host: "localhost",
+          port: 5432,
           initial: &initial,
           budget: Duration::from_secs(1),
           mint: &mint,

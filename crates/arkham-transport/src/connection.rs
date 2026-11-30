@@ -20,7 +20,7 @@ use rama::tcp::stream::TokioTcpStream;
 use rama::tls::client::{ClientAuth, ClientAuthData};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::time::{Instant, timeout};
 
@@ -98,6 +98,25 @@ pub async fn dial_marked(host: &str, port: u16, fwmark: Option<u32>) -> IoResult
     }
   }
   Err(last_err)
+}
+
+/// Copy bytes unchanged, replaying whatever was already read past the ingress
+/// head so no guest byte is dropped. Every arm that declines a stream hands
+/// it here.
+///
+/// # Errors
+///
+/// Returns an error when the dial fails or either side of the copy fails.
+pub async fn splice<G>(mut guest: G, dial_host: &str, port: u16, fwmark: Option<u32>, read: &[u8]) -> Result<()>
+where
+  G: AsyncRead + AsyncWrite + Unpin,
+{
+  let mut upstream = dial_marked(dial_host, port, fwmark).await?;
+  if !read.is_empty() {
+    upstream.write_all(read).await?;
+  }
+  tokio::io::copy_bidirectional(&mut guest, &mut upstream).await?;
+  Ok(())
 }
 
 #[cfg(target_os = "linux")]

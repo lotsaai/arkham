@@ -9,8 +9,8 @@
 //! `match` on the picked protocol in the crate; every arm lives in its
 //! vertical under `transports/` or in a protocol crate behind [`Route`].
 
-use arkham_config::{Grant, ResolvedConfig, Scheme, SshScope};
-use arkham_transport::{Conn, Route};
+use arkham_config::{Grant, ResolvedConfig, Scheme};
+use arkham_transport::{Conn, Route, splice};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
 use std::time::Duration;
@@ -20,7 +20,6 @@ use crate::ProxyState;
 use crate::transports::MAX_HEAD;
 use crate::transports::ServeStream;
 use crate::transports::Transport;
-use crate::transports::splice;
 
 /// Connection-gating context for one candidate stream: targets, identity
 /// material, and the replay buffer. A struct, not eight params.
@@ -47,11 +46,14 @@ pub(crate) struct CandidateParams<'a> {
 
 impl<'a> CandidateParams<'a> {
   /// What a protocol crate's route reads of this stream: the identity, the
-  /// replay buffer, the handshake budget, and the shared TLS and dial state.
+  /// dial target, the replay buffer, the handshake budget, and the shared
+  /// TLS and dial state.
   #[must_use]
   pub(crate) fn conn(&self) -> Conn<'a> {
     Conn {
       host: self.host,
+      dial_host: self.dial_host,
+      port: self.port,
       initial: self.initial,
       budget: Duration::from_secs(self.snapshot.proxy.handshake_timeout_secs),
       mint: &self.state.mint,
@@ -70,10 +72,8 @@ pub(crate) enum Expect<'a> {
   Plain,
   /// A `tcp://` scope: opaque bytes, equal-length substitution, nothing read.
   Raw,
-  /// A connection-string rule a protocol crate parsed: that crate serves it.
+  /// A route a protocol crate built: that crate serves it.
   Route(&'a dyn Route),
-  /// An `ssh://` scope: the guest leg terminates here against a decoy key.
-  Ssh(&'a SshScope),
   Splice,
 }
 
@@ -91,7 +91,6 @@ impl PartialEq for Expect<'_> {
   fn eq(&self, other: &Self) -> bool {
     match (self, other) {
       (Expect::Route(a), Expect::Route(b)) => std::ptr::addr_eq(*a, *b),
-      (Expect::Ssh(a), Expect::Ssh(b)) => std::ptr::eq(*a, *b),
       (Expect::Tls, Expect::Tls) | (Expect::Plain, Expect::Plain) | (Expect::Raw, Expect::Raw) | (Expect::Splice, Expect::Splice) => true,
       _ => false,
     }
@@ -104,9 +103,6 @@ impl Eq for Expect<'_> {}
 pub(crate) fn expect<'a>(grants: &'a [Grant], routes: &'a [Box<dyn Route>], host: Option<&str>, port: u16) -> Expect<'a> {
   if let Some(route) = routes.iter().find(|route| route.covers(host, port)) {
     return Expect::Route(route.as_ref());
-  }
-  if let Some(scope) = grants.iter().find_map(|grant| grant.ssh(host, port)) {
-    return Expect::Ssh(scope);
   }
   for (scheme, arm) in [
     (Scheme::Https, Expect::Tls),
@@ -139,17 +135,15 @@ impl<'a> Expect<'a> {
     } = params;
     match self {
       // No scope covers this destination: copy the bytes unchanged.
-      Expect::Splice => splice(guest, dial_host, port, state.fwmark, initial).await,
+      Expect::Splice => splice(guest, dial_host, port, state.fwmark, initial).await.map_err(Error::from),
       // Opaque bytes: nothing is read, the machines scan as the stream arrives.
-      Expect::Raw => state.tcp.serve(ServeStream { guest, params, scope: &() }).await,
+      Expect::Raw => state.tcp.serve(ServeStream { guest, params }).await,
       // Declared HTTP: the `Host` head names the peer.
-      Expect::Plain => state.http.serve(ServeStream { guest, params, scope: &() }).await,
+      Expect::Plain => state.http.serve(ServeStream { guest, params }).await,
       // Declared TLS: the ClientHello names the peer.
-      Expect::Tls => state.https.serve(ServeStream { guest, params, scope: &() }).await,
+      Expect::Tls => state.https.serve(ServeStream { guest, params }).await,
       // Declared by a protocol crate: it settles both legs and relays.
       Expect::Route(route) => route.serve(Box::new(guest), params.conn()).await.map_err(Error::from),
-      // Declared ssh: the guest leg terminates here against a decoy key.
-      Expect::Ssh(scope) => state.ssh.serve(ServeStream { guest, params, scope }).await,
     }
   }
 }
@@ -211,7 +205,7 @@ fn head_len(head: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_config::{Credential, HostPat};
+  use arkham_config::Credential;
   use secrecy::SecretString;
 
   fn token_grant(entries: &[&str]) -> Vec<Grant> {
@@ -258,37 +252,5 @@ mod tests {
     // resolves with None and the identity is read afterwards.
     assert_eq!(expect(&grants, &[], None, 443), Expect::Tls);
     assert_eq!(expect(&grants, &[], None, 8443), Expect::Splice);
-  }
-
-  #[test]
-  fn an_ssh_grant_routes_to_the_ssh_arm_and_only_its_port() {
-    // An ssh grant must reach the ssh arm by host and port alone
-    // (transparent capture); nothing else may reach it.
-    let grants = vec![Grant::Ssh {
-      allow: vec![SshScope {
-        host: HostPat::Exact("git.example".to_string()),
-        port: 22,
-        identity: std::path::PathBuf::from("/arkham/grants/rules.d/t.identity"),
-        guest_key: std::path::PathBuf::from("/arkham/grants/rules.d/t.guest_key"),
-      }],
-    }];
-    let Expect::Ssh(scope) = expect(&grants, &[], Some("git.example"), 22) else {
-      panic!("an ssh grant resolves to the ssh arm")
-    };
-    assert_eq!(scope.port, 22);
-    assert!(
-      matches!(expect(&grants, &[], None, 22), Expect::Ssh(other) if std::ptr::eq(other, scope)),
-      "port alone routes"
-    );
-    assert_eq!(
-      expect(&grants, &[], Some("git.example"), 2222),
-      Expect::Splice,
-      "another port does not"
-    );
-    assert_eq!(
-      expect(&grants, &[], Some("elsewhere.example"), 22),
-      Expect::Splice,
-      "another host does not"
-    );
   }
 }

@@ -11,13 +11,14 @@ use crate::Error;
 pub struct Snapshot {
   /// Resolved rules.
   pub config: ResolvedConfig,
-  /// Routes grouped by protocol, in rule order within each.
+  /// Routes grouped by protocol in `PROTOCOLS` order, each protocol's in
+  /// rule order.
   pub(crate) routes: Vec<Box<dyn Route>>,
 }
 
 impl Snapshot {
-  /// Hand each protocol crate every connection-string rule whose scheme it
-  /// claims.
+  /// Hand each protocol crate the resolved config and every
+  /// connection-string rule whose scheme it claims.
   ///
   /// # Errors
   ///
@@ -40,7 +41,7 @@ impl Snapshot {
     }
     let mut routes = Vec::with_capacity(config.connections.len());
     for (protocol, rules) in protocols.iter().zip(&claimed) {
-      let built = protocol.routes(rules).map_err(|(rule, source)| Error::Rule {
+      let built = protocol.routes(&config, rules).map_err(|(rule, source)| Error::Rule {
         label: rule.label().to_string(),
         source,
       })?;

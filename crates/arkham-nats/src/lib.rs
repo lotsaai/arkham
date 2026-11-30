@@ -12,8 +12,8 @@ mod fixture;
 #[cfg(test)]
 mod props;
 
-use arkham_config::{ConnectionRule, downstream_covers};
-use arkham_transport::{BoxFuture, Conn, Error as TransportError, GuestStream, Protocol, Route, RuleError};
+use arkham_config::{ConnectionRule, ResolvedConfig, downstream_covers};
+use arkham_transport::{BoxFuture, Conn, Error as TransportError, GuestStream, Protocol, Rejected, Route, RuleError};
 
 use config::NatsRoute;
 
@@ -30,13 +30,9 @@ impl Protocol for Nats {
     &["nats", "tls"]
   }
 
-  fn route(&self, rule: &ConnectionRule) -> Result<Box<dyn Route>, RuleError> {
-    Ok(Box::new(NatsRoute::parse(rule)?))
-  }
-
   /// Rules on one guest endpoint and one server leg serve each other's CONNECT.
-  fn routes<'r>(&self, rules: &[&'r ConnectionRule]) -> Result<Vec<Box<dyn Route>>, (&'r ConnectionRule, RuleError)> {
-    let routes = NatsRoute::parse_all(rules).map_err(|(rule, source)| (rule, source.into()))?;
+  fn routes<'r>(&self, _config: &ResolvedConfig, rules: &[&'r ConnectionRule]) -> Result<Vec<Box<dyn Route>>, Rejected<'r>> {
+    let routes = NatsRoute::parse_all(rules).map_err(|(rule, source)| (rule, RuleError::from(source)))?;
     Ok(routes.into_iter().map(|route| Box::new(route) as Box<dyn Route>).collect())
   }
 }

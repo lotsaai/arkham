@@ -61,18 +61,6 @@ impl Grant {
       .iter()
       .find(|entry| entry.scheme == scheme && entry.port == port && host.is_none_or(|host| entry.host.matches(host)))
   }
-
-  /// The ssh scope whose port and host cover a destination, `host` optional
-  /// as above: transparent capture knows the port before it knows the host.
-  #[must_use]
-  pub fn ssh(&self, host: Option<&str>, port: u16) -> Option<&SshScope> {
-    let Grant::Ssh { allow } = self else {
-      return None;
-    };
-    allow
-      .iter()
-      .find(|entry| entry.port == port && host.is_none_or(|host| entry.host.matches(host)))
-  }
 }
 
 /// Downstream `(host, port)` cover. `host` none matches any host on the port.

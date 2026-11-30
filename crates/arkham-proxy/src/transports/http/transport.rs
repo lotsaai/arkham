@@ -23,10 +23,9 @@ use crate::connection::{GuestIo, client_auth_policy};
 use crate::identity::{CandidateParams, read_http_head};
 use crate::into_box_error;
 use crate::transports::engine::{H2, Http};
-use crate::transports::tcp::transport as tcp;
 use crate::transports::tcp::transport::raw_tcp_pair;
 use arkham_transport::{Direction, Raw};
-use arkham_transport::{Error as TransportError, Hello, MintStore, Prefixed, dial_marked, read_client_hello, relay_guarded};
+use arkham_transport::{Error as TransportError, Hello, MintStore, Prefixed, dial_marked, read_client_hello, relay_guarded, splice};
 
 /// The `https://` transport: terminate the guest's TLS, dial upstream, and
 /// pump the framed substitution through the boring MITM relay.
@@ -34,11 +33,9 @@ use arkham_transport::{Error as TransportError, Hello, MintStore, Prefixed, dial
 pub struct HttpsTransport;
 
 impl Transport for HttpsTransport {
-  type Scope = ();
-
   /// The `https://` MITM arm. Bytes that never complete a hello cannot be
   /// served here, and an identity no scope names is copied.
-  async fn serve<G>(&self, ServeStream { mut guest, params, .. }: ServeStream<'_, G, ()>) -> Result<(), Error>
+  async fn serve<G>(&self, ServeStream { mut guest, params }: ServeStream<'_, G>) -> Result<(), Error>
   where
     G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
   {
@@ -79,7 +76,7 @@ impl Transport for HttpsTransport {
       .find_map(|grant| grant.endpoint(Scheme::Https, Some(identity), port))
     else {
       // No https scope names this identity: nothing to substitute.
-      return tcp::splice(guest, dial_host, port, state.fwmark, &buf).await;
+      return splice(guest, dial_host, port, state.fwmark, &buf).await.map_err(Error::from);
     };
     let identity = identity.to_string();
     if !state.mint.allow() {
@@ -126,12 +123,10 @@ impl Transport for HttpsTransport {
 pub struct HttpTransport;
 
 impl Transport for HttpTransport {
-  type Scope = ();
-
   /// The `http://` arm: a head that never completes is not HTTP, so the
   /// connection closes; a host the config does not name falls to the raw
   /// scopes for this destination.
-  async fn serve<G>(&self, ServeStream { mut guest, params, .. }: ServeStream<'_, G, ()>) -> Result<(), Error>
+  async fn serve<G>(&self, ServeStream { mut guest, params }: ServeStream<'_, G>) -> Result<(), Error>
   where
     G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
   {

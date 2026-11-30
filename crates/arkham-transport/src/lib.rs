@@ -14,7 +14,7 @@ mod protocol;
 mod relay;
 mod tls;
 
-pub use connection::{Prefixed, client_identity, dial_marked, guest_tls_opening};
+pub use connection::{Prefixed, client_identity, dial_marked, guest_tls_opening, splice};
 pub use engine::{
   CredentialPair, Direction, Hit, LocalUpgrade, Location, MAX_MINT_BODY, MintPlan, NeedleFound, PeerFact, Raw, Rewritten, UpgradeNote,
   Wire, eligible_pairs, find_crossing, find_new_match, max_tail_size, mint_and_redact, mint_plan_for, minted_pairs,
@@ -25,6 +25,6 @@ pub use halves::{SettledLegs, TlsCache, TlsHalves, within};
 pub use hello::{Hello, hello_complete, hello_sni, read_client_hello};
 pub use legs::{FlaggedOpen, FlaggedScope, Settled, TLS_RECORD_HANDSHAKE, matched_host, open_flagged};
 pub use mint::{MintBucket, MintStore};
-pub use protocol::{BoxFuture, Conn, GuestStream, Protocol, Route, RuleError};
+pub use protocol::{BoxFuture, Conn, GuestStream, Protocol, Rejected, Route, RuleError, parse_each};
 pub use relay::{RelayEnd, RelayUpgrade, log_hits, relay_guarded, relay_stop};
 pub use tls::cached_roots;

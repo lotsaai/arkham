@@ -13,8 +13,8 @@ mod fixture;
 #[cfg(test)]
 mod props;
 
-use arkham_config::{ConnectionRule, downstream_covers};
-use arkham_transport::{BoxFuture, Conn, Error as TransportError, GuestStream, Protocol, Route, RuleError};
+use arkham_config::{ConnectionRule, ResolvedConfig, downstream_covers};
+use arkham_transport::{BoxFuture, Conn, Error as TransportError, GuestStream, Protocol, Rejected, Route, parse_each};
 
 use config::SmtpRoute;
 
@@ -29,8 +29,8 @@ impl Protocol for Smtp {
     &["smtp", "smtps"]
   }
 
-  fn route(&self, rule: &ConnectionRule) -> Result<Box<dyn Route>, RuleError> {
-    Ok(Box::new(SmtpRoute::parse(rule)?))
+  fn routes<'r>(&self, _config: &ResolvedConfig, rules: &[&'r ConnectionRule]) -> Result<Vec<Box<dyn Route>>, Rejected<'r>> {
+    parse_each(rules, SmtpRoute::parse)
   }
 }
 

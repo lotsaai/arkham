@@ -16,11 +16,11 @@ arkham-paths = { workspace = true }
 arkham-pki = { workspace = true }
 arkham-profiles = { workspace = true }
 arkham-projection = { workspace = true }
+arkham-ssh = { workspace = true }
 arkham-tool-config = { workspace = true }
 arkham-tool-git = { workspace = true }
 arkham-tool-jj = { workspace = true }
 arkham-tool-kube = { workspace = true }
-arkham-tool-ssh = { workspace = true }
 arkham-tool-talos = { workspace = true }
 arkham-workspace = { workspace = true }
 base64 = { workspace = true }

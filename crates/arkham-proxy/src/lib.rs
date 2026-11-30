@@ -44,7 +44,6 @@ mod projects;
 mod snapshot;
 mod transports;
 
-use transports::SshTransport;
 use transports::TcpTransport;
 use transports::{HttpTransport, HttpsTransport};
 /// One HTTPS MITM relay shape: cached in-memory leaf issuer.
@@ -71,7 +70,6 @@ pub struct ProxyState {
   http: HttpTransport,
   https: HttpsTransport,
   tcp: TcpTransport,
-  ssh: SshTransport,
   mint: MintBucket,
   /// Runtime token-mint store. Clones share the pair map.
   mint_store: MintStore,
@@ -165,7 +163,6 @@ impl ProxyState {
       http: HttpTransport,
       https: HttpsTransport,
       tcp: TcpTransport,
-      ssh: SshTransport::default(),
       mint: MintBucket::new(),
       mint_store: MintStore::default(),
       fwmark: None,

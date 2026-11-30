@@ -8,14 +8,12 @@
 
 mod engine;
 mod http;
-mod ssh;
 mod tcp;
 
 #[cfg(test)]
 pub use http::machine::Http;
 pub use http::transport::{HttpTransport, HttpsTransport, MAX_HEAD, http_pair};
-pub use ssh::transport::SshTransport;
-pub use tcp::transport::{TcpTransport, splice};
+pub use tcp::transport::TcpTransport;
 
 use std::sync::Arc;
 
@@ -27,29 +25,24 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::Error;
 use crate::identity::CandidateParams;
 
-/// One candidate stream handed to a transport: the guest stream, the
-/// dispatch params, and the scope the grants stated for it.
-pub(crate) struct ServeStream<'a, G, S> {
+/// One candidate stream handed to a transport: the guest stream and the
+/// dispatch params.
+pub(crate) struct ServeStream<'a, G> {
   /// The guest's stream, plus any bytes the ingress already read.
   pub(crate) guest: G,
   /// Targets, identity material, and the shared state.
   pub(crate) params: CandidateParams<'a>,
-  /// The typed scope this protocol's grants carry.
-  pub(crate) scope: &'a S,
 }
 
 /// Serving one stream for one protocol: the dispatchable strategy.
 pub(crate) trait Transport: Send + Sync {
-  /// The typed scope this protocol's grants carry.
-  type Scope: Sync;
-
   /// Settle both legs of one candidate stream and pump it.
   ///
   /// # Errors
   ///
   /// Returns an error when a leg cannot be settled; malformed guest
   /// traffic closes quietly instead.
-  fn serve<G>(&self, stream: ServeStream<'_, G, Self::Scope>) -> impl Future<Output = Result<(), Error>>
+  fn serve<G>(&self, stream: ServeStream<'_, G>) -> impl Future<Output = Result<(), Error>>
   where
     G: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 }
