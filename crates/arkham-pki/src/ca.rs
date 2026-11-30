@@ -316,6 +316,21 @@ pub fn generate_client_pair(ca: &CertAuthority, domain: &str) -> Result<(Vec<Cer
   Ok((chain, key))
 }
 
+/// A CA-signed client pair as PEM text: the chain (leaf plus CA) and its
+/// PKCS8 key.
+///
+/// # Errors
+///
+/// Returns an error when key generation or signing fails.
+pub fn client_pair_pem(ca: &CertAuthority, name: &str) -> Result<(String, String), Error> {
+  let (chain, private) = generate_client_pair(ca, name)?;
+  let mut cert_pem = String::new();
+  for leaf in &chain {
+    cert_pem.push_str(&leaf.to_pem());
+  }
+  Ok((cert_pem, private.to_pem()))
+}
+
 /// Load the guest identity `name` from `dir` (`<name>.pem` plus
 /// `<name>.key`), or mint a CA-signed client pair into those files when
 /// either is missing. Returns the two paths. An existing pair is never
@@ -330,15 +345,11 @@ pub fn load_or_generate_client_pair(ca: &CertAuthority, dir: &Path, name: &str) 
   if cert.is_file() && key.is_file() {
     return Ok((cert, key));
   }
-  let (chain, private) = generate_client_pair(ca, name)?;
+  let (cert_pem, key_pem) = client_pair_pem(ca, name)?;
   fs::create_dir_all(dir).map_err(|source| Error::CreateGuestDir {
     dir: dir.to_path_buf(),
     source,
   })?;
-  let mut cert_pem = String::new();
-  for leaf in &chain {
-    cert_pem.push_str(&leaf.to_pem());
-  }
   fs::write(&cert, cert_pem).map_err(|source| Error::WriteGuestCert {
     path: cert.clone(),
     source,
@@ -351,7 +362,7 @@ pub fn load_or_generate_client_pair(ca: &CertAuthority, dir: &Path, name: &str) 
     .open(&key)
     .map_err(|source| Error::OpenGuestKey { path: key.clone(), source })?;
   key_file
-    .write_all(private.to_pem().as_bytes())
+    .write_all(key_pem.as_bytes())
     .map_err(|source| Error::WriteGuestKey { path: key.clone(), source })?;
   Ok((cert, key))
 }
