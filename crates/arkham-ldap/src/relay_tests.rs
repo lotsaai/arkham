@@ -8,39 +8,26 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use arkham_config::{Credential, Grant, LdapScope};
 use arkham_transport::Direction;
 use arkham_transport::{RelayEnd, relay_stop};
 use rasn_ldap::{ExtendedRequest, LdapMessage, ProtocolOp, ResultCode};
-use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf, duplex};
 
-use crate::transports::engine::Ldap;
+use crate::config::LdapScope;
+use crate::machine::LdapWire;
 
 const FAKE_PW: &str = "arkham_fake_ldap_pass"; // betterleaks:allow
 const REAL_PW: &str = "arkham_real_ldap_pass_01"; // betterleaks:allow
 
-fn grants() -> Vec<Grant> {
+fn pair() -> (LdapWire, LdapWire) {
   let scope = LdapScope::from_strings(
     &format!("ldap://cn%3Ddir:{FAKE_PW}@ldap:389"),
     &format!("ldap://cn%3Ddir:{REAL_PW}@ldap:389"),
   )
   .unwrap();
-  vec![Grant::Ldap {
-    credential: Credential {
-      label: "ldap".into(),
-      fake: FAKE_PW.into(),
-      value: SecretString::from(REAL_PW),
-    },
-    scope: Box::new(scope),
-  }]
-}
-
-fn pair() -> (Ldap, Ldap) {
-  let grants = grants();
   (
-    Ldap::new(&grants, "ldap", 389, Direction::Downstream, true),
-    Ldap::new(&grants, "ldap", 389, Direction::Upstream, false),
+    LdapWire::new(&scope, "ldap", Direction::Downstream, true),
+    LdapWire::new(&scope, "ldap", Direction::Upstream, false),
   )
 }
 

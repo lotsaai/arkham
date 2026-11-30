@@ -16,9 +16,9 @@ mod tls;
 
 pub use connection::{Prefixed, client_identity, dial_marked, guest_tls_opening};
 pub use engine::{
-  CredentialPair, Direction, Hit, LocalUpgrade, Location, MAX_MINT_BODY, MintPlan, PeerFact, Raw, Rewritten, UpgradeNote, Wire,
-  eligible_pairs, find_crossing, find_new_match, max_tail_size, mint_and_redact, mint_plan_for, minted_pairs, needle_prefix_suffix_len,
-  needle_safe_emit_len, replace_bytes, replace_in, response_has_no_body, scan_with_tail,
+  CredentialPair, Direction, Hit, LocalUpgrade, Location, MAX_MINT_BODY, MintPlan, NeedleFound, PeerFact, Raw, Rewritten, UpgradeNote,
+  Wire, eligible_pairs, find_crossing, find_new_match, max_tail_size, mint_and_redact, mint_plan_for, minted_pairs,
+  needle_prefix_suffix_len, needle_safe_emit_len, replace_bytes, replace_in, response_has_no_body, scan_close_hold, scan_with_tail,
 };
 pub use error::{Error, Result};
 pub use halves::{SettledLegs, TlsCache, TlsHalves, within};

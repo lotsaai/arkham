@@ -391,6 +391,7 @@ dependencies = [
  "arkham-ebpf",
  "arkham-fnox",
  "arkham-launch-plan",
+ "arkham-ldap",
  "arkham-pki",
  "arkham-postgres",
  "arkham-proxy",
@@ -409,10 +410,13 @@ dependencies = [
  "dirs 7.0.0",
  "eyre",
  "futures",
+ "ldap3",
  "lettre",
  "libc",
  "mimalloc",
  "pgwire",
+ "rasn",
+ "rasn-ldap",
  "redis",
  "rustix",
  "rustls 0.23.46",
@@ -545,6 +549,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkham-ldap"
+version = "0.3.41"
+dependencies = [
+ "arkham-config",
+ "arkham-test-support",
+ "arkham-transport",
+ "percent-encoding",
+ "pretty_assertions",
+ "proptest",
+ "rasn",
+ "rasn-ldap",
+ "secrecy",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "arkham-paths"
 version = "0.3.41"
 
@@ -647,14 +670,11 @@ dependencies = [
  "hyper 1.13.0",
  "hyper-util",
  "lapin",
- "ldap3",
  "memchr",
  "nkeys",
  "pretty_assertions",
  "proptest",
  "rama",
- "rasn",
- "rasn-ldap",
  "russh",
  "rustls 0.23.46",
  "secrecy",

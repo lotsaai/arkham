@@ -9,7 +9,7 @@
 //! `match` on the picked protocol in the crate; every arm lives in its
 //! vertical under `transports/` or in a protocol crate behind [`Route`].
 
-use arkham_config::{AmqpScope, Grant, LdapScope, NatsScope, ResolvedConfig, Scheme, SshScope};
+use arkham_config::{AmqpScope, Grant, NatsScope, ResolvedConfig, Scheme, SshScope};
 use arkham_transport::{Conn, Route};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
@@ -72,9 +72,6 @@ pub(crate) enum Expect<'a> {
   Raw,
   /// A connection-string rule a protocol crate parsed: that crate serves it.
   Route(&'a dyn Route),
-  /// An `ldap://` or `ldaps://` scope: BER LDAP, each string stating how
-  /// its leg opens. A cleartext leg may upgrade with `StartTLS`.
-  Ldap(&'a LdapScope),
   /// A `nats://` or `tls://` scope: NATS framing after a cleartext INFO, or
   /// TLS first when the real string asks for `handshake_first`.
   Nats(&'a NatsScope),
@@ -98,7 +95,6 @@ impl PartialEq for Expect<'_> {
   fn eq(&self, other: &Self) -> bool {
     match (self, other) {
       (Expect::Route(a), Expect::Route(b)) => std::ptr::addr_eq(*a, *b),
-      (Expect::Ldap(a), Expect::Ldap(b)) => std::ptr::eq(*a, *b),
       (Expect::Nats(a), Expect::Nats(b)) => std::ptr::eq(*a, *b),
       (Expect::Amqp(a), Expect::Amqp(b)) => std::ptr::eq(*a, *b),
       (Expect::Ssh(a), Expect::Ssh(b)) => std::ptr::eq(*a, *b),
@@ -114,9 +110,6 @@ impl Eq for Expect<'_> {}
 pub(crate) fn expect<'a>(grants: &'a [Grant], routes: &'a [Box<dyn Route>], host: Option<&str>, port: u16) -> Expect<'a> {
   if let Some(route) = routes.iter().find(|route| route.covers(host, port)) {
     return Expect::Route(route.as_ref());
-  }
-  if let Some(scope) = grants.iter().find_map(|grant| grant.ldap(host, port)) {
-    return Expect::Ldap(scope);
   }
   if let Some(scope) = grants.iter().find_map(|grant| grant.nats(host, port)) {
     return Expect::Nats(scope);
@@ -167,8 +160,6 @@ impl<'a> Expect<'a> {
       Expect::Tls => state.https.serve(ServeStream { guest, params, scope: &() }).await,
       // Declared by a protocol crate: it settles both legs and relays.
       Expect::Route(route) => route.serve(Box::new(guest), params.conn()).await.map_err(Error::from),
-      // Declared LDAP: cleartext may StartTLS; LDAPS settles both legs first.
-      Expect::Ldap(scope) => state.ldap.serve(ServeStream { guest, params, scope }).await,
       // Declared NATS: INFO stays cleartext unless the real string asks for TLS first.
       Expect::Nats(scope) => state.nats.serve(ServeStream { guest, params, scope }).await,
       Expect::Amqp(scope) => state.amqp.serve(ServeStream { guest, params, scope }).await,

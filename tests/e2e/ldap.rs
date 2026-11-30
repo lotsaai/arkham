@@ -1,30 +1,32 @@
-//! LDAP simple bind through the MITM: a cleartext upstream swaps the real
-//! password the same way TLS does, and LDAPS swaps from the first byte.
+//! LDAP simple bind through the whole proxy, every rule claimed by
+//! `arkham_ldap::Ldap`: a cleartext upstream swaps the real password the same
+//! way TLS does, and LDAPS swaps from the first byte.
 
-use super::fixture::*;
-use arkham_config::LdapScope;
+use std::fs;
+use std::io::{Error as IoError, ErrorKind};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arkham_pki::{CertAuthority, generate_client_pair, install_crypto_provider};
+use arkham_proxy::serve_transparent_stream;
+use ldap3::{LdapConnAsync, LdapConnSettings, LdapError, LdapResult, StdStream};
 use rasn::prelude::OctetString;
 use rasn_ldap::{
   AuthenticationChoice, BindRequest, BindResponse, ExtendedRequest, ExtendedResponse, LdapMessage, LdapString, ProtocolOp, ResultCode,
 };
-use secrecy::ExposeSecret as _;
+use rustls::{ClientConfig, RootCertStore};
+use tempfile::tempdir;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+
+use crate::support::{cfg_with_db, connect_through_proxy, run_proxy_with, state_with, with_guest_mtls};
 
 const FAKE: &str = "arkham_fake_ldap_pass"; // betterleaks:allow
 const VALUE: &str = "arkham_real_ldap_pass_01"; // betterleaks:allow
 const DN: &str = "cn=Directory Manager";
 const STARTTLS_OID: &[u8] = b"1.3.6.1.4.1.1466.20037";
-
-fn ldap_grant(fake: &str, real: &str) -> Grant {
-  let scope = LdapScope::from_strings(fake, real).unwrap();
-  Grant::Ldap {
-    credential: Credential {
-      label: "ldap".into(),
-      fake: scope.downstream.password.expose_secret().to_string(),
-      value: scope.upstream.password.clone(),
-    },
-    scope: Box::new(scope),
-  }
-}
 
 fn user(dn: &str) -> String {
   dn.replace('=', "%3D").replace(' ', "%20")
@@ -49,16 +51,13 @@ async fn read_message<S: AsyncRead + Unpin>(conn: &mut S) -> LdapMessage {
   read_message_result(conn).await.unwrap()
 }
 
-async fn read_message_result<S: AsyncRead + Unpin>(conn: &mut S) -> Result<LdapMessage, std::io::Error> {
+async fn read_message_result<S: AsyncRead + Unpin>(conn: &mut S) -> Result<LdapMessage, IoError> {
   let mut buf = Vec::new();
   let mut tmp = [0u8; 1024];
   loop {
     let n = conn.read(&mut tmp).await?;
     if n == 0 {
-      return Err(std::io::Error::new(
-        std::io::ErrorKind::UnexpectedEof,
-        "peer closed before an ldap message",
-      ));
+      return Err(IoError::new(ErrorKind::UnexpectedEof, "peer closed before an ldap message"));
     }
     buf.extend_from_slice(&tmp[..n]);
     if let Ok((message, _)) = rasn::ber::decode_with_remainder::<LdapMessage>(&buf) {
@@ -77,29 +76,19 @@ fn simple_password(message: &LdapMessage) -> &[u8] {
   password.as_ref()
 }
 
-async fn connect_through_proxy(proxy_addr: SocketAddr, stub_port: u16) -> TcpStream {
-  let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
-  stream
-    .write_all(format!("CONNECT localhost:{stub_port} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-    .await
-    .unwrap();
-  let mut head = [0u8; 19];
-  stream.read_exact(&mut head).await.unwrap();
-  assert_eq!(&head, b"HTTP/1.1 200 OK\r\n\r\n");
-  stream
-}
-
 #[tokio::test]
 async fn ldap_cleartext_bind_swaps_the_password() {
-  let fx = mitm_fixture(|port| {
-    vec![ldap_grant(
-      &format!("ldap://{}:{FAKE}@localhost:{port}", user(DN)),
-      &format!("ldap://{}:{VALUE}@localhost:{port}", user(DN)),
-    )]
-  })
-  .await;
+  install_crypto_provider();
+  let ca = CertAuthority::generate().unwrap();
+  let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let stub_port = stub.local_addr().unwrap().port();
+  let cfg = cfg_with_db(
+    &format!("ldap://{}:{FAKE}@localhost:{stub_port}", user(DN)),
+    &format!("ldap://{}:{VALUE}@localhost:{stub_port}", user(DN)),
+  );
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
   let stub_task = tokio::spawn(async move {
-    let (mut conn, _) = fx.stub.accept().await.unwrap();
+    let (mut conn, _) = stub.accept().await.unwrap();
     let request = read_message(&mut conn).await;
     assert_eq!(simple_password(&request), VALUE.as_bytes());
     let response = LdapMessage::new(
@@ -114,11 +103,11 @@ async fn ldap_cleartext_bind_swaps_the_password() {
     );
     conn.write_all(&encode(&response)).await.unwrap();
   });
-  let stream = connect_through_proxy(fx.proxy_addr, fx.stub_port).await;
+  let stream = connect_through_proxy(proxy_addr, stub_port).await;
   let result = ldap3_bind(stream, Ldap3Open::Clear, FAKE).await.expect("ldap3 bind");
   assert_eq!(result.rc, ResultCode::InvalidCredentials as u32, "{result}");
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
-  fx.proxy.abort();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  proxy.abort();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,20 +126,20 @@ async fn ldap_flow(flow: Flow) {
   let stub_cert = ca.generate_domain_cert("localhost").unwrap();
   let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
-  let bundle_dir = tempfile::tempdir().unwrap();
+  let stub_port = stub.local_addr().unwrap().port();
+  let bundle_dir = tempdir().unwrap();
   let bundle = bundle_dir.path().join("ca.pem");
-  std::fs::write(&bundle, ca.cert_pem()).unwrap();
+  fs::write(&bundle, ca.cert_pem()).unwrap();
   let scheme = if upstream_tls(flow) { "ldaps" } else { "ldap" };
-  let grants = vec![ldap_grant(
+  let cfg = cfg_with_db(
     &format!("ldap://{}:{FAKE}@localhost:{stub_port}", user(DN)),
     &format!(
       "{scheme}://{}:{VALUE}@localhost:{stub_port}?sslrootcert={}",
       user(DN),
       bundle.display()
     ),
-  )];
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(grants, &ca)).await;
+  );
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
   let stub_task = tokio::spawn(async move { serve_flow(stub, acceptor, flow).await });
   let stream = connect_through_proxy(proxy_addr, stub_port).await;
   if matches!(flow, Flow::StartTlsFirst) {
@@ -172,7 +161,7 @@ async fn ldap_flow(flow: Flow) {
     };
     drive_pipelined(&mut io).await;
   }
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   proxy.abort();
 }
 
@@ -227,9 +216,7 @@ where
   let mut saw_bind = false;
   let mut saw_starttls = false;
   for _ in 0..2 {
-    let message = tokio::time::timeout(Duration::from_secs(5), io.message())
-      .await
-      .expect("pipelined result");
+    let message = timeout(Duration::from_secs(5), io.message()).await.expect("pipelined result");
     match message.protocol_op {
       ProtocolOp::BindResponse(body) => {
         assert_eq!(message.message_id, 1);
@@ -344,22 +331,22 @@ enum Ldap3Open<'a> {
   Ldaps { ca: &'a CertAuthority, sni: bool },
 }
 
-fn guest_config(ca: &CertAuthority, present: bool) -> rustls::ClientConfig {
-  let mut roots = rustls::RootCertStore::empty();
+fn guest_config(ca: &CertAuthority, present: bool) -> ClientConfig {
+  let mut roots = RootCertStore::empty();
   roots.add(ca.cert_der().clone()).unwrap();
-  let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+  let builder = ClientConfig::builder().with_root_certificates(roots);
   if present {
-    let (chain, key) = arkham_pki::generate_client_pair(ca, "guest").unwrap();
+    let (chain, key) = generate_client_pair(ca, "guest").unwrap();
     builder.with_client_auth_cert(chain, key).unwrap()
   } else {
     builder.with_no_client_auth()
   }
 }
 
-async fn ldap3_bind(stream: TcpStream, open: Ldap3Open<'_>, password: &str) -> Result<ldap3::LdapResult, ldap3::LdapError> {
+async fn ldap3_bind(stream: TcpStream, open: Ldap3Open<'_>, password: &str) -> Result<LdapResult, LdapError> {
   let bind = async {
     let std_stream = stream.into_std().expect("ldap3 takes a std stream");
-    let mut settings = ldap3::LdapConnSettings::new().set_std_stream(ldap3::StdStream::Tcp(std_stream));
+    let mut settings = LdapConnSettings::new().set_std_stream(StdStream::Tcp(std_stream));
     let url = match open {
       Ldap3Open::Clear => "ldap://localhost",
       Ldap3Open::StartTls { ca, client_cert } => {
@@ -373,15 +360,13 @@ async fn ldap3_bind(stream: TcpStream, open: Ldap3Open<'_>, password: &str) -> R
         "ldaps://localhost"
       }
     };
-    let (conn, mut ldap) = ldap3::LdapConnAsync::with_settings(settings, url).await?;
+    let (conn, mut ldap) = LdapConnAsync::with_settings(settings, url).await?;
     tokio::spawn(async move {
       let _ = conn.drive().await;
     });
     ldap.simple_bind(DN, password).await
   };
-  tokio::time::timeout(Duration::from_secs(10), bind)
-    .await
-    .expect("ldap3 bind timed out")
+  timeout(Duration::from_secs(10), bind).await.expect("ldap3 bind timed out")
 }
 
 async fn answer_ldaps_bind(stub: TcpListener, acceptor: TlsAcceptor) {
@@ -399,14 +384,14 @@ async fn ldap_starttls_with_a_client_cert_swaps_the_password() {
   let stub_cert = ca.generate_domain_cert("localhost").unwrap();
   let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
-  let bundle_dir = tempfile::tempdir().unwrap();
+  let stub_port = stub.local_addr().unwrap().port();
+  let bundle_dir = tempdir().unwrap();
   let bundle = bundle_dir.path().join("ca.pem");
-  std::fs::write(&bundle, ca.cert_pem()).unwrap();
+  fs::write(&bundle, ca.cert_pem()).unwrap();
   let fake = format!("ldap://{}:{FAKE}@localhost:{stub_port}", user(DN));
   let real = format!("ldap://{}:{VALUE}@localhost:{stub_port}?sslrootcert={}", user(DN), bundle.display());
-  let grants = resolve_mtls_grants("LDAP_URL", &fake, &real).expect("ldap starttls with mtls still loads");
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(grants, &ca)).await;
+  let cfg = with_guest_mtls(cfg_with_db(&fake, &real));
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
   let stub_task = tokio::spawn(async move { serve_flow(stub, acceptor, Flow::StartTlsFirst).await });
   let stream = connect_through_proxy(proxy_addr, stub_port).await;
   let result = ldap3_bind(
@@ -420,7 +405,7 @@ async fn ldap_starttls_with_a_client_cert_swaps_the_password() {
   .await
   .expect("ldap3 bind");
   result.success().expect("mtls protected bind");
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   proxy.abort();
 }
 
@@ -429,14 +414,14 @@ async fn ldap_starttls_without_a_client_cert_never_reaches_upstream() {
   install_crypto_provider();
   let ca = CertAuthority::generate().unwrap();
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
-  let bundle_dir = tempfile::tempdir().unwrap();
+  let stub_port = stub.local_addr().unwrap().port();
+  let bundle_dir = tempdir().unwrap();
   let bundle = bundle_dir.path().join("ca.pem");
-  std::fs::write(&bundle, ca.cert_pem()).unwrap();
+  fs::write(&bundle, ca.cert_pem()).unwrap();
   let fake = format!("ldap://{}:{FAKE}@localhost:{stub_port}", user(DN));
   let real = format!("ldap://{}:{VALUE}@localhost:{stub_port}?sslrootcert={}", user(DN), bundle.display());
-  let grants = resolve_mtls_grants("LDAP_URL", &fake, &real).expect("ldap starttls with mtls still loads");
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(grants, &ca)).await;
+  let cfg = with_guest_mtls(cfg_with_db(&fake, &real));
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
   let stub_task = tokio::spawn(async move { bytes_after_starttls(stub).await });
   let stream = connect_through_proxy(proxy_addr, stub_port).await;
   let opened = ldap3_bind(
@@ -449,7 +434,7 @@ async fn ldap_starttls_without_a_client_cert_never_reaches_upstream() {
   )
   .await;
   assert!(opened.is_err(), "certless guest completed starttls");
-  let tail = tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  let tail = timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   assert!(
     !tail.windows(VALUE.len()).any(|window| window == VALUE.as_bytes()),
     "real password reached the upstream"
@@ -459,7 +444,7 @@ async fn ldap_starttls_without_a_client_cert_never_reaches_upstream() {
 }
 
 async fn bytes_after_starttls(stub: TcpListener) -> Vec<u8> {
-  let (mut conn, _) = tokio::time::timeout(Duration::from_secs(10), stub.accept()).await.unwrap().unwrap();
+  let (mut conn, _) = timeout(Duration::from_secs(10), stub.accept()).await.unwrap().unwrap();
   let (request, mut tail) = read_message_and_rest(&mut conn).await;
   match &request.protocol_op {
     ProtocolOp::BindRequest(_) => {
@@ -473,7 +458,7 @@ async fn bytes_after_starttls(stub: TcpListener) -> Vec<u8> {
   }
   write_starttls_success(&mut conn, request.message_id).await;
   let mut tmp = [0u8; 2048];
-  if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut tmp)).await
+  if let Ok(Ok(n)) = timeout(Duration::from_secs(2), conn.read(&mut tmp)).await
     && let Some(chunk) = tmp.get(..n)
   {
     tail.extend_from_slice(chunk);
@@ -504,26 +489,26 @@ async fn ldap_ldaps_bind_swaps_the_password() {
   let stub_cert = ca.generate_domain_cert("localhost").unwrap();
   let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
-  let bundle_dir = tempfile::tempdir().unwrap();
+  let stub_port = stub.local_addr().unwrap().port();
+  let bundle_dir = tempdir().unwrap();
   let bundle = bundle_dir.path().join("ca.pem");
-  std::fs::write(&bundle, ca.cert_pem()).unwrap();
-  let grants = vec![ldap_grant(
+  fs::write(&bundle, ca.cert_pem()).unwrap();
+  let cfg = cfg_with_db(
     &format!("ldaps://{}:{FAKE}@localhost:{stub_port}", user(DN)),
     &format!(
       "ldaps://{}:{VALUE}@localhost:{stub_port}?sslrootcert={}",
       user(DN),
       bundle.display()
     ),
-  )];
-  let (proxy_addr, proxy) = run_proxy_with(test_state_with(grants, &ca)).await;
+  );
+  let (proxy_addr, proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
   let stub_task = tokio::spawn(async move { answer_ldaps_bind(stub, acceptor).await });
   let stream = connect_through_proxy(proxy_addr, stub_port).await;
   let result = ldap3_bind(stream, Ldap3Open::Ldaps { ca: &ca, sni: true }, FAKE)
     .await
     .expect("ldap3 bind");
   result.success().expect("ldaps bind");
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   proxy.abort();
 }
 
@@ -534,23 +519,23 @@ async fn ldap_tls_without_sni_mints_for_the_grant_host() {
   let stub_cert = ca.generate_domain_cert("localhost").unwrap();
   let acceptor = TlsAcceptor::from(Arc::new((*stub_cert.server_config).clone()));
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let stub_port = local_addr(&stub).port();
-  let bundle_dir = tempfile::tempdir().unwrap();
+  let stub_port = stub.local_addr().unwrap().port();
+  let bundle_dir = tempdir().unwrap();
   let bundle = bundle_dir.path().join("ca.pem");
-  std::fs::write(&bundle, ca.cert_pem()).unwrap();
-  let grants = vec![ldap_grant(
+  fs::write(&bundle, ca.cert_pem()).unwrap();
+  let cfg = cfg_with_db(
     &format!("ldaps://{}:{FAKE}@localhost:{stub_port}", user(DN)),
     &format!(
       "ldaps://{}:{VALUE}@localhost:{stub_port}?sslrootcert={}",
       user(DN),
       bundle.display()
     ),
-  )];
-  let state = test_state_with(grants, &ca);
+  );
+  let state = state_with(&cfg, &ca);
   let snapshot = state.snapshot();
   let stub_task = tokio::spawn(async move { answer_ldaps_bind(stub, acceptor).await });
   let ingress = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let ingress_addr = local_addr(&ingress);
+  let ingress_addr = ingress.local_addr().unwrap();
   let serve = tokio::spawn({
     let state = Arc::clone(&state);
     let snapshot = Arc::clone(&snapshot);
@@ -564,16 +549,6 @@ async fn ldap_tls_without_sni_mints_for_the_grant_host() {
     .await
     .expect("ldap3 bind");
   result.success().expect("ldaps bind without sni");
-  tokio::time::timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
+  timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   serve.await.unwrap().unwrap();
-}
-
-#[test]
-fn ldap_mtls_on_a_cleartext_fake_loads() {
-  let fake = format!("ldap://{}:{FAKE}@localhost:389", user(DN));
-  let real = format!("ldaps://{}:{VALUE}@localhost:636", user(DN));
-  let grants = resolve_mtls_grants("LDAP_URL", &fake, &real).expect("mtls on an ldap fake loads");
-  let scope = grants.first().and_then(|grant| grant.ldap(None, 389)).expect("scope");
-  assert_eq!(scope.guest_tls, arkham_config::GuestTlsMode::Mtls);
-  assert!(!scope.is_downstream_tls);
 }

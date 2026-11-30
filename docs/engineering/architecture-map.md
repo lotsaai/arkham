@@ -75,7 +75,7 @@ flowchart TD
 
 | Item | Role |
 |---|---|
-| `open_flagged` / `FlaggedScope` / `FlaggedOpen` | Guest TLS opening when the scope is TLS, then `dial_marked` upstream; reads a `Conn`. `FlaggedScope` is implemented for LDAP and AMQP, and by `arkham-redis` and `arkham-smtp`. |
+| `open_flagged` / `FlaggedScope` / `FlaggedOpen` | Guest TLS opening when the scope is TLS, then `dial_marked` upstream; reads a `Conn`. `FlaggedScope` is implemented for AMQP, and by `arkham-redis`, `arkham-smtp` and `arkham-ldap`. |
 | `Settled` | `Clear`, `GuestTls`, `ServerTls`, `Both` |
 | `relay_settled!` | Relays whichever `Settled` combination came back |
 
@@ -120,7 +120,7 @@ flowchart TD
 | `CredentialPair` | `transport/engine/wire.rs` | `{ needle, replacement, label }` |
 | `eligible_pairs` | `transport/engine/scan.rs` | Grants for a scheme, host, port and direction |
 | `scan_with_tail`, `replace_bytes`, `replace_in`, `needle_safe_emit_len` | `transport/engine/scan.rs` | Hold-back scanning shared by machines |
-| `scan_close_hold` | `proxy/transports/engine/hold.rs` | Hold-back that closes the leg on a complete needle; the AMQP, LDAP and NATS machines use it |
+| `scan_close_hold` | `transport/engine/hold.rs` | Hold-back that closes the leg on a complete needle (`NeedleFound`); the AMQP, LDAP and NATS machines use it |
 | `Raw` | `transport/engine/raw.rs` | `new` (equal length), `from_pairs` (any length); holds back the longest needle minus one |
 | `TcpTransport`, `splice` | `proxy/transports/tcp/transport.rs` | `splice` replays read bytes, then `copy_bidirectional` |
 | `relay_guarded` / `relay_stop` | `transport/relay.rs` | `pump_requests` and `pump_responses` run together. `relay_stop` returns both sockets as `RelayEnd::Upgrade` for STARTTLS-style upgrades. |
@@ -129,9 +129,9 @@ flowchart TD
 
 ### 2e. Grants: `arkham-config/src/grants/`
 
-- `scope.rs`: `HostPat` (`Exact`, `Wildcard`, `Any`), `Scheme` (11 variants; `arkham schemes` prints them plus the schemes protocol crates claim), `Credential`, `GuestTlsMode`, `EndpointScope` and its `FromStr`, `SshScope`, `RootCert`.
-- `resolve.rs`: `Grant` (`Token`, `Smtp`, `Ldap`, `Nats`, `Amqp`, `Ssh`); `Grant::matches`, `endpoint`, and one lookup per protocol; `uri_match`; `resolve` into `ResolvedConfig`; `GrantCollector` with `connection_string`, `claimed_connection`, `ssh`, `token`; `ConnectionRule`; `decoy_for_rule` (equal length for `tcp://`).
-- `<p>.rs` for smtp, ldap, nats, amqp: leg and scope types, `from_strings`, `matches`, `grant`.
+- `scope.rs`: `HostPat` (`Exact`, `Wildcard`, `Any`), `Scheme` (7 variants; `arkham schemes` prints them plus the schemes protocol crates claim), `Credential`, `GuestTlsMode`, `EndpointScope` and its `FromStr`, `SshScope`, `RootCert`.
+- `resolve.rs`: `Grant` (`Token`, `Nats`, `Amqp`, `Ssh`); `Grant::matches`, `endpoint`, and one lookup per protocol; `uri_match`; `resolve` into `ResolvedConfig`; `GrantCollector` with `connection_string`, `claimed_connection`, `ssh`, `token`; `ConnectionRule`; `decoy_for_rule` (equal length for `tcp://`).
+- `<p>.rs` for nats, amqp: leg and scope types, `from_strings`, `matches`, `grant`.
 - `RuleCfg::value_scheme` in `config.rs` routes connection-string values to `GrantCollector::connection_string`. `RuleCfg::claimed_scheme` routes the schemes protocol crates claim to `ConnectionRule`, unparsed; fnox reads the same split through `RuleCfg::is_connection_string`.
 - `mod.rs` is module declarations and re-exports only.
 
@@ -174,7 +174,7 @@ The face lists the crates in `PROTOCOLS` (`src/main.rs`) and passes their scheme
 | postgres | `crates/arkham-postgres` | `Route::serve` → `read_guest_opening`, `request_upstream_tls` → `settle` → `auth::settle` → `relay_guarded` | Own crate. ALPN `postgresql`; `client_builder` uses `EgressCertVerifier` for libpq sslmodes |
 | redis | `crates/arkham-redis` | `Route::serve` → `open_flagged` → `settle` → `relay_guarded` | Own crate |
 | smtp | `crates/arkham-smtp` | `Route::serve` → `open_flagged` → `settle` → `Dialogue::open` (cleartext guest) or `Dialogue::relay` | Own crate. `STARTTLS` upgrades inside the opening; replies redact through `Raw::from_pairs` |
-| ldap | `ldap/` | `open_flagged` → `relay_stop` → StartTLS | |
+| ldap | `crates/arkham-ldap` | `Route::serve` → `open_flagged` → `relay_stop` → StartTLS, or `settle` → `relay_guarded` | Own crate. A cleartext opening reads only the first message to recognize `StartTLS` |
 | amqp | `amqp/` | `open_flagged` → `relay_guarded` | |
 | nats | `nats/` | Own `ServerLeg`, `after_info`, `handshake_first` | Not on `FlaggedScope` |
 | kube, talos | none | `Grant::Token` with an `https://` allow entry plus per-host mTLS | Adapter crates only |
@@ -182,7 +182,7 @@ The face lists the crates in `PROTOCOLS` (`src/main.rs`) and passes their scheme
 
 ### Duplication
 
-Each `grants/<p>.rs` (ldap, amqp), `arkham-postgres/src/config.rs`, `arkham-redis/src/config.rs`, and `arkham-smtp/src/config.rs` defines its own leg and scope struct with the same host, port, password, TLS flag, cert and `guest_tls` fields. No shared type exists.
+Each `grants/<p>.rs` (amqp), `arkham-postgres/src/config.rs`, `arkham-redis/src/config.rs`, `arkham-smtp/src/config.rs`, and `arkham-ldap/src/config.rs` defines its own leg and scope struct with the same host, port, password, TLS flag, cert and `guest_tls` fields. No shared type exists.
 
 ### Protocol knowledge in shared files
 
@@ -213,12 +213,12 @@ flowchart LR
   E -->|Raw| TCP[TcpTransport]
   E -->|Tls| HTTPS[HttpsTransport]
   E -->|Plain| HTTP[HttpTransport]
-  E -->|"Ldap,<br/>Nats, Amqp"| P["protocol Transport"]
+  E -->|"Nats, Amqp"| P["protocol Transport"]
   E -->|Route| R["protocol crate Route"]
   E -->|Ssh| SSH[SshTransport]
 ```
 
-`expect` checks the protocol lookups first (protocol-crate routes, ldap, nats, amqp, ssh), then https, http and tcp endpoints, and otherwise splices. CONNECT with no grant is spliced in `dispatch` before `serve_connect_stream`. `serve_captured_stream` selects the session's snapshot with `Projects::snapshot_for(cgroup)`; cgroup 0 or an unknown id uses the process-level snapshot.
+`expect` checks the protocol lookups first (protocol-crate routes, nats, amqp, ssh), then https, http and tcp endpoints, and otherwise splices. CONNECT with no grant is spliced in `dispatch` before `serve_connect_stream`. `serve_captured_stream` selects the session's snapshot with `Projects::snapshot_for(cgroup)`; cgroup 0 or an unknown id uses the process-level snapshot.
 
 A granted HTTPS request captured by eBPF:
 

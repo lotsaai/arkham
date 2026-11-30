@@ -63,8 +63,7 @@ use secrecy::ExposeSecret as _;
 use serde_json::{Map, Value};
 use strum::{EnumIter, EnumString, IntoEnumIterator as _, IntoStaticStr};
 
-use crate::transports::engine::scan_close_hold;
-use arkham_transport::{CredentialPair, Hit, Location, Raw, Rewritten, Wire};
+use arkham_transport::{CredentialPair, Hit, Location, NeedleFound, Raw, Rewritten, Wire, scan_close_hold};
 
 /// Longest CONNECT line a TLS downstream leg buffers before forwarding the
 /// rest of that line unchanged.
@@ -1079,7 +1078,7 @@ impl Guard {
     if data.is_empty() {
       return Ok(());
     }
-    scan_close_hold(&mut self.held, data, out, &self.pairs).map_err(|()| CloseLeg)
+    scan_close_hold(&mut self.held, data, out, &self.pairs).map_err(|NeedleFound| CloseLeg)
   }
 
   /// The frame ended, so its held suffix cannot grow.

@@ -5,7 +5,6 @@ use crate::error::Error;
 use crate::plugins::{ResolvedPlugin, resolve_plugins};
 
 use super::amqp::AmqpScope;
-use super::ldap::LdapScope;
 use super::nats::NatsScope;
 use super::scope::{Credential, EndpointScope, GuestTlsMode, HostPat, Scheme, SshScope, connection_entry};
 
@@ -23,14 +22,6 @@ pub enum Grant {
     pattern: Option<String>,
     /// `OAuth2` token-issuer flow, when this grant's rule declares one.
     oauth2: Option<crate::registry::OAuthFlow>,
-  },
-  /// One LDAP connection-string mapping: fake string to real, 1:1. Each
-  /// string states how its leg opens. A cleartext leg may `StartTLS`.
-  Ldap {
-    /// The wire needles: the fake password and the real password.
-    credential: Credential,
-    /// The one scope this rule maps, carrying both legs' facts.
-    scope: Box<LdapScope>,
   },
   /// One NATS connection-string mapping: fake string to real, 1:1. The real
   /// string's spelling states whether the upstream leg is TLS.
@@ -62,10 +53,7 @@ impl Grant {
   #[must_use]
   pub fn credential(&self) -> Option<&Credential> {
     match self {
-      Grant::Token { credential, .. }
-      | Grant::Ldap { credential, .. }
-      | Grant::Nats { credential, .. }
-      | Grant::Amqp { credential, .. } => Some(credential),
+      Grant::Token { credential, .. } | Grant::Nats { credential, .. } | Grant::Amqp { credential, .. } => Some(credential),
       Grant::Ssh { .. } => None,
     }
   }
@@ -75,7 +63,6 @@ impl Grant {
   pub fn matches(&self, scheme: Scheme, host: &str, port: u16) -> bool {
     match self {
       Grant::Token { allow, .. } => allow.iter().any(|entry| endpoint_match(entry, scheme, host, port)),
-      Grant::Ldap { scope, .. } => LdapScope::matches(scope, scheme, host, port),
       Grant::Nats { scope, .. } => NatsScope::matches(scope, scheme, host, port),
       Grant::Amqp { scope, .. } => AmqpScope::matches(scope, scheme, host, port),
       Grant::Ssh { allow } => allow.iter().any(|entry| ssh_match(entry, scheme, host, port)),
@@ -93,13 +80,6 @@ impl Grant {
     allow
       .iter()
       .find(|entry| entry.scheme == scheme && entry.port == port && host.is_none_or(|host| entry.host.matches(host)))
-  }
-
-  /// LDAP scope covering this downstream destination.
-  #[must_use]
-  pub fn ldap(&self, host: Option<&str>, port: u16) -> Option<&LdapScope> {
-    let Grant::Ldap { scope, .. } = self else { return None };
-    downstream_covers(&scope.downstream.host, scope.downstream.port, host, port).then(|| scope.as_ref())
   }
 
   /// NATS scope covering this downstream destination.
@@ -363,7 +343,6 @@ impl GrantCollector<'_> {
       return Ok(());
     };
     let grant = match scheme {
-      Scheme::Ldap | Scheme::Ldaps => super::ldap::grant(label, rule, real.expose_secret()),
       Scheme::Nats => super::nats::grant(label, rule, real.expose_secret()),
       Scheme::Amqp | Scheme::Amqps => super::amqp::grant(label, rule, real.expose_secret()),
       _ => {

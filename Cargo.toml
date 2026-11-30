@@ -75,6 +75,7 @@ arkham-ebpf = { path = "crates/arkham-ebpf" }
 arkham-fnox = { path = "crates/arkham-fnox" }
 arkham-git-config = { path = "crates/arkham-git-config" }
 arkham-launch-plan = { path = "crates/arkham-launch-plan" }
+arkham-ldap = { path = "crates/arkham-ldap" }
 arkham-paths = { path = "crates/arkham-paths" }
 arkham-pki = { path = "crates/arkham-pki" }
 arkham-plugin = { path = "crates/arkham-plugin" }
@@ -196,6 +197,7 @@ arkham-agent = { workspace = true }
 arkham-config = { workspace = true }
 arkham-fnox = { workspace = true }
 arkham-launch-plan = { workspace = true }
+arkham-ldap = { workspace = true }
 arkham-pki = { workspace = true }
 arkham-postgres = { workspace = true }
 arkham-proxy = { workspace = true }
@@ -225,8 +227,11 @@ arkham-test-support = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 futures = { workspace = true }
+ldap3 = { workspace = true }
 lettre = { workspace = true }
 pgwire = { workspace = true, features = ["server-api-aws-lc-rs"] }
+rasn = { workspace = true }
+rasn-ldap = { workspace = true }
 redis = { workspace = true }
 rustls = { workspace = true }
 secrecy = { workspace = true }

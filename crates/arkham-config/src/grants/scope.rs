@@ -68,11 +68,6 @@ pub enum Scheme {
   Https,
   /// Raw TCP.
   Tcp,
-  /// Cleartext LDAP. Each connection string states how its leg opens.
-  /// A cleartext leg may upgrade with `StartTLS`.
-  Ldap,
-  /// TLS LDAP (LDAPS). Each connection string states how its leg opens.
-  Ldaps,
   /// SSH. The proxy terminates the protocol on both legs; port defaults
   /// to 22 the way ssh itself defaults it.
   Ssh,
@@ -94,8 +89,6 @@ impl Scheme {
       Self::Http => "http",
       Self::Https => "https",
       Self::Tcp => "tcp",
-      Self::Ldap => "ldap",
-      Self::Ldaps => "ldaps",
       Self::Ssh => "ssh",
       Self::Nats => "nats",
       Self::Amqp => "amqp",
@@ -216,7 +209,7 @@ impl FromStr for EndpointScope {
       "https" => Scheme::Https,
       "tcp" => Scheme::Tcp,
       "ssh" => Scheme::Ssh,
-      "ldap" | "ldaps" | "nats" | "tls" | "amqp" | "amqps" => {
+      "nats" | "tls" | "amqp" | "amqps" => {
         return Err(connection_entry(entry));
       }
       other => return Err(format!("unknown scheme `{other}`")),
@@ -249,8 +242,6 @@ impl FromStr for EndpointScope {
       (None, Scheme::Http) => 80,
       (None, Scheme::Https) => 443,
       (None, Scheme::Tcp) => return Err("tcp grant requires an explicit port".to_string()),
-      (None, Scheme::Ldap) => 389,
-      (None, Scheme::Ldaps) => 636,
       (None, Scheme::Ssh) => 22,
       (None, Scheme::Nats) => NATS_DEFAULT_PORT,
       (None, Scheme::Amqp) => 5672,

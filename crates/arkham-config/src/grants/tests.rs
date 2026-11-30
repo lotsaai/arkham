@@ -64,142 +64,10 @@ fn cfg_with_db(fake: &str, real: &str) -> AppConfig {
   }
 }
 
-fn mtls_on(cfg: &mut AppConfig) {
-  let mut tls = BTreeMap::new();
-  tls.insert(
-    "DATABASE_URL".to_string(),
-    HostTlsCfg {
-      client_cert: None,
-      client_key: None,
-      root_cert: None,
-      guest_tls_mode: GuestTlsMode::Mtls,
-      guest_cert: None,
-      guest_key: None,
-    },
-  );
-  cfg.rules.get_mut("t").unwrap().tls = tls;
-}
-
-fn assert_mtls_loads(fake: &str, real: &str) {
-  let mut cfg = cfg_with_db(fake, real);
-  mtls_on(&mut cfg);
-  let resolved = resolve(&cfg, &[]).expect("mtls on a cleartext fake loads");
-  let mode = match resolved.grants.first() {
-    Some(Grant::Ldap { scope, .. }) => scope.guest_tls,
-    Some(Grant::Amqp { scope, .. }) => scope.guest_tls,
-    other => panic!("mtls grant: {other:?}"),
-  };
-  assert_eq!(mode, GuestTlsMode::Mtls);
-}
-
-#[test]
-fn ldap_grant_answers_for_ldap_schemes() {
-  let grant = connection_grant(
-    "ldap://cn%3DDirectory%20Manager:fake@ldap.internal:389", // betterleaks:allow
-    "ldap://cn%3DDirectory%20Manager:real@ldap.internal:389", // betterleaks:allow
-  );
-  assert!(grant.matches(Scheme::Ldap, "ldap.internal", 389));
-  assert!(grant.matches(Scheme::Ldaps, "ldap.internal", 389));
-  assert!(!grant.matches(Scheme::Ldap, "ldap.internal", 636));
-  assert!(grant.ldap(None, 389).is_some());
-  assert!(grant.ldap(Some("other.internal"), 389).is_none());
-  let credential = grant.credential().expect("an ldap grant swaps a credential");
-  assert_eq!(credential.fake, "fake");
-  let scope = grant.ldap(Some("ldap.internal"), 389).expect("scope");
-  assert_eq!(scope.downstream.dn, "cn=Directory Manager");
-  assert!(!scope.is_downstream_tls);
-}
-
 /// Resolve one connection-string rule through the collector.
 fn connection_grant(fake: &str, real: &str) -> Grant {
   let resolved = resolve(&cfg_with_db(fake, real), &[]).unwrap();
   resolved.grants.into_iter().next().unwrap()
-}
-
-#[test]
-fn ldap_default_ports_follow_the_scheme() {
-  let grant = connection_grant(
-    "ldap://cn%3Ddir:fake@ldap.internal",  // betterleaks:allow
-    "ldaps://cn%3Ddir:real@ldap.internal", // betterleaks:allow
-  );
-  let scope = grant.ldap(None, 389).expect("downstream port 389");
-  assert_eq!(scope.downstream.port, 389);
-  assert_eq!(scope.upstream.port, 636);
-  assert!(scope.is_upstream_tls);
-  assert!(!scope.is_downstream_tls);
-}
-
-#[test]
-fn ldap_strings_need_a_bind_dn_and_password() {
-  let cfg = cfg_with_db("ldap://ldap.internal:389", "ldap://cn%3Ddir:real@ldap.internal:389"); // betterleaks:allow
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
-  assert!(err.contains("bind dn"), "{err}");
-  let cfg = cfg_with_db("ldap://cn%3Ddir@ldap.internal:389", "ldap://cn%3Ddir:real@ldap.internal:389"); // betterleaks:allow
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
-  assert!(err.contains("password is required"), "{err}");
-}
-
-#[test]
-fn ldap_strings_reject_sslmode_and_keep_trust_on_the_real_string() {
-  let cfg = cfg_with_db(
-    "ldap://cn%3Ddir:fake@ldap.internal:389",                 // betterleaks:allow
-    "ldap://cn%3Ddir:real@ldap.internal:389?sslmode=require", // betterleaks:allow
-  );
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
-  assert!(err.contains("sslmode"), "{err}");
-  let grant = connection_grant(
-    "ldap://cn%3Ddir:fake@ldap.internal:389", // betterleaks:allow
-    "ldap://cn%3Ddir:real@ldap.internal:389?sslrootcert=system&sslcert=/c.pem&sslkey=/c.key", // betterleaks:allow
-  );
-  let scope = grant.ldap(None, 389).expect("scope");
-  assert_eq!(scope.root_cert, Some(RootCert::System));
-  assert_eq!(scope.client_cert, Some(PathBuf::from("/c.pem")));
-  assert_eq!(scope.client_key, Some(PathBuf::from("/c.key")));
-}
-
-#[test]
-fn ldap_schemes_are_not_endpoint_grants() {
-  "ldap://ldap.internal:389".parse::<EndpointScope>().unwrap_err();
-  "ldaps://ldap.internal:636".parse::<EndpointScope>().unwrap_err();
-}
-
-#[test]
-fn ldap_mtls_on_a_cleartext_fake_loads() {
-  assert_mtls_loads(
-    "ldap://cn%3Ddir:arkham_fake_ldap_pass@ldap.internal:389",     // betterleaks:allow
-    "ldaps://cn%3Ddir:arkham_real_ldap_pass_01@ldap.internal:636", // betterleaks:allow
-  );
-}
-
-#[test]
-fn ldap_mtls_on_a_cleartext_upstream_still_loads() {
-  let mut cfg = cfg_with_db(
-    "ldap://cn%3Ddir:arkham_fake_ldap_pass@ldap.internal:389",    // betterleaks:allow
-    "ldap://cn%3Ddir:arkham_real_ldap_pass_01@ldap.internal:389", // betterleaks:allow
-  );
-  mtls_on(&mut cfg);
-  let resolved = resolve(&cfg, &[]).expect("ldap starttls with mtls still loads");
-  let Some(Grant::Ldap { scope, .. }) = resolved.grants.first() else {
-    panic!("an ldap rule");
-  };
-  assert_eq!(scope.guest_tls, GuestTlsMode::Mtls);
-  assert!(!scope.is_downstream_tls);
-  assert!(!scope.is_upstream_tls);
-}
-
-#[test]
-fn ldap_mtls_on_ldaps_lands_on_the_scope() {
-  let mut cfg = cfg_with_db(
-    "ldaps://cn%3Ddir:arkham_fake_ldap_pass@ldap.internal:636",    // betterleaks:allow
-    "ldaps://cn%3Ddir:arkham_real_ldap_pass_01@ldap.internal:636", // betterleaks:allow
-  );
-  mtls_on(&mut cfg);
-  let resolved = resolve(&cfg, &[]).expect("ldaps fake can demand a client certificate");
-  let Some(Grant::Ldap { scope, .. }) = resolved.grants.first() else {
-    panic!("an ldap rule");
-  };
-  assert_eq!(scope.guest_tls, GuestTlsMode::Mtls);
-  assert!(scope.is_downstream_tls);
 }
 
 fn nats_rule(env: &str, fake: &str, real: &str) -> RuleCfg {
@@ -393,7 +261,6 @@ fn amqp_grant_answers_for_amqp_schemes() {
   assert!(!grant.matches(Scheme::Amqp, "mq.internal", 5671));
   assert!(grant.amqp(None, 5672).is_some());
   assert!(grant.amqp(Some("other.internal"), 5672).is_none());
-  assert!(grant.ldap(Some("mq.internal"), 5672).is_none());
   let credential = grant.credential().expect("an amqp grant swaps a credential");
   assert_eq!(credential.fake, "fake");
   assert_eq!(credential.value.expose_secret(), "real");

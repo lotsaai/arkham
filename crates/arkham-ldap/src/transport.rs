@@ -1,43 +1,35 @@
+//! Both legs on the shared TLS leg, then the LDAP opening. `ldaps://`
+//! settles TLS, then both sockets go to [`relay_guarded`]. `ldap://` reads
+//! only enough of the first message to recognize `StartTLS`. That one
+//! exchange runs lockstep. A bind, a search, and every later byte go
+//! through [`relay_guarded`] with no second session pump and no
+//! hold-until-complete buffer.
+
 use std::io::{Error as IoError, ErrorKind};
 use std::path::Path;
 use std::time::Duration;
 
+use arkham_config::{GuestTlsMode, RootCert};
+use arkham_transport::{
+  Conn, Direction, Error as TransportError, FlaggedOpen, FlaggedScope, GuestStream, MintBucket, Prefixed, RelayEnd, RelayUpgrade,
+  Rewritten, TlsCache, TlsHalves, Wire, guest_tls_opening, log_hits, open_flagged, relay_guarded, relay_settled, relay_stop, within,
+};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use arkham_config::{Grant, GuestTlsMode, LdapScope, RootCert};
-
-use arkham_transport::{Direction, Rewritten, Wire};
-use arkham_transport::{
-  Error as TransportError, FlaggedOpen, MintBucket, Prefixed, RelayEnd, RelayUpgrade, TlsCache, TlsHalves, guest_tls_opening, log_hits,
-  matched_host, open_flagged, relay_guarded, relay_settled, relay_stop,
-};
-
-use super::super::PairCtx;
-use super::super::{ServeStream, Transport};
-use super::machine::starttls_success;
 use crate::Error;
-use crate::transports::engine::Ldap;
+use crate::config::{LdapRoute, LdapScope};
+use crate::machine::{LdapWire, starttls_success};
 
-/// LDAP transport. `ldaps://` settles TLS before the machine runs.
-/// `ldap://` stays plaintext until `StartTLS`, then mints the guest leaf
-/// for the scope host and opens TLS upstream.
-#[derive(Debug, Clone)]
-pub struct LdapTransport {
-  tls: TlsCache,
+/// TLS halves for one connection.
+struct LdapTransport<'a> {
+  tls: &'a TlsCache,
 }
 
-impl LdapTransport {
-  /// Share the proxy TLS cache.
-  pub(crate) fn new(tls: TlsCache) -> Self {
-    Self { tls }
-  }
-}
-
-impl TlsHalves for LdapTransport {
+impl TlsHalves for LdapTransport<'_> {
   type Scope = LdapScope;
 
   fn tls(&self) -> &TlsCache {
-    &self.tls
+    self.tls
   }
 
   fn tls_label(&self) -> &'static str {
@@ -61,38 +53,58 @@ impl TlsHalves for LdapTransport {
   }
 }
 
-impl Transport for LdapTransport {
-  type Scope = LdapScope;
+impl FlaggedScope for LdapScope {
+  fn downstream_host(&self) -> &str {
+    self.downstream.host.as_str()
+  }
 
+  fn is_downstream_tls(&self) -> bool {
+    self.is_downstream_tls
+  }
+
+  fn upstream_host(&self) -> &str {
+    self.upstream.host.as_str()
+  }
+
+  fn upstream_port(&self) -> u16 {
+    self.upstream.port
+  }
+
+  fn is_upstream_tls(&self) -> bool {
+    self.is_upstream_tls
+  }
+}
+
+impl LdapRoute {
   /// The `ldap://` / `ldaps://` arm. LDAPS settles both legs, then relays.
   /// Cleartext classifies the first message: `StartTLS` is lockstep, and
   /// anything else is [`relay_guarded`] from the bytes already read.
-  async fn serve<G>(&self, ServeStream { guest, params, scope }: ServeStream<'_, G, LdapScope>) -> Result<(), Error>
-  where
-    G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-  {
-    let budget = Duration::from_secs(params.snapshot.proxy.handshake_timeout_secs);
-    let Some(mut opened) = open_flagged(guest, &params.conn(), scope).await? else {
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when a leg cannot be settled, read, written, or
+  /// upgraded. Malformed guest traffic closes quietly instead.
+  pub(crate) async fn serve_stream(&self, guest: Box<dyn GuestStream>, conn: Conn<'_>) -> Result<(), TransportError> {
+    let scope = &self.scope;
+    let Some(opened) = open_flagged(guest, &conn, scope).await? else {
       return Ok(());
     };
-    let server_name = opened.server_name.take();
-    let ctx = PairCtx::new(&params, matched_host(server_name.as_deref(), scope.downstream.host.as_str()));
-    let upstream_name = scope.upstream.host.as_str();
+    let legs = LdapTransport { tls: conn.tls };
     let pump = Pump {
       scope,
-      ctx: &ctx,
-      budget,
-      mint: &params.state.mint,
+      label: &self.label,
+      budget: conn.budget,
+      mint: conn.mint,
       upgrade_upstream: !scope.is_upstream_tls,
     };
     if scope.is_downstream_tls {
-      return self.relay_settled(opened, &pump).await;
+      return legs.relay_settled(opened, &pump).await;
     }
     if scope.is_upstream_tls {
-      let plain = self.connect_server(scope, upstream_name, opened.upstream).await?;
-      self.opening(Prefixed::new(opened.guest_head, opened.guest), plain, &pump).await
+      let plain = legs.connect_server(scope, scope.upstream.host.as_str(), opened.upstream).await?;
+      legs.opening(Prefixed::new(opened.guest_head, opened.guest), plain, &pump).await
     } else {
-      self
+      legs
         .opening(Prefixed::new(opened.guest_head, opened.guest), opened.upstream, &pump)
         .await
     }
@@ -102,49 +114,40 @@ impl Transport for LdapTransport {
 /// Facts the cleartext opening and the `StartTLS` upgrade share.
 struct Pump<'a> {
   scope: &'a LdapScope,
-  ctx: &'a PairCtx<'a>,
+  label: &'a str,
   budget: Duration,
   mint: &'a MintBucket,
   /// `false` when the upstream leg is already TLS, so `StartTLS` is answered here.
   upgrade_upstream: bool,
 }
 
-impl LdapTransport {
+impl LdapTransport<'_> {
   /// Both legs already know their transport. The password is swapped on
   /// cleartext the same way it is on TLS. A further `StartTLS` is refused
   /// only when the upstream writer is already TLS.
-  async fn relay_settled<G>(&self, opened: FlaggedOpen<G>, pump: &Pump<'_>) -> Result<(), Error>
+  async fn relay_settled<G>(&self, opened: FlaggedOpen<G>, pump: &Pump<'_>) -> Result<(), TransportError>
   where
     G: AsyncRead + AsyncWrite + Unpin,
   {
     let scope = pump.scope;
     let hold_starttls = scope.is_upstream_tls;
     let settled = self.settle(scope, opened, None).await?;
-    relay_settled!(settled, relay, pump.ctx, hold_starttls)
+    relay_settled!(settled, relay, pump, hold_starttls)
   }
 
   /// Classify the first cleartext message. `StartTLS` stays here; every
   /// other opening is the shared relay, including a session that never
   /// upgrades. The bind password is swapped either way. A further `StartTLS`
   /// is held only when the upstream writer is already TLS.
-  async fn opening<G, S>(&self, mut guest: G, mut server: S, pump: &Pump<'_>) -> Result<(), Error>
+  async fn opening<G, S>(&self, mut guest: G, mut server: S, pump: &Pump<'_>) -> Result<(), TransportError>
   where
     G: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
   {
-    match read_first(
-      &mut guest,
-      &mut server,
-      pump.upgrade_upstream,
-      pump.ctx.grants,
-      pump.ctx.host,
-      pump.ctx.port,
-    )
-    .await?
-    {
+    match read_first(&mut guest, &mut server, pump.upgrade_upstream, pump.scope, pump.label).await? {
       First::Eof | First::Close => Ok(()),
       First::Relay(prefix) => {
-        let (mut downstream, mut upstream) = ldap_pair(pump.ctx, true);
+        let (mut downstream, mut upstream) = ldap_pair(pump, true);
         if !pump.upgrade_upstream {
           downstream.hold_starttls();
         }
@@ -159,14 +162,14 @@ impl LdapTransport {
 
   /// Forward one `StartTLS` exchange, or answer it locally when the upstream
   /// leg is already TLS, then hand both plaintext legs to [`relay`].
-  async fn starttls<G, S>(&self, open: &StartTlsOpen, mut guest: G, mut server: S, pump: &Pump<'_>) -> Result<(), Error>
+  async fn starttls<G, S>(&self, open: &StartTlsOpen, mut guest: G, mut server: S, pump: &Pump<'_>) -> Result<(), TransportError>
   where
     G: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
   {
     tracing::debug!(id = open.id, prefix = open.request.len(), "ldap starttls");
     let (success, server_rest) = if pump.upgrade_upstream {
-      let mut upstream = Ldap::new(pump.ctx.grants, pump.ctx.host, pump.ctx.port, Direction::Upstream, false);
+      let mut upstream = LdapWire::new(pump.scope, pump.label, Direction::Upstream, false);
       upstream.expect_starttls(open.id);
       read_starttls_result(&mut server, &mut guest, &mut upstream, pump.budget).await?
     } else {
@@ -192,7 +195,7 @@ impl LdapTransport {
 
   /// The relay stopped on `StartTLS`. Finish that exchange and relay the
   /// plaintext legs. `pump.budget` bounds the `ClientHello` read.
-  async fn finish_starttls<G, S>(&self, upgrade: RelayUpgrade<G, S>, pump: &Pump<'_>) -> Result<(), Error>
+  async fn finish_starttls<G, S>(&self, upgrade: RelayUpgrade<G, S>, pump: &Pump<'_>) -> Result<(), TransportError>
   where
     G: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
@@ -222,7 +225,7 @@ impl LdapTransport {
   /// Accept the guest TLS leg once, then relay. `local` writes the success
   /// here because the server socket is already TLS. `pump.budget` bounds the
   /// `ClientHello` read.
-  async fn protect<G, S>(&self, mut guest: G, server: S, accept: Accept<'_>, pump: &Pump<'_>) -> Result<(), Error>
+  async fn protect<G, S>(&self, mut guest: G, server: S, accept: Accept<'_>, pump: &Pump<'_>) -> Result<(), TransportError>
   where
     G: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
@@ -231,7 +234,10 @@ impl LdapTransport {
       let Ok(id) = u32::try_from(accept.id) else {
         return Ok(());
       };
-      let bytes = starttls_success(id).map_err(|source| Error::LdapEncode { source })?;
+      let bytes = starttls_success(id).map_err(|source| TransportError::Protocol {
+        protocol: "ldap",
+        source: Box::new(Error::Encode { source }),
+      })?;
       write_guest(&mut guest, &bytes).await?;
     }
     let authority = Some(pump.scope.downstream.host.as_str());
@@ -244,10 +250,10 @@ impl LdapTransport {
       .await?;
     let server = Prefixed::new(accept.server_prefix, server);
     if accept.local {
-      relay(guest_plain, server, pump.ctx, true).await
+      relay(guest_plain, server, pump, true).await
     } else {
       let server_plain = self.connect_server(pump.scope, pump.scope.upstream.host.as_str(), server).await?;
-      relay(guest_plain, server_plain, pump.ctx, true).await
+      relay(guest_plain, server_plain, pump, true).await
     }
   }
 }
@@ -296,12 +302,12 @@ fn read_count(result: Result<usize, IoError>) -> Result<usize, IoError> {
 /// chunks of at most the unread count and is not kept. `forward` writes
 /// that request upstream. Otherwise the tail is discarded, which is the
 /// path when the upstream leg is already TLS. Bytes after the tail stay unread.
-async fn read_first<R, W>(guest: &mut R, upstream: &mut W, forward: bool, grants: &[Grant], host: &str, port: u16) -> Result<First, Error>
+async fn read_first<R, W>(guest: &mut R, upstream: &mut W, forward: bool, scope: &LdapScope, label: &str) -> Result<First, TransportError>
 where
   R: AsyncRead + Unpin,
   W: AsyncWrite + Unpin,
 {
-  let mut probe = Ldap::new(grants, host, port, Direction::Downstream, false);
+  let mut probe = LdapWire::new(scope, label, Direction::Downstream, false);
   let mut got = Vec::new();
   let mut byte = [0u8; 1];
   loop {
@@ -362,7 +368,13 @@ const CONTROL_READ: usize = 8 * 1024;
 /// Stream the control bytes that follow a recognized `StartTLS` OID.
 /// `probe` counts those bytes down. They are not appended to the prefix.
 /// `false` when the guest closes first.
-async fn forward_controls<R, W>(guest: &mut R, upstream: &mut W, probe: &mut Ldap, forward: bool, prefix: &[u8]) -> Result<bool, Error>
+async fn forward_controls<R, W>(
+  guest: &mut R,
+  upstream: &mut W,
+  probe: &mut LdapWire,
+  forward: bool,
+  prefix: &[u8],
+) -> Result<bool, TransportError>
 where
   R: AsyncRead + Unpin,
   W: AsyncWrite + Unpin,
@@ -412,49 +424,45 @@ where
 
 /// Read the server until its `StartTLS` extended response has been forwarded.
 /// Lockstep: the guest is not read, so the following handshake stays put.
-async fn read_starttls_result<R, W>(server: &mut R, guest: &mut W, up: &mut Ldap, budget: Duration) -> Result<(bool, Vec<u8>), Error>
+async fn read_starttls_result<R, W>(
+  server: &mut R,
+  guest: &mut W,
+  up: &mut LdapWire,
+  budget: Duration,
+) -> Result<(bool, Vec<u8>), TransportError>
 where
   R: AsyncRead + Unpin,
   W: AsyncWrite + Unpin,
 {
-  let deadline = tokio::time::Instant::now() + budget;
-  let mut buf = [0u8; 256];
-  loop {
-    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if left.is_zero() {
-      return Err(Error::Transport(TransportError::UpstreamRead {
-        source: IoError::new(ErrorKind::TimedOut, "ldap starttls response"),
-      }));
-    }
-    let read = tokio::time::timeout(left, server.read(&mut buf))
-      .await
-      .map_err(|_elapsed| TransportError::UpstreamRead {
-        source: IoError::new(ErrorKind::TimedOut, "ldap starttls response"),
-      })?;
-    let n = read_count(read).map_err(|source| TransportError::UpstreamRead { source })?;
-    if n == 0 {
-      return Ok((false, Vec::new()));
-    }
-    let Some(chunk) = buf.get(..n) else {
-      return Ok((false, Vec::new()));
-    };
-    if !forward_up(up, chunk, guest).await? {
-      return Ok((false, Vec::new()));
-    }
-    if let Some(ok) = up.take_starttls_result() {
-      let prefix = up.take_prefix();
-      let (flushed, hits) = up.feed(&[]).await;
-      log_hits(&hits);
-      if let Rewritten::Emit(bytes) = flushed {
-        write_guest(guest, &bytes).await?;
+  within("ldap", budget, async {
+    let mut buf = [0u8; 256];
+    loop {
+      let n = read_count(server.read(&mut buf).await).map_err(|source| TransportError::UpstreamRead { source })?;
+      if n == 0 {
+        return Ok((false, Vec::new()));
       }
-      return Ok((ok, prefix));
+      let Some(chunk) = buf.get(..n) else {
+        return Ok((false, Vec::new()));
+      };
+      if !forward_up(up, chunk, guest).await? {
+        return Ok((false, Vec::new()));
+      }
+      if let Some(ok) = up.take_starttls_result() {
+        let prefix = up.take_prefix();
+        let (flushed, hits) = up.feed(&[]).await;
+        log_hits(&hits);
+        if let Rewritten::Emit(bytes) = flushed {
+          write_guest(guest, &bytes).await?;
+        }
+        return Ok((ok, prefix));
+      }
     }
-  }
+  })
+  .await
 }
 
 /// Feed one upstream chunk and write what the cursor emits.
-async fn forward_up<W>(up: &mut Ldap, chunk: &[u8], guest: &mut W) -> Result<bool, Error>
+async fn forward_up<W>(up: &mut LdapWire, chunk: &[u8], guest: &mut W) -> Result<bool, TransportError>
 where
   W: AsyncWrite + Unpin,
 {
@@ -470,7 +478,7 @@ where
   }
 }
 
-async fn write_guest<W>(guest: &mut W, bytes: &[u8]) -> Result<(), Error>
+async fn write_guest<W>(guest: &mut W, bytes: &[u8]) -> Result<(), TransportError>
 where
   W: AsyncWrite + Unpin,
 {
@@ -482,7 +490,7 @@ where
   Ok(())
 }
 
-async fn write_server<W>(server: &mut W, bytes: &[u8]) -> Result<(), Error>
+async fn write_server<W>(server: &mut W, bytes: &[u8]) -> Result<(), TransportError>
 where
   W: AsyncWrite + Unpin,
 {
@@ -496,25 +504,24 @@ where
 
 /// Pump one settled pair. The bind password is swapped. `hold_starttls`
 /// refuses a further `StartTLS` when the upstream writer is already TLS.
-async fn relay<G, S>(guest: G, server: S, ctx: &PairCtx<'_>, hold_starttls: bool) -> Result<(), Error>
+async fn relay<G, S>(guest: G, server: S, pump: &Pump<'_>, hold_starttls: bool) -> Result<(), TransportError>
 where
   G: AsyncRead + AsyncWrite + Unpin,
   S: AsyncRead + AsyncWrite + Unpin,
 {
-  let (mut downstream, mut upstream) = ldap_pair(ctx, true);
+  let (mut downstream, mut upstream) = ldap_pair(pump, true);
   if hold_starttls {
     downstream.hold_starttls();
     upstream.block_starttls();
   }
-  relay_guarded(guest, server, &mut downstream, &mut upstream, &[], &[]).await?;
-  Ok(())
+  relay_guarded(guest, server, &mut downstream, &mut upstream, &[], &[]).await
 }
 
 /// Both directions for an LDAP scope. `swap` rewrites the downstream bind.
-pub(crate) fn ldap_pair(ctx: &PairCtx<'_>, swap: bool) -> (Ldap, Ldap) {
+fn ldap_pair(pump: &Pump<'_>, swap: bool) -> (LdapWire, LdapWire) {
   (
-    Ldap::new(ctx.grants, ctx.host, ctx.port, Direction::Downstream, swap),
-    Ldap::new(ctx.grants, ctx.host, ctx.port, Direction::Upstream, false),
+    LdapWire::new(pump.scope, pump.label, Direction::Downstream, swap),
+    LdapWire::new(pump.scope, pump.label, Direction::Upstream, false),
   )
 }
 
@@ -522,10 +529,8 @@ pub(crate) fn ldap_pair(ctx: &PairCtx<'_>, swap: bool) -> (Ldap, Ldap) {
 mod tests {
   use std::io::Cursor;
 
-  use arkham_config::Credential;
   use rasn::prelude::OctetString;
   use rasn_ldap::{AuthenticationChoice, BindRequest, Control, ExtendedRequest, LdapMessage, LdapString, ProtocolOp};
-  use secrecy::SecretString;
 
   use super::*;
 
@@ -534,20 +539,12 @@ mod tests {
   const DN: &str = "cn=Directory Manager";
   const STARTTLS_OID: &[u8] = b"1.3.6.1.4.1.1466.20037";
 
-  fn grants() -> Vec<Grant> {
-    let scope = LdapScope::from_strings(
+  fn scope() -> LdapScope {
+    LdapScope::from_strings(
       &format!("ldap://{}:{FAKE_PW}@ldap:389", encode_dn(DN)),
       &format!("ldap://{}:{REAL_PW}@ldap:389", encode_dn(DN)),
     )
-    .unwrap();
-    vec![Grant::Ldap {
-      credential: Credential {
-        label: "ldap".into(),
-        fake: FAKE_PW.into(),
-        value: SecretString::from(REAL_PW),
-      },
-      scope: Box::new(scope),
-    }]
+    .unwrap()
   }
 
   fn encode_dn(dn: &str) -> String {
@@ -612,7 +609,7 @@ mod tests {
     let mut guest = Cursor::new(bytes);
     let mut upstream = Cursor::new(Vec::new());
     let First::StartTls(StartTlsOpen { id, request, handshake }) =
-      read_first(&mut guest, &mut upstream, true, &grants(), "ldap", 389).await.unwrap()
+      read_first(&mut guest, &mut upstream, true, &scope(), "ldap").await.unwrap()
     else {
       panic!("starttls");
     };
@@ -638,7 +635,7 @@ mod tests {
     let mut guest = Cursor::new(bytes);
     let mut upstream = Cursor::new(Vec::new());
     let First::StartTls(StartTlsOpen { request, handshake, .. }) =
-      read_first(&mut guest, &mut upstream, true, &grants(), "ldap", 389).await.unwrap()
+      read_first(&mut guest, &mut upstream, true, &scope(), "ldap").await.unwrap()
     else {
       panic!("starttls");
     };
@@ -662,7 +659,7 @@ mod tests {
     let mut guest = Cursor::new(bytes);
     let mut upstream = Cursor::new(Vec::new());
     let First::StartTls(StartTlsOpen { request, handshake, .. }) =
-      read_first(&mut guest, &mut upstream, false, &grants(), "ldap", 389).await.unwrap()
+      read_first(&mut guest, &mut upstream, false, &scope(), "ldap").await.unwrap()
     else {
       panic!("starttls");
     };
@@ -679,7 +676,7 @@ mod tests {
     let frame = bind_frame();
     let mut guest = Cursor::new(frame.clone());
     let mut upstream = Cursor::new(Vec::new());
-    let First::Relay(prefix) = read_first(&mut guest, &mut upstream, true, &grants(), "ldap", 389).await.unwrap() else {
+    let First::Relay(prefix) = read_first(&mut guest, &mut upstream, true, &scope(), "ldap").await.unwrap() else {
       panic!("relay");
     };
     assert_eq!(upstream.into_inner(), [] as [u8; 0]);

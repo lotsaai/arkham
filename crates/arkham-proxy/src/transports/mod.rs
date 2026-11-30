@@ -9,7 +9,6 @@
 mod amqp;
 mod engine;
 mod http;
-mod ldap;
 mod nats;
 mod ssh;
 mod tcp;
@@ -18,7 +17,6 @@ pub use amqp::transport::AmqpTransport;
 #[cfg(test)]
 pub use http::machine::Http;
 pub use http::transport::{HttpTransport, HttpsTransport, MAX_HEAD, http_pair};
-pub use ldap::transport::LdapTransport;
 #[cfg(test)]
 pub use nats::fixtures::{mint_user, nats_grants};
 pub use nats::transport::NatsTransport;
