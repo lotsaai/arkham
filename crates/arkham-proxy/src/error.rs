@@ -143,13 +143,6 @@ pub enum Error {
     /// Carry-map entries.
     entries: usize,
   },
-  /// An LDAP message this proxy built could not be encoded.
-  #[error("ldap encode: {source}")]
-  LdapEncode {
-    /// Underlying encoder failure.
-    #[source]
-    source: rasn::error::EncodeError,
-  },
   /// An egress client identity does not build.
   #[error("client identity: {source}")]
   ClientAuthPolicy {

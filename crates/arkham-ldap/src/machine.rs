@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use arkham_config::{Grant, Scheme};
+use rasn::error::EncodeError;
 use rasn::prelude::OctetString;
 use rasn_ldap::{
   AbandonRequest, AddRequest, AddResponse, BindRequest, BindResponse, CompareRequest, CompareResponse, DelRequest, DelResponse,
@@ -24,10 +24,12 @@ use rasn_ldap::{
 };
 use secrecy::ExposeSecret as _;
 
-use crate::transports::engine::scan_close_hold;
 use arkham_transport::{
-  CredentialPair, Direction, Hit, LocalUpgrade, Location, PeerFact, Raw, Rewritten, UpgradeNote, Wire, find_new_match, replace_bytes,
+  CredentialPair, Direction, Hit, LocalUpgrade, Location, NeedleFound, PeerFact, Raw, Rewritten, UpgradeNote, Wire, find_new_match,
+  replace_bytes, scan_close_hold,
 };
+
+use crate::config::LdapScope;
 
 /// `StartTLS` extended operation OID (RFC 4511).
 const STARTTLS_OID: &[u8] = b"1.3.6.1.4.1.1466.20037";
@@ -51,7 +53,7 @@ const CONTEXT_0: u8 = 0x80;
 const MAX_INT: u32 = 2_147_483_647;
 
 /// One LDAP direction leg.
-pub(crate) struct Ldap {
+pub(crate) struct LdapWire {
   down: Option<Down>,
   up: Option<Up>,
   phase: Phase,
@@ -222,53 +224,37 @@ struct ResultCut {
   after_inside: usize,
 }
 
-impl Ldap {
-  /// Fresh leg. `swap` is downstream only: a simple bind is rewritten when
-  /// it is set. Upstream always redacts a diagnostic that carries the real password.
-  pub(crate) fn new(grants: &[Grant], host: &str, port: u16, dir: Direction, swap: bool) -> Self {
-    let down = if dir == Direction::Downstream {
-      grants.iter().find_map(|grant| {
-        let scope = grant.ldap(Some(host), port)?;
-        Some(Down {
-          fake: scope.downstream.password.expose_secret().to_string(),
-          real: scope.upstream.password.expose_secret().to_string(),
-          downstream_dn: scope.downstream.dn.clone(),
-          upstream_dn: scope.upstream.dn.clone(),
-          label: grant.credential().map_or_default(|credential| credential.label.clone()),
-          swap,
-          notes: VecDeque::new(),
-          msg_id: None,
-        })
-      })
-    } else {
-      None
-    };
-    let up = if dir == Direction::Upstream {
-      grants.iter().find_map(|grant| {
-        let scope = grant.ldap(Some(host), port)?;
-        let real = scope.upstream.password.expose_secret().as_bytes().to_vec();
-        let fake = scope.downstream.password.expose_secret().as_bytes().to_vec();
-        let label = grant.credential().map_or_default(|credential| credential.label.clone());
-        Some(Up {
-          pair: CredentialPair {
-            needle: real,
-            replacement: fake,
-            label,
-          },
-          expect_id: None,
-          clear_id: None,
-          open: Vec::new(),
-          blocked: false,
-        })
-      })
-    } else {
-      None
-    };
+impl LdapWire {
+  /// Fresh leg for one rule. `swap` is downstream only: a simple bind is
+  /// rewritten when it is set. Upstream always redacts a diagnostic that
+  /// carries the real password.
+  pub(crate) fn new(scope: &LdapScope, label: &str, dir: Direction, swap: bool) -> Self {
+    let down = (dir == Direction::Downstream).then(|| Down {
+      fake: scope.downstream.password.expose_secret().to_string(),
+      real: scope.upstream.password.expose_secret().to_string(),
+      downstream_dn: scope.downstream.dn.clone(),
+      upstream_dn: scope.upstream.dn.clone(),
+      label: label.to_string(),
+      swap,
+      notes: VecDeque::new(),
+      msg_id: None,
+    });
+    let up = (dir == Direction::Upstream).then(|| Up {
+      pair: CredentialPair {
+        needle: scope.upstream.password.expose_secret().as_bytes().to_vec(),
+        replacement: scope.downstream.password.expose_secret().as_bytes().to_vec(),
+        label: label.to_string(),
+      },
+      expect_id: None,
+      clear_id: None,
+      open: Vec::new(),
+      blocked: false,
+    });
     Self {
       down,
       up,
       phase: Phase::Head(Vec::new()),
-      forward: Raw::new(&[], Scheme::Ldap, host, port, dir),
+      forward: Raw::from_pairs(Vec::new()),
       starttls: None,
       prefix: Vec::new(),
       starttls_ok: None,
@@ -336,13 +322,13 @@ impl Ldap {
 /// # Errors
 ///
 /// Returns the encoder error when the fixed success message cannot be encoded.
-pub(crate) fn starttls_success(id: u32) -> Result<Vec<u8>, rasn::error::EncodeError> {
+pub(crate) fn starttls_success(id: u32) -> Result<Vec<u8>, EncodeError> {
   extended_result(id, ResultCode::Success, true)
 }
 
 /// Extended response for `id`. `named` attaches the `StartTLS` OID, which a
 /// success carries and an `operationsError` does not.
-fn extended_result(id: u32, code: ResultCode, named: bool) -> Result<Vec<u8>, rasn::error::EncodeError> {
+fn extended_result(id: u32, code: ResultCode, named: bool) -> Result<Vec<u8>, EncodeError> {
   let message = LdapMessage::new(
     id,
     ProtocolOp::ExtendedResp(ExtendedResponse {
@@ -357,7 +343,7 @@ fn extended_result(id: u32, code: ResultCode, named: bool) -> Result<Vec<u8>, ra
   rasn::ber::encode(&message)
 }
 
-impl Wire for Ldap {
+impl Wire for LdapWire {
   async fn feed<'a>(&mut self, chunk: &'a [u8]) -> (Rewritten<'a>, Vec<Hit>) {
     if self.closed {
       return (Rewritten::Close, Vec::new());
@@ -455,7 +441,7 @@ impl Wire for Ldap {
   }
 }
 
-impl Ldap {
+impl LdapWire {
   /// Empty input is end of stream. A partial message closes. A held needle
   /// suffix is flushed; it is shorter than the secret, so it is not the secret.
   fn finish(&mut self) -> (Rewritten<'static>, Vec<Hit>) {
@@ -833,7 +819,7 @@ impl Ldap {
       out.extend_from_slice(data);
       return Ok(());
     }
-    scan_close_hold(&mut self.held, data, out, std::slice::from_ref(&up.pair))
+    scan_close_hold(&mut self.held, data, out, std::slice::from_ref(&up.pair)).map_err(|NeedleFound| ())
   }
 }
 
@@ -1367,12 +1353,10 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_config::{Credential, GuestTlsMode, LdapScope};
   use rasn::types::AsnType as _;
   use rasn_ldap::{AuthenticationChoice, Filter, SearchRequestDerefAliases, SearchRequestScope, UnbindRequest};
-  use secrecy::SecretString;
 
-  fn peek_len(ldap: &Ldap) -> usize {
+  fn peek_len(ldap: &LdapWire) -> usize {
     match &ldap.phase {
       Phase::Peek(peek) => peek.buf.len(),
       Phase::Head(buf) => buf.len(),
@@ -1396,24 +1380,12 @@ mod tests {
     dn.replace('=', "%3D").replace(' ', "%20").replace(',', "%2C")
   }
 
-  fn grant(downstream_dn: &str, upstream_dn: &str) -> Vec<Grant> {
-    let parsed = scope(downstream_dn, upstream_dn);
-    vec![Grant::Ldap {
-      credential: Credential {
-        label: "ldap".into(),
-        fake: FAKE_PW.into(),
-        value: SecretString::from(REAL_PW),
-      },
-      scope: Box::new(parsed),
-    }]
+  fn down() -> LdapWire {
+    LdapWire::new(&scope(DN, DN), "ldap", Direction::Downstream, true)
   }
 
-  fn down() -> Ldap {
-    Ldap::new(&grant(DN, DN), "ldap", 389, Direction::Downstream, true)
-  }
-
-  fn up() -> Ldap {
-    Ldap::new(&grant(DN, DN), "ldap", 389, Direction::Upstream, false)
+  fn up() -> LdapWire {
+    LdapWire::new(&scope(DN, DN), "ldap", Direction::Upstream, false)
   }
 
   fn bind_frame(id: u32, dn: &str, password: &str) -> Vec<u8> {
@@ -1453,14 +1425,14 @@ mod tests {
     rasn::ber::encode(&message).unwrap()
   }
 
-  async fn emit(machine: &mut Ldap, chunk: &[u8]) -> Vec<u8> {
+  async fn emit(machine: &mut LdapWire, chunk: &[u8]) -> Vec<u8> {
     match machine.feed(chunk).await.0 {
       Rewritten::Emit(bytes) => bytes.into_owned(),
       other => panic!("expected emit, got hold/close: {}", matches!(other, Rewritten::Hold)),
     }
   }
 
-  async fn collect(machine: &mut Ldap, chunk: &[u8]) -> Vec<u8> {
+  async fn collect(machine: &mut LdapWire, chunk: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     match machine.feed(chunk).await.0 {
       Rewritten::Emit(bytes) => out.extend_from_slice(&bytes),
@@ -1508,7 +1480,7 @@ mod tests {
   #[tokio::test]
   async fn bind_is_unchanged_when_swap_is_off() {
     let frame = bind_frame(1, DN, FAKE_PW);
-    let mut machine = Ldap::new(&grant(DN, DN), "ldap", 389, Direction::Downstream, false);
+    let mut machine = LdapWire::new(&scope(DN, DN), "ldap", Direction::Downstream, false);
     let out = emit(&mut machine, &frame).await;
     assert_eq!(out, frame);
   }
@@ -1517,7 +1489,7 @@ mod tests {
   async fn starttls_is_noticed_while_the_password_stays_put() {
     let mut bytes = bind_frame(1, DN, FAKE_PW);
     bytes.extend_from_slice(&starttls_frame(2));
-    let mut machine = Ldap::new(&grant(DN, DN), "ldap", 389, Direction::Downstream, false);
+    let mut machine = LdapWire::new(&scope(DN, DN), "ldap", Direction::Downstream, false);
     let out = emit(&mut machine, &bytes).await;
     assert_eq!(out, bytes);
     assert_eq!(machine.take_starttls(), Some(2));
@@ -1562,15 +1534,7 @@ mod tests {
       &format!("ldap://{}:{real}@ldap:389", encode_user(dn)),
     )
     .unwrap();
-    let grants = vec![Grant::Ldap {
-      credential: Credential {
-        label: "ldap".into(),
-        fake: fake.into(),
-        value: SecretString::from(real),
-      },
-      scope: Box::new(parsed),
-    }];
-    let mut machine = Ldap::new(&grants, "ldap", 389, Direction::Downstream, true);
+    let mut machine = LdapWire::new(&parsed, "ldap", Direction::Downstream, true);
     let out = emit(&mut machine, &bind_frame(1, dn, fake)).await;
     let message: LdapMessage = rasn::ber::decode(&out).unwrap();
     let ProtocolOp::BindRequest(request) = message.protocol_op else {
@@ -1671,7 +1635,7 @@ mod tests {
 
   #[tokio::test]
   async fn differing_dns_swap_with_the_password() {
-    let mut machine = Ldap::new(&grant(DN, "cn=svc,dc=example,dc=com"), "ldap", 389, Direction::Downstream, true);
+    let mut machine = LdapWire::new(&scope(DN, "cn=svc,dc=example,dc=com"), "ldap", Direction::Downstream, true);
     let out = emit(&mut machine, &bind_frame(1, DN, FAKE_PW)).await;
     let message: LdapMessage = rasn::ber::decode(&out).unwrap();
     let ProtocolOp::BindRequest(request) = message.protocol_op else {
@@ -1691,7 +1655,7 @@ mod tests {
       0x80, 0x84, 0x00, 0x01, 0x00, 0x00, // name length 65536
     ];
     msg.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-    let mut machine = Ldap::new(&grant(DN, DN), "ldap", 389, Direction::Downstream, false);
+    let mut machine = LdapWire::new(&scope(DN, DN), "ldap", Direction::Downstream, false);
     let out = emit(&mut machine, &msg).await;
     assert_eq!(out, msg);
   }
@@ -2031,14 +1995,5 @@ mod tests {
     assert!(is_final(u8::try_from(ExtendedResponse::TAG.value).unwrap()));
     assert!(!expects_result(u8::try_from(UnbindRequest::TAG.value).unwrap()));
     assert!(!expects_result(u8::try_from(AbandonRequest::TAG.value).unwrap()));
-  }
-
-  #[test]
-  fn scope_fields_are_used() {
-    let parsed = scope(DN, DN);
-    assert_eq!(parsed.downstream.port, 389);
-    assert!(!parsed.is_downstream_tls);
-    let _ = parsed.guest_tls;
-    assert_eq!(parsed.guest_tls, GuestTlsMode::Tls);
   }
 }

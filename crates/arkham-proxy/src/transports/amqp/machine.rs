@@ -21,9 +21,9 @@ use serde_amqp::primitives::Symbol;
 use serde_amqp::serde::de::DeserializeOwned;
 use serde_amqp::serde::{Deserialize, Serialize};
 
-use crate::transports::engine::scan_close_hold;
 use arkham_transport::{
-  CredentialPair, Direction, Hit, Location, Rewritten, Wire, find_new_match, needle_prefix_suffix_len, replace_bytes,
+  CredentialPair, Direction, Hit, Location, NeedleFound, Rewritten, Wire, find_new_match, needle_prefix_suffix_len, replace_bytes,
+  scan_close_hold,
 };
 
 /// Protocol header length. `parse_protocol_header` does not return a partial version.
@@ -931,7 +931,7 @@ impl Amqp {
       out.extend_from_slice(data);
       return Ok(());
     };
-    scan_close_hold(&mut self.tail, data, out, std::slice::from_ref(pair))
+    scan_close_hold(&mut self.tail, data, out, std::slice::from_ref(pair)).map_err(|NeedleFound| ())
   }
 
   fn suffix(&self, data: &[u8]) -> usize {

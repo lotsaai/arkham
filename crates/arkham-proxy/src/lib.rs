@@ -45,7 +45,6 @@ mod snapshot;
 mod transports;
 
 use transports::AmqpTransport;
-use transports::LdapTransport;
 use transports::NatsTransport;
 use transports::SshTransport;
 use transports::TcpTransport;
@@ -75,7 +74,6 @@ pub struct ProxyState {
   https: HttpsTransport,
   tcp: TcpTransport,
   ssh: SshTransport,
-  ldap: LdapTransport,
   nats: NatsTransport,
   amqp: AmqpTransport,
   mint: MintBucket,
@@ -172,7 +170,6 @@ impl ProxyState {
       https: HttpsTransport,
       tcp: TcpTransport,
       ssh: SshTransport::default(),
-      ldap: LdapTransport::new(tls.clone()),
       nats: NatsTransport::new(tls.clone()),
       amqp: AmqpTransport::new(tls.clone()),
       mint: MintBucket::new(),

@@ -1,0 +1,28 @@
+[package]
+name = "arkham-ldap"
+version = "0.3.41"
+edition = "2024"
+description = "LDAP protocol crate for Arkham: connection-string config, the simple-bind credential swap, and the StartTLS opening"
+license = "Apache-2.0"
+repository = "https://github.com/casualjim/arkham"
+publish = false
+
+[dependencies]
+arkham-config = { workspace = true }
+arkham-transport = { workspace = true }
+percent-encoding = { workspace = true }
+rasn = { workspace = true }
+rasn-ldap = { workspace = true }
+secrecy = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+arkham-test-support = { workspace = true }
+pretty_assertions = { workspace = true }
+proptest = { workspace = true }
+
+[lints]
+workspace = true

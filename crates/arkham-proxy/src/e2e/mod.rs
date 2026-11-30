@@ -6,7 +6,6 @@ mod fixture;
 mod handoff;
 mod http;
 mod https;
-mod ldap;
 mod nats;
 mod plugin;
 mod tcp;

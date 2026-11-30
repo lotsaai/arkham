@@ -1,4 +1,4 @@
-use arkham_config::{AmqpScope, LdapScope};
+use arkham_config::AmqpScope;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -63,7 +63,7 @@ macro_rules! flagged_scope {
   )+};
 }
 
-flagged_scope!(AmqpScope, LdapScope);
+flagged_scope!(AmqpScope);
 
 /// Open the downstream leg and dial upstream. `Ok(None)` closes quietly.
 ///
