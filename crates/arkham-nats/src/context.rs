@@ -22,7 +22,7 @@ use arkham_config::IfMissing;
 use arkham_paths::{normalize, path_under_home};
 use arkham_pki::{CertAuthority, client_pair_pem};
 use arkham_tool_config::{
-  DecoyFile, Error as ToolError, GRANTS_STATE_DIR, GrantFragment, Redacted, RewriteAdapted, render_fragment, rewrite_label,
+  DecoyFile, Error as ToolError, GRANTS_STATE_DIR, GrantFragment, Redacted, RewriteAdapted, context_label, render_fragment,
 };
 use regex::{Error as RegexError, Regex};
 use secrecy::SecretString;
@@ -144,7 +144,7 @@ fn map_context(
 ) -> Result<AdaptedNats> {
   let servers = servers(path, text(doc, "url"))?;
   let found = found_cred(path, doc, host_home, root)?;
-  let label = rewrite_label(path, name)?;
+  let label = context_label(path, "nats", name)?;
   let tls_first = matches!(doc.get("tls_first"), Some(Value::Bool(true)));
   let tls_files = ["cert", "key", "ca"].iter().any(|key| !text(doc, key).is_empty());
   let mut query: Vec<(String, String)> = Vec::new();
@@ -492,6 +492,7 @@ fn guest_file(source: Option<&Path>, host_home: &Path, home: &str, fallback: &st
 
 #[cfg(test)]
 mod tests {
+  use std::collections::BTreeSet;
   use std::error::Error as StdError;
 
   use arkham_config::RuleCfg;
@@ -1100,5 +1101,19 @@ mod tests {
     let seed = user_seed();
     write_context(&root, "demo", &format!(r#"{{"url":"nats://nats.internal:4222","nkey":"{seed}"}}"#));
     run(&root, home.path()).unwrap_err();
+  }
+
+  #[test]
+  fn contexts_that_differ_in_punctuation_get_distinct_rules() {
+    let home = tempdir().unwrap();
+    let root = home.path().join(".config").join("nats");
+    write_context(&root, "demo-a", r#"{"url":"nats://nats.internal:4222","token":"one"}"#);
+    write_context(&root, "demo_a", r#"{"url":"nats://nats.internal:4222","token":"two"}"#);
+    let found = run(&root, home.path()).unwrap();
+    let labels: BTreeSet<&str> = found
+      .iter()
+      .map(|item| item.adapted.fragment.lines().find(|line| line.starts_with("[rules.")).unwrap())
+      .collect();
+    assert_eq!(labels.len(), 2, "{labels:?}");
   }
 }
