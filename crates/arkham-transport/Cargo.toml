@@ -1,6 +1,6 @@
 [package]
 name = "arkham-transport"
-version = "0.3.41"
+version = "0.3.42"
 edition = "2024"
 description = "Protocol-blind transport layer shared by the proxy and the protocol crates"
 license = "Apache-2.0"

@@ -1,3 +1,17 @@
+## [0.3.42] - 2026-12-01
+
+### 🐛 Bug Fixes
+
+- *(nats)* Rewrite every NATS context with decoys
+
+### 🚜 Refactor
+
+- *(smtp)* Move SMTP into its own crate
+- *(ldap)* Move LDAP into its own crate
+- *(amqp)* Move AMQP into its own crate
+- *(nats)* Move NATS into its own crate
+- *(ssh)* Move SSH into its own crate
+- *(tool-config)* Split shared context identity into its adapters
 ## [0.3.41] - 2026-11-27
 
 ### 🚜 Refactor
@@ -8,6 +22,8 @@
 ### ⚙️ Miscellaneous Tasks
 
 - Cache Rust builds with mr-boxington-action
+- Update changelog for v0.3.41 [ci skip]
+- Release
 
 ### 💼 Other
 

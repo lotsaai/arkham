@@ -1,6 +1,6 @@
 [package]
 name = "arkham-redis"
-version = "0.3.41"
+version = "0.3.42"
 edition = "2024"
 description = "Redis protocol crate for Arkham: connection-string config and the RESP credential swap"
 license = "Apache-2.0"

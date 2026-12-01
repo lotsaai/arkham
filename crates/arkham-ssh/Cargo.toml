@@ -1,6 +1,6 @@
 [package]
 name = "arkham-ssh"
-version = "0.3.41"
+version = "0.3.42"
 edition = "2024"
 description = "SSH protocol crate for Arkham: decoy-key guest leg, real-identity upstream leg, and ssh config adaptation"
 license = "Apache-2.0"

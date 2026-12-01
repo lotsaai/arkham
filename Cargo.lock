@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-agent"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-paths",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-amqp"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "amq-protocol",
  "arkham-config",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-config"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-test-support",
  "base62",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-ebpf"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-pki",
@@ -532,14 +532,14 @@ dependencies = [
 
 [[package]]
 name = "arkham-ebpf-programs"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "aya-ebpf",
 ]
 
 [[package]]
 name = "arkham-fnox"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-test-support",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-git-config"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "gix-config",
  "gix-discover",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-launch-plan"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "serde",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-ldap"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-test-support",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-nats"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "actson",
  "arkham-config",
@@ -627,11 +627,11 @@ dependencies = [
 
 [[package]]
 name = "arkham-paths"
-version = "0.3.41"
+version = "0.3.42"
 
 [[package]]
 name = "arkham-pki"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "rama",
  "rand 0.10.4",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-plugin"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "thiserror 2.0.21",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-postgres"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-pki",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-profiles"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-paths",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-projection"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-launch-plan",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-proxy"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-pki",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-redis"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-transport",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-sandbox"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-launch-plan",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-session"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-fnox",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-session-protocol"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-launch-plan",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-smtp"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-test-support",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-ssh"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-paths",
@@ -855,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-test-support"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-transport",
  "tempfile",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-tool-config"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-paths",
@@ -881,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-tool-git"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-git-config",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-tool-jj"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-git-config",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-tool-kube"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-pki",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-tool-talos"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-pki",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-transport"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-pki",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "arkham-workspace"
-version = "0.3.41"
+version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-fnox",
@@ -2104,9 +2104,9 @@ dependencies = [
 
 [[package]]
 name = "blake3"
-version = "1.8.8"
+version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
 dependencies = [
  "arrayvec",
  "cc",
@@ -3229,9 +3229,9 @@ dependencies = [
 
 [[package]]
 name = "dbus-secret-service-keyring-store"
-version = "1.0.1"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7227ffd3b4896266bbc100348025cebe51d9aea94ce118a1d68f4a6463963dae"
+checksum = "aa7667d79bd6803128b5221d2981df2a2abb6de0ea1a2899564df0df7e726cd7"
 dependencies = [
  "dbus-secret-service",
  "keyring-core",
@@ -7964,9 +7964,9 @@ checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
 
 [[package]]
 name = "radix_trie"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b4431027dcd37fc2a73ef740b5f233aa805897935b8bce0195e41bbf9a3289a"
+checksum = "939e849e30184f1d64b4a650b907c04fe25af8ca0f7aaf6b37952d8f7c21aa70"
 dependencies = [
  "endian-type",
  "nibble_vec",
@@ -8754,9 +8754,9 @@ dependencies = [
 
 [[package]]
 name = "regalloc2"
-version = "0.15.3"
+version = "0.15.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34f923657880712029496c2e68bb40bef163806b2011adde559b28bbcedc82ea"
+checksum = "f96f9aafc8017a29aac9910047746450f7379d9e9bb9c7dae1cf6ff925aac4e0"
 dependencies = [
  "allocator-api2",
  "bumpalo",

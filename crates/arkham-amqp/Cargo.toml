@@ -1,6 +1,6 @@
 [package]
 name = "arkham-amqp"
-version = "0.3.41"
+version = "0.3.42"
 edition = "2024"
 description = "AMQP protocol crate for Arkham: connection-string config and the 0-9-1 and 1.0 SASL credential swap"
 license = "Apache-2.0"
