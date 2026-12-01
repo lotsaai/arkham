@@ -5,7 +5,7 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use confique::{Config, Layer as _};
@@ -17,8 +17,10 @@ use validator::{Validate, ValidationError};
 use crate::cli::Cli;
 use crate::error::Error;
 use crate::grants::{EndpointScope, GuestTlsMode, HostPat};
+use crate::material::Material;
 use crate::plugins::{PluginCfg, PluginDirection};
 use crate::registry::{FlowKind, OAuthFlow, validate_flow};
+use crate::scope::Origin;
 use code_workspace::{Workspace, resolve_root};
 
 /// Pattern used when neither the rule nor the registry supplies one.
@@ -220,6 +222,13 @@ pub struct ProxyCfg {
   )))]
   #[serde(skip_serializing_if = "Option::is_none")]
   pub ca_file: Option<PathBuf>,
+  /// Directory the sandbox store lives under: each sandbox's record and
+  /// decoy table, so a restart finds the sandboxes that were running and
+  /// hands every one the same decoys (default `<state-dir>/arkham`).
+  #[config(env = "ARKHAM_STATE_DIR")]
+  #[config(layer_attr(arg(long = "state-dir", help = "daemon state directory (default <state-dir>/arkham)")))]
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub state_dir: Option<PathBuf>,
   /// SSH host key path (default `<config-dir>/arkham/ssh_host_ed25519`):
   /// the key the guest leg presents, generated on first run.
   #[config(env = "ARKHAM_SSH_HOST_KEY")]
@@ -243,13 +252,20 @@ pub struct ProxyCfg {
   #[config(default = 10, env = "ARKHAM_HANDSHAKE_TIMEOUT_SECS")]
   #[config(layer_attr(arg(long = "handshake-timeout", help = "seconds a handshake read may wait before closing")))]
   pub handshake_timeout_secs: u64,
+  /// Where a hostname resolves for arkham's own upstream dials, in place of
+  /// DNS: a name and its IPv4 and IPv6 addresses. Config file only.
+  #[config(default = {})]
+  #[config(layer_attr(arg(skip)))]
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub resolve: BTreeMap<String, Vec<IpAddr>>,
 }
 
 /// One rule: env name, allowed hosts, decoy shape, and value source.
-#[derive(confique::Config, Debug, Clone, Deserialize, Serialize, Validate)]
+#[derive(Debug, Clone, Deserialize, Serialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct RuleCfg {
-  /// Env var name: decoy seed, registry key, and default fnox key.
+  /// Env var name: registry key, default fnox key, and the key of its decoy
+  /// in a sandbox's decoy table.
   #[validate(length(min = 1, message = "env must not be empty"))]
   pub env: String,
   /// Endpoint rules: the inline real secret (never serialized), winning over
@@ -267,7 +283,6 @@ pub struct RuleCfg {
   /// Set by a generated grant fragment. A stated [`Self::real`] is kept only
   /// when this is true and fnox has no value for the rule. A hand-written
   /// rule leaves it false, and a stated real is ignored.
-  #[config(default = false)]
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub generated: bool,
   /// fnox secret name; defaults to `env`.
@@ -296,6 +311,11 @@ pub struct RuleCfg {
   /// Per-entry SSH key material, keyed by the exact `allow` entry string.
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub ssh: BTreeMap<String, HostSshCfg>,
+  /// Where the rule's secret is declared. Never read from or written to a
+  /// file: deserializing leaves it [`Origin::Unassigned`], and the loader
+  /// that read the rule records its file.
+  #[serde(skip)]
+  pub origin: Origin,
 }
 
 impl RuleCfg {
@@ -336,14 +356,14 @@ impl RuleCfg {
 pub struct HostTlsCfg {
   /// Upstream client certificate (arkham → host), for endpoint entries.
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub client_cert: Option<PathBuf>,
+  pub client_cert: Option<Material>,
   /// Upstream client key, paired with `client_cert`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub client_key: Option<PathBuf>,
+  pub client_key: Option<Material>,
   /// Upstream CA bundle trusting this entry's host, additive to the global
   /// egress trust (webpki roots plus the arkham CA).
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub root_cert: Option<PathBuf>,
+  pub root_cert: Option<Material>,
   /// How the guest leg treats client certificates.
   #[serde(default)]
   pub guest_tls_mode: GuestTlsMode,
@@ -356,17 +376,17 @@ pub struct HostTlsCfg {
 }
 
 /// Per-entry SSH key material, keyed by the rule's own `allow` entry string.
-/// Both paths are required for an `ssh://` entry: the resolve step
-/// fails closed when either is missing.
+/// Both are required for an `ssh://` entry: the resolve step fails closed
+/// when either is missing.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostSshCfg {
   /// Real private key (openssh format) the upstream leg presents.
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub identity: Option<PathBuf>,
+  pub identity: Option<Material>,
   /// Decoy public key (`authorized_keys` format) the guest leg admits.
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub guest_key: Option<PathBuf>,
+  pub guest_key: Option<Material>,
 }
 
 /// `allow` entries must all parse as URI grants.
@@ -493,13 +513,20 @@ fn load_merged_rules(project: Option<&Path>, global: Option<&Path>) -> Result<BT
       continue;
     };
     let table = rules.as_table().ok_or_else(|| Error::RulesNotTable { path: path.to_path_buf() })?;
+    let origin = Origin::direct(path)?;
     for (label, entry) in table {
       let cfg = RuleCfg::deserialize(entry.clone()).map_err(|source| Error::BadRule {
         path: path.to_path_buf(),
         label: label.clone(),
         source: Box::new(source),
       })?;
-      merged.insert(label.clone(), cfg);
+      merged.insert(
+        label.clone(),
+        RuleCfg {
+          origin: origin.clone(),
+          ..cfg
+        },
+      );
     }
   }
   Ok(merged)
@@ -681,7 +708,10 @@ pub fn profile_chain(project: Option<&Path>, global: Option<&Path>, selected: &s
   Ok(chain)
 }
 
-fn global_config_path() -> Option<PathBuf> {
+/// The global config file: `$ARKHAM_CONFIG`, else `arkham/config.toml`
+/// under the per-user config root; `None` when no config root resolves.
+#[must_use]
+pub fn global_config_path() -> Option<PathBuf> {
   if let Ok(path) = env::var("ARKHAM_CONFIG") {
     return Some(PathBuf::from(path));
   }
@@ -722,6 +752,16 @@ pub fn user_config_file(relative: impl AsRef<Path>) -> Option<PathBuf> {
 #[must_use]
 pub fn user_state_dir() -> Option<PathBuf> {
   dirs::state_dir()
+}
+
+/// The state directory the sandbox store lives under: `state_dir` when set,
+/// else `arkham` under the per-user state root; [`Error::NoStateDir`] when
+/// neither is available.
+pub(crate) fn state_dir(proxy: &ProxyCfg) -> Result<PathBuf, Error> {
+  if let Some(dir) = &proxy.state_dir {
+    return Ok(dir.clone());
+  }
+  user_state_dir().map(|dir| dir.join("arkham")).ok_or(Error::NoStateDir)
 }
 
 /// Directory holding the global config file, and `rules.d` beside it.
@@ -771,17 +811,25 @@ impl AppConfig {
   }
 }
 
-/// Deterministic format-valid fake seeded on `seed`. Static decoys seed on
-/// the env name (stable across restarts, distinct per name); runtime token
-/// minting seeds on the real token value (one decoy per issued token). A
-/// raw TCP grant renders the seed at the real value's length by passing
-/// `{hex:<len>}` as the pattern. `pattern` wins; the registry supplies one
-/// through `Registry::decoy`, and `DEFAULT_PATTERN` is the floor.
+/// `template` with its last encoded segment resized so a render is `len`
+/// bytes long, given that it renders `rendered` bytes now. `None` when the
+/// last `{...}` is no encoded segment, or when the rest of the template
+/// alone reaches `len`.
 #[must_use]
-pub fn fake_for(seed: &str, pattern: Option<&str>) -> String {
-  let template = pattern.filter(|pattern| !pattern.is_empty()).unwrap_or(DEFAULT_PATTERN);
-  let seed = hex::encode(Sha256::digest(seed.as_bytes()));
-  render_template(template, &seed)
+pub fn fit_template(template: &str, rendered: usize, len: usize) -> Option<String> {
+  let open = template.rfind('{')?;
+  let after = template.get(open + 1..)?;
+  let close = after.find('}')?;
+  let (kind, count) = after.get(..close)?.split_once(':')?;
+  Encoding::parse(kind)?;
+  let count = count.parse::<usize>().ok()?;
+  let fitted = count
+    .checked_add(len)?
+    .checked_sub(rendered)
+    .filter(|fitted| (1..=MAX_PATTERN_COUNT).contains(fitted))?;
+  let head = template.get(..open)?;
+  let tail = after.get(close + 1..)?;
+  Some(format!("{head}{{{kind}:{fitted}}}{tail}"))
 }
 
 /// Validate an explicit `pattern` template: every `{...}` must be a known
@@ -850,7 +898,10 @@ impl Encoding {
 /// and the bundled registry; real decoys are token-sized.
 const MAX_PATTERN_COUNT: usize = 4096;
 
-fn render_template(template: &str, seed: &str) -> String {
+/// `template` rendered with every `{encoding:count}` segment filled from
+/// `seed`; segments that are not a known encoding render literally.
+#[must_use]
+pub fn render_template(template: &str, seed: &str) -> String {
   let mut out = String::new();
   let mut rest = template;
   while let Some(open) = rest.find('{') {
@@ -942,9 +993,9 @@ pub fn reference_samples() -> Result<String, Error> {
   rule_tls.insert(
     "https://api.example".to_string(),
     HostTlsCfg {
-      client_cert: Some("/certs/client.pem".into()),
-      client_key: Some("/certs/client.key".into()),
-      root_cert: Some("/certs/bundle.pem".into()),
+      client_cert: Some(PathBuf::from("/certs/client.pem").into()),
+      client_key: Some(PathBuf::from("/certs/client.key").into()),
+      root_cert: Some(PathBuf::from("/certs/bundle.pem").into()),
       guest_tls_mode: GuestTlsMode::Mtls,
       guest_cert: Some("{home}/.certs/client.pem".into()),
       guest_key: Some("{home}/.certs/client.key".into()),
@@ -959,12 +1010,17 @@ pub fn reference_samples() -> Result<String, Error> {
     allow: vec!["https://api.example".to_string(), "ssh://git.example".to_string()],
     pattern: Some("example_{hex:32}".to_string()),
     oauth2: Some(OAuthFlow {
-      flow: FlowKind::ClientCredentials,
+      flow: FlowKind::AuthorizationCode,
       token_url: "https://auth.example/token".to_string(),
       authorize_url: Some("https://auth.example/authorize".to_string()),
       refresh_url: Some("https://auth.example/refresh".to_string()),
       rotates_refresh: true,
-      token_fields: vec!["access_token".to_string()],
+      token_fields: vec!["access_token".to_string(), "refresh_token".to_string()],
+      client_id: Some("example-client".to_string()),
+      client_secret: Some("EXAMPLE_CLIENT_SECRET".to_string()),
+      access_key: Some("EXAMPLE_ACCESS_TOKEN".to_string()),
+      refresh_key: None,
+      env: None,
     }),
     registry: Some(true),
     if_missing: IfMissing::Warn,
@@ -972,10 +1028,11 @@ pub fn reference_samples() -> Result<String, Error> {
     ssh: BTreeMap::from([(
       "ssh://git.example".to_string(),
       HostSshCfg {
-        identity: Some("/arkham/grants/rules.d/example.identity".into()),
-        guest_key: Some("/arkham/grants/rules.d/example.guest_key".into()),
+        identity: Some(PathBuf::from("/etc/arkham/ssh/example.identity").into()),
+        guest_key: Some(PathBuf::from("/etc/arkham/ssh/example.guest_key").into()),
       },
     )]),
+    origin: Origin::Unassigned,
   };
   let samples = Samples {
     rules: [("example", rule)].into_iter().collect(),
@@ -1017,6 +1074,9 @@ mod tests {
   use super::*;
   use std::ffi::OsStr;
   use std::io::Write as _;
+
+  use crate::decoys::random_decoy;
+  use crate::scope::Scope;
 
   use arkham_test_support::IsolatedHome;
   use clap::Parser as _;
@@ -1151,6 +1211,35 @@ allow = ["https://a.example"]
     scrub_env();
   }
 
+  #[test]
+  fn merged_rules_are_attributed_to_the_file_that_declares_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("global").join("config.toml");
+    let project_root = dir.path().join("proj");
+    let project = project_root.join(".config").join("arkham.toml");
+    write_file(&global, "[rules.a]\nenv = \"A_TOKEN\"\nvalue = \"global-a\"\n");
+    write_file(&project, "[rules.b]\nenv = \"B_TOKEN\"\nvalue = \"project-b\"\n");
+    let rules = load_merged_rules(Some(&project), Some(&global)).unwrap();
+    let canonical = |path: &Path| fs::canonicalize(path).unwrap();
+    assert_eq!(
+      rules["a"].origin,
+      Origin::Declared {
+        file: global,
+        loaded_by: vec![canonical(&dir.path().join("global"))],
+      }
+    );
+    assert_eq!(
+      rules["b"].origin,
+      Origin::Declared {
+        file: project,
+        loaded_by: vec![canonical(&project_root.join(".config"))],
+      }
+    );
+    let roots = [canonical(&project_root)];
+    assert_eq!(rules["a"].origin.scope(&roots).unwrap(), Scope::Global);
+    assert_eq!(rules["b"].origin.scope(&roots).unwrap(), Scope::Project(canonical(&project_root)));
+  }
+
   #[test_context(IsolatedHome)]
   #[test]
   fn unified_project_path_wins_over_the_legacy_flat_file(_ctx: &mut IsolatedHome) {
@@ -1266,6 +1355,21 @@ allow = ["https://a.example"]
 
   #[test_context(IsolatedHome)]
   #[test]
+  fn resolve_overrides_load_from_the_config_file(_ctx: &mut IsolatedHome) {
+    scrub_env();
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("global.toml");
+    write_file(&global, "[proxy.resolve]\n\"api.example.test\" = [\"127.0.0.1\", \"::1\"]\n");
+    set_env("ARKHAM_CONFIG", &global);
+    let _cwd = CwdGuard::enter(dir.path());
+    let (config, _) = load(&cli_for(&["arkham"]), None).unwrap();
+    let expected: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
+    assert_eq!(config.proxy.resolve.get("api.example.test"), Some(&expected));
+    scrub_env();
+  }
+
+  #[test_context(IsolatedHome)]
+  #[test]
   fn config_flag_replaces_project_layer(_ctx: &mut IsolatedHome) {
     scrub_env();
     let dir = tempfile::tempdir().unwrap();
@@ -1372,8 +1476,8 @@ if_missing = "ignore"
 allow = ["ssh://git.example"]
 
 [rules.ssh.ssh."ssh://git.example"]
-identity = "/arkham/grants/rules.d/t.identity"
-guest_key = "/arkham/grants/rules.d/t.guest_key"
+identity = "/etc/arkham/ssh/t.identity"
+guest_key = "/etc/arkham/ssh/t.guest_key"
 "#,
     );
     set_env("ARKHAM_CONFIG", &global);
@@ -1381,8 +1485,8 @@ guest_key = "/arkham/grants/rules.d/t.guest_key"
     let rule = &config.rules["ssh"];
     assert_eq!(rule.allow, ["ssh://git.example"]);
     let entry = &rule.ssh["ssh://git.example"];
-    assert_eq!(entry.identity, Some(PathBuf::from("/arkham/grants/rules.d/t.identity")));
-    assert_eq!(entry.guest_key, Some(PathBuf::from("/arkham/grants/rules.d/t.guest_key")));
+    assert_eq!(entry.identity, Some(PathBuf::from("/etc/arkham/ssh/t.identity").into()));
+    assert_eq!(entry.guest_key, Some(PathBuf::from("/etc/arkham/ssh/t.guest_key").into()));
     scrub_env();
   }
 
@@ -1398,26 +1502,7 @@ guest_key = "/arkham/grants/rules.d/t.guest_key"
   }
 
   #[test]
-  fn fakes_are_format_valid_and_deterministic() {
-    let first = fake_for("GH_TOKEN", Some("ghp_{hex:40}"));
-    assert_eq!(first, fake_for("GH_TOKEN", Some("ghp_{hex:40}")));
-    assert!(first.starts_with("ghp_"), "{first}");
-    assert_eq!(first.len(), 44);
-
-    let fallback = fake_for("SOME_RANDOM_THING", None);
-    assert_eq!(fallback.len(), 32);
-    assert!(fallback.bytes().all(|b| b.is_ascii_hexdigit()));
-
-    let explicit = fake_for("GH_TOKEN", Some("sk_live_{base62:24}"));
-    assert_eq!(explicit, fake_for("GH_TOKEN", Some("sk_live_{base62:24}")));
-    assert!(explicit.starts_with("sk_live_"), "{explicit}");
-
-    assert_ne!(fake_for("GH_TOKEN", None), fake_for("GH_OTHER", None));
-  }
-
-  #[test]
   fn absurd_pattern_counts_render_literally() {
-    assert_eq!(fake_for("X", Some("{hex:99999999}")), "{hex:99999999}");
     assert_eq!(render_template("{hex:4097}", "seed"), "{hex:4097}");
     assert_eq!(render_template("{hex:4096}", "seed").len(), 4096);
   }
@@ -1518,7 +1603,7 @@ allow = ["https://b.example"]
   fn unknown_encoding_renders_literally() {
     assert_eq!(render_template("{bogus:10}", "seed"), "{bogus:10}");
     assert_eq!(render_template("a{bogus:10}b", "seed"), "a{bogus:10}b");
-    assert_eq!(fake_for("SOME_TOKEN", Some("{bogus:10}")), "{bogus:10}");
+    assert_eq!(random_decoy("{bogus:10}", None), "{bogus:10}");
   }
 
   #[test_context(IsolatedHome)]

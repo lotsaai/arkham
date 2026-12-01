@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Prepare NATS discovery through the host session pipeline, append the
-# discovered grant to arkham's global config, and restart arkham to read it.
-# Compose provisions protocol servers only; it does not generate the agent
-# environment. Run by test:nats after the stack is healthy.
+# Prepare NATS discovery through the host session pipeline into the discovery
+# home arkham mounts, then restart arkham so its own preparation of that home
+# derives the grant. Compose provisions protocol servers only; it does not
+# generate the agent environment. Run by test:nats after the stack is healthy.
 set -euo pipefail
 source integration/e2e.sh
 
 nats_env_value() {
   local line value
-  line=$(grep -E "^$1=" target/integration/nats/nats.env || true)
+  line=$(grep -E "^$1=" target/integration/nats/nats.env) || return
   value=${line#*=}
   value=${value#\'}
   value=${value%\'}
@@ -20,7 +20,7 @@ fail() {
   exit 1
 }
 
-real_seed=$(nats_env_value NATS_NKEY_REAL_SEED)
+real_seed=$(nats_env_value NATS_NKEY_REAL_SEED) || fail "missing NATS_NKEY_REAL_SEED in target/integration/nats/nats.env"
 [ -n "$real_seed" ] || fail "missing NATS_NKEY_REAL_SEED in target/integration/nats/nats.env"
 if grep -q 'generated = true' integration/arkham.toml target/integration/arkham.toml; then
   fail "a hand-written nats rule is marked generated"
@@ -34,9 +34,16 @@ certs_cid=${certs_cid%%$'\n'*}
 
 isolate=$(mktemp -d /tmp/arkham-nats-discovery.XXXXXX)
 trap 'rm -rf "$isolate"' EXIT
-home=$isolate/home
+home=$(nats_env_value NATS_DISCOVERY_HOME)
+if [ -z "$home" ]; then
+  fail "missing NATS_DISCOVERY_HOME in target/integration/nats/nats.env"
+fi
+# The home is bind-mounted into arkham: clear contents, not the mount.
+find "$home" -mindepth 1 -delete
 mkdir -p "$home/.config/nats/context" "$isolate/workspace" "$isolate/xdg-config" "$isolate/xdg-state" "$isolate/xdg-data"
 docker cp "$certs_cid":/certs/ca.crt "$home/.config/nats/ca.crt"
+# Arkham signs with this CA; the example mints the guest files from it too.
+docker cp "$certs_cid":/certs/ca.pem "$isolate/ca.pem"
 printf '%s\n' "$real_seed" >"$home/.config/nats/user.nk"
 chmod 600 "$home/.config/nats/user.nk"
 printf 'discovered\n' >"$home/.config/nats/context.txt"
@@ -49,6 +56,29 @@ cat >"$home/.config/nats/context/discovered.json" <<EOF
 }
 EOF
 
+# The example starts from the decoy table arkham serves, so the guest tree it
+# writes and arkham's own preparation hand out the same decoys.
+arkham_cid=$($compose ps -q arkham)
+arkham_cid=${arkham_cid%%$'\n'*}
+if [ -z "$arkham_cid" ]; then
+  fail "arkham container is absent"
+fi
+tables=(sandboxes/0/decoys.toml sandboxes/0/projects/0/decoys.toml)
+for relative in "${tables[@]}"; do
+  table=/var/lib/arkham-state/$relative
+  session_table=$isolate/session/$relative
+  mkdir -p "$(dirname "$session_table")"
+  for _ in $(seq 1 30); do
+    if docker cp "$arkham_cid:$table" "$session_table"; then
+      break
+    fi
+    sleep 1
+  done
+  if [ ! -f "$session_table" ]; then
+    fail "arkham kept no decoy table at $relative"
+  fi
+done
+
 echo "=== nats discovery: host session preparation ==="
 env -u ARKHAM_CONFIG -u KUBECONFIG -u TALOSCONFIG \
   HOME="$home" \
@@ -57,48 +87,30 @@ env -u ARKHAM_CONFIG -u KUBECONFIG -u TALOSCONFIG \
   XDG_DATA_HOME="$isolate/xdg-data" \
   GIT_CONFIG_GLOBAL=/dev/null \
   GIT_CONFIG_SYSTEM=/dev/null \
-  target/debug/examples/prepare-session "$isolate/workspace" "$isolate/session" "$home/.config/nats/ca.crt"
+  target/debug/examples/prepare-session "$isolate/workspace" "$isolate/session" "$isolate/ca.pem"
 
-grant_toml=$isolate/session/grants/arkham.toml
 plan_file=$isolate/session/plan.json
-[ -f "$grant_toml" ] && [ -f "$plan_file" ] || fail "host preparation did not produce a grant and launch plan"
-grep -q 'generated = true' "$grant_toml" || fail "discovered grant is not marked generated"
-grep -q 'if_missing = "ignore"' "$grant_toml" || fail "discovered grant does not ignore a missing fnox key"
-grep -q 'sslrootcert=' "$grant_toml" || fail "discovered grant does not name a CA"
-[ -n "$(find "$(dirname "$grant_toml")/rules.d" -name 'nats-*.ca' -type f -print -quit)" ] || fail "discovered grant did not copy the CA"
-grep -F -q -- "$real_seed" "$grant_toml" || fail "discovered grant does not state the real nkey"
-
-env_name=$(grep -m 1 -E '^env = ' "$grant_toml" || true)
-env_name=${env_name#env = }
-env_name=${env_name//[\"\']/}
-label=$(grep -m 1 -E '^\[rules\.' "$grant_toml" || true)
-label=${label#\[rules.}
-label=${label%\]}
-[ -n "$env_name" ] && [ -n "$label" ] || fail "discovered grant has no env name"
-if grep -F -q -- "[rules.${label}]" target/integration/arkham.toml integration/arkham.toml; then
-  fail "discovered rule is hand-written in the project config"
+if [ ! -f "$plan_file" ]; then
+  fail "host preparation did not produce a launch plan"
 fi
+for relative in "${tables[@]}"; do
+  if grep -F -q -- "$real_seed" "$isolate/session/$relative"; then
+    fail "the decoy table $relative holds the real nkey"
+  fi
+done
 
 dest=target/integration/nats-discovery
-# The grants directory is bind-mounted into arkham: clear contents, not the mount.
-find "$dest/grants" "$dest/guest" -mindepth 1 -delete
-cp -a "$(dirname "$grant_toml")/." "$dest/grants/"
+# The guest directory is bind-mounted into the client: clear contents, not the mount.
+find "$dest/guest" -mindepth 1 -delete
 python3 integration/copy-nats-plan.py "$plan_file" "$home/.config/nats" "$dest/guest"
 [ -f "$dest/guest/context.txt" ] || fail "discovery did not mount a nats context into the guest"
 if grep -R -F -q -- "$real_seed" "$dest/guest"; then
   fail "discovered guest tree contains the real nkey"
 fi
 
-$compose run --rm --no-deps -T \
-  -v "${grant_toml}:/discovered.toml:ro" \
-  --entrypoint bash certs \
-  -c 'cat /discovered.toml >> /arkham-config/config.toml'
-docker cp "$certs_cid":/arkham-config/config.toml "$dest/config.toml"
-docker cp "$certs_cid":/arkham-config/fnox.toml "$dest/fnox.toml"
-grep -q 'generated = true' "$dest/config.toml" || fail "global config is missing the discovered grant"
-if grep -F -q -- "[secrets.${env_name}]" "$dest/fnox.toml"; then
-  fail "discovered grant env is a fnox secret"
-fi
-
-# Reload arkham so it reads the appended grant; --no-deps leaves certs alone.
+for relative in "${tables[@]}"; do
+  docker cp "$isolate/session/$relative" "$arkham_cid:/var/lib/arkham-state/$relative"
+done
+# Restart arkham so its own preparation derives the grant from the discovery
+# home; --no-deps leaves certs alone.
 $compose up -d --no-deps --force-recreate arkham

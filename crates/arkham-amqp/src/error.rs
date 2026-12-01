@@ -8,8 +8,7 @@ use std::str::Utf8Error;
 
 use url::ParseError as UrlError;
 
-/// Every way an AMQP rule fails to parse, plus the wire failures. The proxy
-/// prefixes the rule label.
+/// Every way an AMQP rule fails to parse. The proxy prefixes the rule label.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
   /// The string is not `amqp://` or `amqps://`.
@@ -81,31 +80,6 @@ pub enum Error {
   /// An AMQP rule states its upstream trust outside the connection string.
   #[error("amqp states upstream trust in its connection string (`sslrootcert`), never in the rule table")]
   Trust,
-  /// A secret does not fit the smallest frame either peer can negotiate.
-  #[error("amqp secret of {len} bytes exceeds the minimum frame")]
-  SecretTooLong {
-    /// Secret length in bytes.
-    len: usize,
-  },
-  /// A guest Open cannot reserve the withheld prefix and stay above the minimum frame size.
-  #[error("amqp open max-frame-size {offered} cannot reserve {room} bytes")]
-  FrameMax {
-    /// Maximum the guest offered.
-    offered: u32,
-    /// Bytes withheld from a later frame.
-    room: usize,
-  },
-  /// A grant is active and the guest Open could not be lowered.
-  #[error("amqp open could not be lowered")]
-  OpenUnlowered,
-  /// Retained AMQP payload exceeded the connection carry budget.
-  #[error("amqp carry holds {bytes} bytes across {entries} links")]
-  CarryBudget {
-    /// Total retained bytes.
-    bytes: usize,
-    /// Carry-map entries.
-    entries: usize,
-  },
 }
 
 /// Result of this crate's fallible APIs.

@@ -18,7 +18,7 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use arkham_config::{FsPolicy, WriteProfile, fs_policy};
 #[cfg(target_os = "linux")]
-use arkham_launch_plan::{Bind, LaunchPlan, PRIVATE_SESSION_ROOT, SYSTEM_ROOTS};
+use arkham_launch_plan::{Bind, LaunchPlan, PRIVATE_SESSION_ROOT, REQUESTS_DEST, SYSTEM_ROOTS};
 
 #[cfg(target_os = "linux")]
 use crate::Error;
@@ -87,6 +87,8 @@ pub fn bwrap_argv(plan: &LaunchPlan, command: &[OsString]) -> Result<Vec<OsStrin
   }
   args.extend(["--dir".into(), "/arkham".into()]);
   args.extend(["--ro-bind".into(), plan.ca_host.clone().into(), plan.ca_dest.clone().into()]);
+  // Writable under every profile: it is how a read-only agent asks the operator for anything.
+  args.extend(["--bind".into(), plan.requests.clone().into(), REQUESTS_DEST.into()]);
   push_program(&mut args, &bound, &anchors, command, &mut created);
   push_config_masks(&mut args, plan, &bound, &anchors);
   push_secret_masks(&mut args, &bound, &anchors);
@@ -361,6 +363,7 @@ mod tests {
       protected: Vec::new(),
       ca_host: PathBuf::from("/scratch/ca.pem"),
       ca_dest: PathBuf::from(CA_DEST),
+      requests: PathBuf::from("/state/sandboxes/7/requests"),
       env: vec![("SSL_CERT_FILE".into(), CA_DEST.into()), ("GITHUB_TOKEN".into(), "decoy".into())],
       workdir: PathBuf::from("/work"),
       shell: "sh".into(),
@@ -413,6 +416,15 @@ mod tests {
   }
 
   #[test]
+  fn the_requests_directory_is_writable_under_a_read_only_profile() {
+    let args = argv(&plan(WriteProfile::ReadOnly), &[]);
+    assert!(has_triple(&args, "--bind", "/state/sandboxes/7/requests", REQUESTS_DEST));
+    let bind = args.iter().position(|arg| arg == REQUESTS_DEST).unwrap();
+    let remount = args.iter().rposition(|arg| arg == "--remount-ro").unwrap();
+    assert!(bind < remount);
+  }
+
+  #[test]
   fn read_only_drops_the_workspace_bind_and_the_tmpfs() {
     let args = argv(&plan(WriteProfile::ReadOnly), &[]);
     let text = joined(&args);
@@ -448,6 +460,7 @@ mod tests {
     launched.workdir = PathBuf::from("/tmp");
     launched.binds.clear();
     launched.ca_host = ca;
+    launched.requests = scratch.path().to_path_buf();
     let parent = crate::host_cgroup().await.unwrap();
     let sibling = parent.join(format!("other-session-{}", std::process::id()));
     let _sibling = RemoveDir(sibling.clone());
@@ -474,17 +487,22 @@ mod tests {
     let owner = std::process::id();
     let start = crate::read_starttime(owner).unwrap();
     let slot = crate::session_cgroup(owner, start).unwrap();
-    let _session = ReleaseSession(slot.path.clone());
-    writeln!(child.0.as_mut().unwrap().stdin.as_mut().unwrap(), "{}", slot.path.display()).unwrap();
+    let _session = RemoveDir(slot.sandbox_path);
+    let _project = RemoveDir(slot.project_path.clone());
+    writeln!(child.0.as_mut().unwrap().stdin.as_mut().unwrap(), "{}", slot.project_path.display()).unwrap();
     drop(child.0.as_mut().unwrap().stdin.take());
     std::thread::sleep(std::time::Duration::from_millis(400));
     let seen = host_cgroup_id(pid);
-    assert_eq!(seen, slot.id, "sandbox cgroup id diverged from the session directory");
+    assert_eq!(seen, slot.project_id, "cgroup attribution did not select the project leaf");
     let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
     let mut descendants = 0u32;
     for child_pid in children.split_whitespace() {
       let child_pid: u32 = child_pid.parse().unwrap();
-      assert_eq!(host_cgroup_id(child_pid), slot.id, "sandboxed command left the session cgroup");
+      assert_eq!(
+        host_cgroup_id(child_pid),
+        slot.project_id,
+        "sandboxed command left the project cgroup"
+      );
       descendants = descendants.saturating_add(1);
     }
     assert!(descendants > 0, "bwrap started no child in the session cgroup");
@@ -509,14 +527,6 @@ mod tests {
   struct RemoveDir(PathBuf);
 
   impl Drop for RemoveDir {
-    fn drop(&mut self) {
-      let _ = std::fs::remove_dir(&self.0);
-    }
-  }
-
-  struct ReleaseSession(PathBuf);
-
-  impl Drop for ReleaseSession {
     fn drop(&mut self) {
       let _ = std::fs::remove_dir(&self.0);
     }
@@ -624,6 +634,8 @@ mod tests {
     std::fs::write(&forged, "# arkham projection\nvalue = \"arkham-decoy\"\n").unwrap();
     let ca = root.path().join("ca.pem");
     std::fs::write(&ca, "CERT\n").unwrap();
+    let requests = root.path().join("requests");
+    std::fs::create_dir(&requests).unwrap();
     let plan = LaunchPlan {
       profile: WriteProfile::WorkspaceWrite,
       workspace: workspace.clone(),
@@ -635,6 +647,7 @@ mod tests {
       protected: Vec::new(),
       ca_host: ca,
       ca_dest: PathBuf::from(CA_DEST),
+      requests,
       env: vec![("PATH".into(), "/usr/bin:/bin".into())],
       workdir: workspace,
       shell: "sh".into(),
@@ -682,6 +695,8 @@ mod tests {
     let ca = project.join("ca.pem");
     std::fs::write(&ca, "CERT\n").unwrap();
     plan.ca_host = ca;
+    let requests = tempfile::tempdir().unwrap();
+    plan.requests = requests.path().to_path_buf();
     let args = argv(&plan, &[]);
     let parent_path = parent.path().as_os_str();
     let sibling = parent.path().join("sibling-secret");
@@ -740,6 +755,7 @@ mod tests {
     plan.workdir = PathBuf::from("/tmp");
     plan.binds.clear();
     plan.ca_host = ca;
+    plan.requests = scratch.path().to_path_buf();
     let args = argv(&plan, &[]);
     assert!(has_pair(&args, "--tmpfs", "/tmp"), "{}", joined(&args));
     assert!(has_pair(&args, "--chdir", "/tmp"), "{}", joined(&args));

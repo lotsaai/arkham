@@ -1,12 +1,12 @@
 # arkham
 
-Give your coding agent fake credentials that work. arkham is a secure agent environment. Your agent holds only format-valid decoys and works exactly as before. The real secrets stay in fnox. arkham swaps a decoy for the real value transparently, only on hosts you allow, and swaps it back on the response. Protect your secrets without changing how you work.
+Give your coding agent fake credentials that work. arkham is a secure agent environment. Your agent holds only format-valid decoys and works exactly as before. The real secrets stay in fnox. arkham swaps a decoy for the real value transparently, only on hosts you allow, and swaps it back on HTTP responses. Protect your secrets without changing how you work.
 
 A leaked prompt, a pasted log, or a dependency that phones home carries the decoy. The upstream rejects it everywhere except the grant. The real value appears on the wire only to a host you named.
 
 Start `arkham daemon`, then run `arkham agent` to open a confined host shell with decoys. Supported traffic is captured transparently without proxy settings, subject to capture exclusions.
 
-Underneath sits a grant-scoped proxy. A workload can also point its proxy settings at arkham, or on Linux arkham can capture its traffic with `--proxy-backend ebpf`. On a grant match arkham terminates TLS with a per-domain leaf signed by its own CA and swaps the decoy for the real value in headers, basic auth, and bodies, over HTTP/1 and HTTP/2. On the response it swaps real values back to decoys. Every other connection is spliced byte for byte with the real upstream certificate untouched.
+Underneath sits a grant-scoped proxy. A workload can also point its proxy settings at arkham, or on Linux arkham can capture its traffic with `--proxy-backend ebpf`. arkham terminates TLS with a per-domain leaf signed by its own CA, on granted HTTPS hosts and on every connection no grant covers. On a grant match it swaps the decoy for the real value in headers, basic auth, and bodies, over HTTP/1 and HTTP/2. Every HTTP response, granted or not, has its real values swapped back to decoys. Other bytes pass through unchanged.
 
 ## Protocols
 
@@ -20,7 +20,7 @@ Underneath sits a grant-scoped proxy. A workload can also point its proxy settin
 | SMTP | `AUTH PLAIN`, `AUTH LOGIN`, `AUTH XOAUTH2`, and `AUTH OAUTHBEARER` credentials swapped on cleartext the same way as on TLS. `STARTTLS` upgrades the same sockets; `smtps://` is TLS from the first byte. |
 | LDAP | Simple-bind password swapped. StartTLS and LDAPS mint a leaf for the scope host when the client sends no SNI. |
 | NATS | CONNECT `user`/`pass`, `auth_token`, nkey public key, or user JWT swapped on cleartext the same way as on TLS. Nkey and user JWT also need the server INFO nonce and a signature that verifies under the decoy. `tls://` upgrades after the server's INFO line; `handshake_first` is TLS from the first byte. Message payloads are never rewritten. |
-| AMQP | SASL `PLAIN` user and password swapped in the 0-9-1 `connection.start-ok` and the 1.0 `sasl-init` on cleartext the same way as on TLS. Other mechanisms pass through. Close and error texts that carry the real password reach the client as the decoy. |
+| AMQP | SASL `PLAIN` user and password swapped in the 0-9-1 `connection.start-ok` and the 1.0 `sasl-init` on cleartext the same way as on TLS. Other mechanisms pass through. |
 | Raw TCP | Equal-length byte swap that never reframes; everything else splices untouched. |
 
 ## Install
@@ -93,7 +93,7 @@ arkham fake GITHUB_TOKEN    # the value the agent holds
 
 `env = "GITHUB_TOKEN"` alone is a complete rule when the bundled known-host registry knows the name: the registry supplies the hosts and the decoy shape, and [fnox](https://fnox.jdx.dev) supplies the real value at serve time (age, 1Password, Vault, Bitwarden, AWS Secrets Manager, the OS keychain, and the rest of its provider catalog; no fnox binary needed). Most workspaces state no rules at all: every fnox-declared name the registry knows becomes a rule at serve time, and config holds overrides only.
 
-When the registry entry declares the service's OAuth2 flow, freshly issued tokens are covered too: the proxy rewrites the token endpoint's response so the agent holds a minted decoy, and swaps it back on every later request. `arkham registry from-oidc` / `from-openapi` turn a vendor's discovery or OpenAPI document into that entry.
+When fnox declares a lease for a service's token endpoint, freshly issued tokens are covered too: arkham answers the agent's token request from fnox with a decoy, and swaps it back on later requests to that host. `arkham registry from-oidc` / `from-openapi` write that lease from a vendor's discovery or OpenAPI document.
 
 ## Documentation
 

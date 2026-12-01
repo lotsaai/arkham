@@ -29,6 +29,8 @@ local rust_steps = new Mapping<String, Step> {
 
   ["rustfmt"] = new Step {
     glob = List("**/*.rs")
+    // Vendored skills under .agents/ carry upstream eval fixtures kept verbatim.
+    exclude = List(".agents/**")
     stage = List("**/*.rs")
     check = "rustfmt --edition 2024 --check {{files}}"
     fix = "rustfmt --edition 2024 {{files}}"

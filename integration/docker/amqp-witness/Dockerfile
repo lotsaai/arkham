@@ -1,4 +1,4 @@
-FROM python:3-slim@sha256:db3231d3fce4c59182f8364dbec08b8bad4fdfca673dfb226f3c9e77b6b48cd2
+FROM python:slim
 
 # A Debian revision pin breaks when trixie drops that build.
 # hadolint ignore=DL3008

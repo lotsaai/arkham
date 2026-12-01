@@ -4,3 +4,4 @@
 mise.local.toml
 target/
 integration/.env
+_apalache-out

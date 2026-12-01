@@ -1,6 +1,6 @@
 # Decoy pattern reference
 
-How decoy shapes are written and chosen. A decoy is deterministic for its env name: the same name always yields the same value, across restarts and machines.
+How decoy shapes are written and chosen. A decoy is random in its shape, kept per sandbox (or in `serve`'s state directory) so it stays the same across restarts, and replaced when the real value's length changes.
 
 ## Verbs
 
@@ -47,5 +47,5 @@ arkham fake GH_TOKEN --pattern 'acme_{base62:24}'
 
 ## Two properties to rely on
 
-- **Stability**: the decoy follows the env name. Renaming an env var changes its decoy, so regenerate any manually supplied decoy or substitution stops matching.
+- **Stability**: a name keeps its decoy across restarts until the real value's length changes. Renaming an env var gives it a new decoy, so fetch any manually supplied decoy again or substitution stops matching.
 - **Shape validity**: a decoy mimics the real token's format, which is why tools that validate token shape accept it. Corollary: a secret scanner can flag a decoy; that is expected.

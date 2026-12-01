@@ -14,7 +14,7 @@ use xpanda::Xpanda;
 
 use crate::{Error, Result};
 use arkham_config::Registry;
-use arkham_config::{AppConfig, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg};
+use arkham_config::{AppConfig, IfMissing, Origin, ProxyCfg, RuleCfg, WorkspaceCfg};
 use arkham_fnox::{FnoxSource, resolve};
 
 /// Build the expander over the process environment plus fnox-resolved values.
@@ -87,10 +87,12 @@ fn synthetic_config(names: &[String]) -> AppConfig {
       handoff_socket: None,
       handoff_uid: None,
       ca_file: None,
+      state_dir: None,
       ssh_host_key: None,
       ssh_known_hosts: None,
       root_certs: Vec::new(),
       handshake_timeout_secs: 10,
+      resolve: BTreeMap::new(),
     },
     workspace: WorkspaceCfg::default(),
     rules: names
@@ -111,6 +113,7 @@ fn synthetic_config(names: &[String]) -> AppConfig {
             if_missing: IfMissing::Error,
             tls: BTreeMap::new(),
             ssh: BTreeMap::new(),
+            origin: Origin::Unassigned,
           },
         )
       })

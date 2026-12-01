@@ -2,8 +2,9 @@
 //! connection-string rule configured the way serve loads it.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
-use arkham_config::{AppConfig, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg};
+use arkham_config::{AppConfig, IfMissing, Origin, ProxyCfg, RuleCfg, WorkspaceCfg};
 use secrecy::SecretString;
 
 use crate::config::{NatsScope, NatsSeed};
@@ -12,7 +13,7 @@ use crate::config::{NatsScope, NatsSeed};
 pub(crate) fn mint_user() -> (String, NatsSeed) {
   let pair = nkeys::KeyPair::new_user();
   let raw = pair.seed().expect("user seed");
-  let seed = NatsSeed::from_seed(SecretString::from(raw.clone())).expect("user seed");
+  let seed = NatsSeed::from_seed(&SecretString::from(raw.clone())).expect("user seed");
   (raw, seed)
 }
 
@@ -40,6 +41,10 @@ pub(crate) fn cfg_with_nats(fake: &str, real: &str) -> AppConfig {
       tls: BTreeMap::new(),
       ssh: BTreeMap::new(),
       if_missing: IfMissing::default(),
+      origin: Origin::Declared {
+        file: PathBuf::from("/fixture/arkham.toml"),
+        loaded_by: vec![PathBuf::from("/fixture")],
+      },
     },
   );
   AppConfig {
@@ -48,8 +53,10 @@ pub(crate) fn cfg_with_nats(fake: &str, real: &str) -> AppConfig {
       handoff_socket: None,
       handoff_uid: None,
       ca_file: None,
+      state_dir: None,
       root_certs: Vec::new(),
       handshake_timeout_secs: 10,
+      resolve: BTreeMap::new(),
       ssh_host_key: None,
       ssh_known_hosts: None,
     },

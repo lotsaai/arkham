@@ -9,21 +9,26 @@
 mod engine;
 mod http;
 mod tcp;
+mod unscoped;
 
 #[cfg(test)]
 pub use http::machine::Http;
 pub use http::transport::{HttpTransport, HttpsTransport, MAX_HEAD, http_pair};
 pub use tcp::transport::TcpTransport;
+pub use unscoped::UnscopedTransport;
 
 use std::sync::Arc;
 
 use arkham_config::Grant;
+use arkham_fnox::Leases;
 use arkham_plugin::Registry;
 use arkham_transport::MintStore;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::Error;
 use crate::identity::CandidateParams;
+use crate::projects::Known;
+use crate::snapshot::Live;
 
 /// One candidate stream handed to a transport: the guest stream and the
 /// dispatch params.
@@ -60,6 +65,13 @@ pub struct PairCtx<'a> {
   pub(crate) plugins: Arc<Registry>,
   /// Runtime token-mint store; `None` keeps value-swap-only behavior.
   pub(crate) mint: Option<MintStore>,
+  /// Other projects' real values to decoys, redacted from responses.
+  pub(crate) known: Known,
+  /// Leases the connection's project declares, answered on request legs.
+  pub(crate) leases: Option<Arc<Leases>>,
+  /// The project's live snapshot: HTTP machines take its grant pairs again
+  /// at each message after a reload.
+  pub(crate) live: Option<Live>,
 }
 
 impl<'a> PairCtx<'a> {
@@ -72,6 +84,9 @@ impl<'a> PairCtx<'a> {
       port: params.port,
       plugins: params.state.plugins_for(params.cgroup_id),
       mint: Some(params.state.mint_for(params.cgroup_id)),
+      known: params.state.known(params.cgroup_id),
+      leases: params.state.leases_for(params.cgroup_id),
+      live: params.live.cloned(),
     }
   }
 }

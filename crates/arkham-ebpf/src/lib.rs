@@ -84,6 +84,8 @@ pub(crate) struct Options {
   /// cgroup directory to attach the programs to. Required in production: a
   /// default would capture every process on the machine.
   pub cgroup: Option<PathBuf>,
+  /// Previously delegated sandbox cgroups outside the current daemon's cgroup.
+  pub restored: Vec<PathBuf>,
   /// Dial this address instead of the captured destination (stub upstream).
   pub upstream_override: Option<SocketAddr>,
   /// TCP listener port (tests avoid collisions).
@@ -488,6 +490,29 @@ pub async fn run_ebpf(
   .await
 }
 
+/// Attach capture to the daemon's cgroup and to sandboxes restored from older scopes.
+///
+/// # Errors
+///
+/// Returns the same startup or capture errors as [`run_ebpf`].
+pub async fn run_host_capture(
+  state: Arc<ProxyState>,
+  cgroup: PathBuf,
+  restored: Vec<PathBuf>,
+  ready: tokio::sync::oneshot::Sender<()>,
+) -> Result<(), Error> {
+  run_ebpf_with(
+    Options {
+      cgroup: Some(cgroup),
+      restored,
+      ready: Some(ready),
+      ..Options::default()
+    },
+    state,
+  )
+  .await
+}
+
 pub(crate) async fn run_ebpf_with(options: Options, state: Arc<ProxyState>) -> Result<(), Error> {
   let cgroup = match options.cgroup.as_deref() {
     Some(path) if path == Path::new(ENCLOSING) => enclosing_cgroup()?,
@@ -530,10 +555,12 @@ pub(crate) async fn run_ebpf_with(options: Options, state: Arc<ProxyState>) -> R
   // `bpf` is held on the stack for as long as this task lives, so the programs
   // stay attached: dropping `Ebpf` detaches them and unloads them, which means
   // there is no kernel residue and nothing to clean up on exit.
-  attach(&mut bpf, &cgroup, tcp6.is_some()).map_err(|err| Error::AttachCgroup {
-    path: cgroup.clone(),
-    origin: err.into(),
-  })?;
+  for (index, path) in std::iter::once(&cgroup).chain(&options.restored).enumerate() {
+    attach(&mut bpf, path, tcp6.is_some(), index == 0).map_err(|err| Error::AttachCgroup {
+      path: path.clone(),
+      origin: err.into(),
+    })?;
+  }
 
   let flow = flow::FlowTables::from_bpf(&mut bpf)?;
   if let Some(ready) = options.ready {
@@ -910,19 +937,19 @@ impl FlowKey {
 ///
 /// The links live inside the loaded object, so keeping `bpf` alive keeps the
 /// programs attached; there are no handles to hold here.
-fn attach(bpf: &mut Ebpf, cgroup: &std::path::Path, ipv6: bool) -> Result<(), Error> {
+fn attach(bpf: &mut Ebpf, cgroup: &Path, ipv6: bool, load: bool) -> Result<(), Error> {
   let file = File::open(cgroup).map_err(|err| Error::OpenCgroup {
     path: cgroup.to_path_buf(),
     origin: err,
   })?;
   let mode = CgroupAttachMode::Single;
-  attach_sock_addr(bpf, "connect4", &file, mode)?;
-  attach_sock_addr(bpf, "recvmsg4", &file, mode)?;
+  attach_sock_addr(bpf, "connect4", &file, mode, load)?;
+  attach_sock_addr(bpf, "recvmsg4", &file, mode, load)?;
   if ipv6 {
-    attach_sock_addr(bpf, "connect6", &file, mode)?;
-    attach_sock_addr(bpf, "recvmsg6", &file, mode)?;
+    attach_sock_addr(bpf, "connect6", &file, mode, load)?;
+    attach_sock_addr(bpf, "recvmsg6", &file, mode, load)?;
   }
-  attach_cgroup_sock(bpf, "release_flow", &file, mode)?;
+  attach_cgroup_sock(bpf, "release_flow", &file, mode, load)?;
   let program: &mut CgroupSkb = bpf
     .program_mut("capture_egress")
     .ok_or_else(|| Error::ProgramMissing {
@@ -933,10 +960,12 @@ fn attach(bpf: &mut Ebpf, cgroup: &std::path::Path, ipv6: bool) -> Result<(), Er
       name: "capture_egress".to_string(),
       origin: err,
     })?;
-  program.load().map_err(|err| Error::LoadProgram {
-    name: "capture_egress".to_string(),
-    origin: err,
-  })?;
+  if load {
+    program.load().map_err(|err| Error::LoadProgram {
+      name: "capture_egress".to_string(),
+      origin: err,
+    })?;
+  }
   program
     .attach(&file, CgroupSkbAttachType::Egress, mode)
     .map_err(|err| Error::AttachProgram {
@@ -949,7 +978,7 @@ fn attach(bpf: &mut Ebpf, cgroup: &std::path::Path, ipv6: bool) -> Result<(), Er
 /// Load and attach one `cgroup_sock` program.
 ///
 /// `sock_release` uses this type. The attach type comes from the section name.
-fn attach_cgroup_sock(bpf: &mut Ebpf, name: &str, cgroup: &File, mode: CgroupAttachMode) -> Result<(), Error> {
+fn attach_cgroup_sock(bpf: &mut Ebpf, name: &str, cgroup: &File, mode: CgroupAttachMode, load: bool) -> Result<(), Error> {
   let program: &mut CgroupSock = bpf
     .program_mut(name)
     .ok_or_else(|| Error::ProgramMissing { name: name.to_string() })?
@@ -958,10 +987,12 @@ fn attach_cgroup_sock(bpf: &mut Ebpf, name: &str, cgroup: &File, mode: CgroupAtt
       name: name.to_string(),
       origin: err,
     })?;
-  program.load().map_err(|err| Error::LoadProgram {
-    name: name.to_string(),
-    origin: err,
-  })?;
+  if load {
+    program.load().map_err(|err| Error::LoadProgram {
+      name: name.to_string(),
+      origin: err,
+    })?;
+  }
   program.attach(cgroup, mode).map_err(|err| Error::AttachProgram {
     name: name.to_string(),
     origin: err,
@@ -973,7 +1004,7 @@ fn attach_cgroup_sock(bpf: &mut Ebpf, name: &str, cgroup: &File, mode: CgroupAtt
 ///
 /// The attach type comes from the program's own section name, which `load`
 /// reads, so nothing about it needs passing here.
-fn attach_sock_addr(bpf: &mut Ebpf, name: &str, cgroup: &File, mode: CgroupAttachMode) -> Result<(), Error> {
+fn attach_sock_addr(bpf: &mut Ebpf, name: &str, cgroup: &File, mode: CgroupAttachMode, load: bool) -> Result<(), Error> {
   let program: &mut CgroupSockAddr = bpf
     .program_mut(name)
     .ok_or_else(|| Error::ProgramMissing { name: name.to_string() })?
@@ -982,10 +1013,12 @@ fn attach_sock_addr(bpf: &mut Ebpf, name: &str, cgroup: &File, mode: CgroupAttac
       name: name.to_string(),
       origin: err,
     })?;
-  program.load().map_err(|err| Error::LoadProgram {
-    name: name.to_string(),
-    origin: err,
-  })?;
+  if load {
+    program.load().map_err(|err| Error::LoadProgram {
+      name: name.to_string(),
+      origin: err,
+    })?;
+  }
   program.attach(cgroup, mode).map_err(|err| Error::AttachProgram {
     name: name.to_string(),
     origin: err,

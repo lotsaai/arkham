@@ -5,7 +5,6 @@ use arkham_config::RewriteFormat;
 use arkham_fnox::Error as FnoxError;
 use std::io::Error as IoError;
 use std::path::PathBuf;
-use toml::de::Error as TomlDeError;
 
 /// A session could not be prepared.
 #[derive(Debug, thiserror::Error)]
@@ -46,20 +45,11 @@ pub enum Error {
   /// An I/O failure with no extra context.
   #[error(transparent)]
   Io(#[from] IoError),
-  /// The arkham config directory does not resolve.
-  #[error("{detail}")]
-  ConfigDir {
-    /// What needs the directory.
-    detail: String,
-  },
-  /// The guest identity CA does not load.
-  #[error("guest identity CA `{}`: {source}", path.display())]
-  GuestCa {
-    /// CA file.
-    path: PathBuf,
-    /// Underlying load failure.
-    #[source]
-    source: arkham_pki::Error,
+  /// Two other leaves supply different files for one destination.
+  #[error("conflicting sandbox binds for {}", dest.display())]
+  BindConflict {
+    /// Destination both leaves project.
+    dest: PathBuf,
   },
   /// A file cannot be read.
   #[error("read {}: {source}", path.display())]
@@ -74,15 +64,6 @@ pub enum Error {
   #[error("write {}: {source}", path.display())]
   WriteFile {
     /// File that could not be written.
-    path: PathBuf,
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// A stale generated file cannot be pruned.
-  #[error("remove {}: {source}", path.display())]
-  RemoveFile {
-    /// File that could not be removed.
     path: PathBuf,
     /// Underlying I/O failure.
     #[source]
@@ -139,19 +120,6 @@ pub enum Error {
   /// Host path translation needs a home directory.
   #[error("home directory is unset")]
   NoHome,
-  /// A grant fragment does not parse as rules.
-  #[error("grant fragment does not parse")]
-  FragmentParse {
-    /// Underlying parse failure.
-    #[source]
-    source: TomlDeError,
-  },
-  /// A grant blob directory could not be encoded.
-  #[error("grant blob directory could not be encoded")]
-  FragmentPathEncoding {
-    /// Directory whose encoded path was invalid.
-    path: PathBuf,
-  },
 }
 
 impl Error {
@@ -159,6 +127,7 @@ impl Error {
   #[must_use]
   pub fn registration_detail(&self) -> String {
     let summary = match self {
+      Self::BindConflict { .. } => return self.to_string(),
       Self::ToolConfig(source) => source.registration_summary(),
       Self::Git(source) => source.registration_summary(),
       Self::Ssh(source) => source.registration_summary(),
@@ -170,18 +139,12 @@ impl Error {
       Self::Projection(source) => source.registration_summary(),
       Self::Config(_)
       | Self::Fnox(_)
-      | Self::ConfigDir { .. }
-      | Self::GuestCa { .. }
       | Self::ReadFile { .. }
       | Self::RewriteNoValue { .. }
       | Self::RewriteNoDecoy { .. }
       | Self::RewriteDestNotAbsolute { .. }
-      | Self::RewriteWithEnvs { .. }
-      | Self::FragmentParse { .. }
-      | Self::FragmentPathEncoding { .. } => "configuration could not be read",
-      Self::Io(_) | Self::WriteFile { .. } | Self::RemoveFile { .. } | Self::CreateDir { .. } | Self::ChmodFile { .. } => {
-        "session files could not be prepared"
-      }
+      | Self::RewriteWithEnvs { .. } => "configuration could not be read",
+      Self::Io(_) | Self::WriteFile { .. } | Self::CreateDir { .. } | Self::ChmodFile { .. } => "session files could not be prepared",
       Self::NoHome => "registration failed",
     };
     summary.to_string()
@@ -203,14 +166,6 @@ impl From<FnoxError> for Error {
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn a_fragment_parse_failure_names_neither_the_file_nor_the_secret() {
-    let source = toml::from_str::<toml::Value>("MARKER_SECRET [").unwrap_err();
-    let text = Error::FragmentParse { source }.registration_detail();
-    assert_eq!(text, "configuration could not be read");
-    assert!(!text.contains("MARKER_SECRET"));
-  }
 
   #[test]
   fn a_projected_fragment_error_stays_redacted_after_extraction() {

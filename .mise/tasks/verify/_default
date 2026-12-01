@@ -5,8 +5,23 @@
 set -euo pipefail
 source "$MISE_CONFIG_ROOT/.mise/sandbox.sh"
 
-mise run check
-mise run --force test
+# Every step runs whatever an earlier one did; the task fails at the end,
+# naming each step that failed.
+failed=()
+run() {
+  local name="$*"
+  if ! mise run "$@"; then
+    failed+=("$name")
+  fi
+}
+
+run check
+run --force test
 for feature in fake schemes ca rules config registry http-swap https-swap agent; do
-  mise run "verify:$feature"
+  run "verify:$feature"
 done
+
+if ((${#failed[@]})); then
+  echo "verify: failed: ${failed[*]}"
+  exit 1
+fi

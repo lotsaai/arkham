@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+
+#MISE description="Clean all the generated files in the project"
+#MISE dir="{{config_root}}"
+
+set -euo pipefail
+
+cargo clean
+rm -rf examples/plugins/marker-request/target examples/plugins/marker-response/target examples/plugins/trap-request/target
+mise run clean:test

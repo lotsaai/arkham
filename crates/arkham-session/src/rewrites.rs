@@ -6,13 +6,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use arkham_config::{FileRewrite, RewriteFormat};
+use arkham_config::{FileRewrite, RewriteFormat, SandboxDecoys};
 use arkham_pki::CertAuthority;
 use xpanda::Xpanda;
 
 use crate::error::Error;
 use crate::format::sniff;
-use crate::guest_ca::load_guest_ca;
 use arkham_paths::{Mount, expand};
 use arkham_tool_config::{Decoy, RewriteAdapted, apply_rewrites, rewrite_file_name};
 use arkham_tool_kube as kube;
@@ -47,6 +46,23 @@ fn rewrite_pairs(rewrite: &FileRewrite, env: &HashMap<String, String>, by_env: &
   Ok(pairs)
 }
 
+/// Real value to decoy of every managed secret `env` holds a value for, so
+/// an adapted credential that is one of them carries its decoy. Only a decoy
+/// fitted to its real value's length is shared: the grant the adapter
+/// derives asks for that length, and a decoy of another length would be
+/// replaced there and disagree with the copy.
+pub(crate) fn managed_decoys<'a>(env: &'a HashMap<String, String>, decoys: &'a [Decoy]) -> BTreeMap<&'a str, &'a Decoy> {
+  decoys
+    .iter()
+    .filter_map(|decoy| {
+      let real = env
+        .get(&decoy.env)
+        .filter(|real| !real.is_empty() && real.len() == decoy.value.len())?;
+      Some((real.as_str(), decoy))
+    })
+    .collect()
+}
+
 /// Inputs for [`write_rewrites`]: the generation context the rewrite loop
 /// reads, as one value instead of eight positional arguments.
 pub(crate) struct RewriteInputs<'a> {
@@ -66,12 +82,14 @@ pub(crate) struct RewriteInputs<'a> {
   pub(crate) home: &'a str,
   /// Host home relative sources and `~` expand against.
   pub(crate) host_home: Option<&'a Path>,
-  /// Guest pairs mint here; the kube adapter reads them back for the decoy.
-  pub(crate) guests_dir: &'a Path,
+  /// The CA the format adapters mint guest identities from.
+  pub(crate) ca: &'a CertAuthority,
+  /// The sandbox's decoy table the format adapters read.
+  pub(crate) table: &'a mut SandboxDecoys,
 }
 
 /// What `write_rewrites` produces: the agent mounts plus the tool-config
-/// grants whose fragments land in the state grant layer.
+/// grants whose rules join the session config.
 #[derive(Debug)]
 pub(crate) struct RewriteOutputs {
   /// Read-only mounts of the rewritten files at their dests.
@@ -84,7 +102,8 @@ pub(crate) struct RewriteOutputs {
 /// `files_dir`, returning a read-only mount per entry at its `{home}`-expanded
 /// dest. Kubeconfig sources take the adapter path instead: the file is the
 /// secret source, so they state no `envs`, and the grant layer writes from
-/// the returned grants.
+/// the returned grants. Adapter decoys come from the decoy table; a
+/// credential matching a managed secret in the same scope carries its decoy.
 ///
 /// # Errors
 ///
@@ -92,7 +111,7 @@ pub(crate) struct RewriteOutputs {
 /// the env name when a rewrite names one with no known real value or no
 /// decoy, when a kubeconfig source states `envs` or does not map, or when a
 /// source file cannot be read or an output written.
-pub(crate) async fn write_rewrites(inputs: &RewriteInputs<'_>) -> Result<RewriteOutputs, Error> {
+pub(crate) async fn write_rewrites(inputs: RewriteInputs<'_>) -> Result<RewriteOutputs, Error> {
   let RewriteInputs {
     files_dir,
     root,
@@ -102,8 +121,9 @@ pub(crate) async fn write_rewrites(inputs: &RewriteInputs<'_>) -> Result<Rewrite
     expander,
     home,
     host_home,
-    guests_dir,
-  } = *inputs;
+    ca,
+    table,
+  } = inputs;
   if rewrites.is_empty() {
     return Ok(RewriteOutputs {
       mounts: Vec::new(),
@@ -113,10 +133,11 @@ pub(crate) async fn write_rewrites(inputs: &RewriteInputs<'_>) -> Result<Rewrite
   let by_env: BTreeMap<&str, &str> = decoys.iter().map(|decoy| (decoy.env.as_str(), decoy.value.as_str())).collect();
   let mut pass = ExplicitRewrites {
     files_dir,
-    guests_dir,
     expander,
     home,
-    ca: None,
+    ca,
+    table,
+    managed: managed_decoys(env, decoys),
     collector: RewriteCollector::new(files_dir)?,
   };
   for (index, rewrite) in rewrites.iter().enumerate() {
@@ -228,37 +249,21 @@ impl RewriteCollector {
 struct ExplicitRewrites<'a> {
   /// State directory the rewritten files land in.
   files_dir: &'a Path,
-  /// Guest-identity directory the kube and talos adapters mint into.
-  guests_dir: &'a Path,
   /// Xpanda expander for dest values.
   expander: &'a Xpanda,
   /// Container home for `{home}` substitution.
   home: &'a str,
-  /// The guest CA this pass loaded, on first adapter use.
-  ca: Option<CertAuthority>,
+  /// The CA the adapters mint guest identities from.
+  ca: &'a CertAuthority,
+  /// The sandbox's decoy table the adapters read.
+  table: &'a mut SandboxDecoys,
+  /// Real value to decoy of every managed secret.
+  managed: BTreeMap<&'a str, &'a Decoy>,
   /// Grants and decoy mounts collected along the way.
   collector: RewriteCollector,
 }
 
 impl ExplicitRewrites<'_> {
-  /// The guest CA for the format adapters, loaded from the config directory
-  /// on first use.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error when the arkham config directory or the CA cannot be
-  /// loaded.
-  fn ca(&mut self) -> Result<&CertAuthority, Error> {
-    if self.ca.is_none() {
-      self.ca = Some(load_guest_ca(
-        "an adapted rewrite needs the arkham config directory to load the CA from",
-      )?);
-    }
-    self.ca.as_ref().ok_or_else(|| Error::ConfigDir {
-      detail: "the adapted-rewrite CA slot is empty after loading it".to_string(),
-    })
-  }
-
   /// One rewrite's output bytes: the format adapter's decoy document with
   /// its side files emitted, or the plain env-value swap.
   ///
@@ -276,13 +281,12 @@ impl ExplicitRewrites<'_> {
         format,
       });
     }
-    let adapted: Vec<RewriteAdapted> = {
-      let guests_dir = self.guests_dir;
-      let ca = self.ca()?;
-      match format {
-        RewriteFormat::Kubeconfig => kube::adapt(host, content, ca).await?.into_iter().collect(),
-        RewriteFormat::Talos => talos::adapt(host, content, ca, guests_dir)?,
-      }
+    let adapted: Vec<RewriteAdapted> = match format {
+      RewriteFormat::Kubeconfig => kube::adapt(host, content, self.ca, self.table, &self.managed)
+        .await?
+        .into_iter()
+        .collect(),
+      RewriteFormat::Talos => talos::adapt(host, content, self.ca, self.table)?,
     };
     match adapted.first() {
       Some(first) => {
@@ -353,7 +357,7 @@ impl ExplicitRewrites<'_> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::test_support::{AmbientEnv, KUBE_DOC};
+  use crate::test_support::{AmbientEnv, KUBE_DOC, grants_hold};
   use arkham_workspace::build_expander;
   use base64::{Engine as _, engine::general_purpose::STANDARD};
   use std::slice::from_ref;
@@ -379,7 +383,7 @@ mod tests {
     let env = HashMap::from([("NPM_TOKEN".to_string(), "real-secret-1".to_string())]);
     let expander = build_expander(HashMap::new());
     let files = dir.path().join("files");
-    let outputs = write_rewrites(&RewriteInputs {
+    let outputs = write_rewrites(RewriteInputs {
       files_dir: &files,
       root: dir.path(),
       rewrites: from_ref(&rewrite),
@@ -388,7 +392,8 @@ mod tests {
       expander: &expander,
       home: "/home/eng",
       host_home: None,
-      guests_dir: dir.path(),
+      ca: &CertAuthority::generate().unwrap(),
+      table: &mut SandboxDecoys::new("/fixture".into()),
     })
     .await
     .unwrap();
@@ -398,7 +403,7 @@ mod tests {
     let body = fs::read_to_string(&outputs.mounts[0].host).unwrap();
     assert!(body.contains("decoy-9"), "{body}");
     assert!(!body.contains("real-secret-1"), "{body}");
-    let error = write_rewrites(&RewriteInputs {
+    let error = write_rewrites(RewriteInputs {
       files_dir: &files,
       root: dir.path(),
       rewrites: &[FileRewrite {
@@ -412,7 +417,8 @@ mod tests {
       expander: &expander,
       home: "/home/eng",
       host_home: None,
-      guests_dir: dir.path(),
+      ca: &CertAuthority::generate().unwrap(),
+      table: &mut SandboxDecoys::new("/fixture".into()),
     })
     .await
     .unwrap_err()
@@ -430,7 +436,7 @@ mod tests {
     )
     .unwrap();
     let expander = build_expander(HashMap::new());
-    let outputs = write_rewrites(&RewriteInputs {
+    let outputs = write_rewrites(RewriteInputs {
       files_dir: &dir.path().join("files"),
       root: dir.path(),
       rewrites: &[FileRewrite {
@@ -444,7 +450,8 @@ mod tests {
       expander: &expander,
       home: "/home/eng",
       host_home: None,
-      guests_dir: dir.path(),
+      ca: &CertAuthority::generate().unwrap(),
+      table: &mut SandboxDecoys::new("/fixture".into()),
     })
     .await
     .unwrap();
@@ -463,7 +470,7 @@ mod tests {
     fs::write(&source, KUBE_DOC).unwrap();
     let expander = build_expander(HashMap::new());
     for format in [None, Some(RewriteFormat::Kubeconfig)] {
-      let outputs = write_rewrites(&RewriteInputs {
+      let outputs = write_rewrites(RewriteInputs {
         files_dir: &dir.path().join("files"),
         root: dir.path(),
         rewrites: &[FileRewrite {
@@ -477,11 +484,12 @@ mod tests {
         expander: &expander,
         home: "/home/eng",
         host_home: None,
-        guests_dir: &dir.path().join("guests"),
+        ca: &CertAuthority::generate().unwrap(),
+        table: &mut SandboxDecoys::new("/fixture".into()),
       })
       .await
       .unwrap();
-      assert!(outputs.grants[0].fragment.contains("https://10.0.0.1:6443"));
+      assert!(grants_hold(&outputs.grants, "https://10.0.0.1:6443"));
       let body = fs::read_to_string(&outputs.mounts[0].host).unwrap();
       assert!(body.contains("current-context: k3s-local"));
       assert!(!body.contains("probe-token"));
@@ -497,7 +505,7 @@ mod tests {
     let source = dir.path().join("npmrc");
     fs::write(&source, "//registry.npmjs.org/:_authToken=real-secret-1\n").unwrap();
     let expander = build_expander(HashMap::new());
-    let error = write_rewrites(&RewriteInputs {
+    let error = write_rewrites(RewriteInputs {
       files_dir: &dir.path().join("files"),
       root: dir.path(),
       rewrites: &[FileRewrite {
@@ -511,7 +519,8 @@ mod tests {
       expander: &expander,
       home: "/home/eng",
       host_home: None,
-      guests_dir: &dir.path().join("guests"),
+      ca: &CertAuthority::generate().unwrap(),
+      table: &mut SandboxDecoys::new("/fixture".into()),
     })
     .await
     .unwrap_err();
@@ -534,7 +543,7 @@ mod tests {
     fs::write(&source, talos_doc).unwrap();
     let expander = build_expander(HashMap::new());
     for format in [None, Some(RewriteFormat::Talos)] {
-      let outputs = write_rewrites(&RewriteInputs {
+      let outputs = write_rewrites(RewriteInputs {
         files_dir: &dir.path().join("files"),
         root: dir.path(),
         rewrites: &[FileRewrite {
@@ -548,17 +557,18 @@ mod tests {
         expander: &expander,
         home: "/home/eng",
         host_home: None,
-        guests_dir: &dir.path().join("guests"),
+        ca: &CertAuthority::generate().unwrap(),
+        table: &mut SandboxDecoys::new("/fixture".into()),
       })
       .await
       .unwrap();
-      assert!(outputs.grants[0].fragment.contains("https://10.5.0.6:50000"));
+      assert!(grants_hold(&outputs.grants, "https://10.5.0.6:50000"));
       assert!(!outputs.mounts[0].ro);
       let body = fs::read_to_string(&outputs.mounts[0].host).unwrap();
       assert!(body.contains("endpoints:\n    - 10.5.0.6"));
       assert!(!body.contains(&STANDARD.encode(b"CRT")));
     }
-    let error = write_rewrites(&RewriteInputs {
+    let error = write_rewrites(RewriteInputs {
       files_dir: &dir.path().join("files"),
       root: dir.path(),
       rewrites: &[FileRewrite {
@@ -575,7 +585,8 @@ mod tests {
       expander: &expander,
       home: "/home/eng",
       host_home: None,
-      guests_dir: &dir.path().join("guests"),
+      ca: &CertAuthority::generate().unwrap(),
+      table: &mut SandboxDecoys::new("/fixture".into()),
     })
     .await
     .unwrap_err();

@@ -4,12 +4,18 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeMap;
 use std::fs::{File, Permissions};
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+use arkham_config::{SandboxStore, WriteProfile};
+use arkham_session_protocol::{ControlRequest, RegisterRequest, encode_request};
+use rustix::process::{Pid, Signal, kill_process};
 
 struct Isolated {
   runtime: tempfile::TempDir,
@@ -139,6 +145,180 @@ fn wait_child(child: &mut Child, limit: Duration) -> std::process::ExitStatus {
 }
 
 #[test]
+fn two_projects_share_a_sandbox_until_both_agents_exit() {
+  let isolated = Isolated::new();
+  let workspace = tempfile::tempdir().unwrap();
+  let root = workspace.path().canonicalize().unwrap();
+  let nested = root.join("nested");
+  std::fs::create_dir(root.join(".git")).unwrap();
+  std::fs::create_dir_all(nested.join(".git")).unwrap();
+  std::fs::write(nested.join("fnox.toml"), "# nested\n").unwrap();
+  let state = isolated.runtime.path().join("state");
+  let store = SandboxStore::at(&state);
+  let _daemon = Daemon::start_with(&isolated, &[("ARKHAM_STATE_DIR", state.to_str().unwrap())]);
+  let launch = |cwd: &Path| {
+    let mut child = isolated
+      .command(&["agent", "--", "sh", "-c", "pwd; read -r release"])
+      .current_dir(cwd)
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .spawn()
+      .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+      let mut line = String::new();
+      BufReader::new(stdout).read_line(&mut line).unwrap();
+      tx.send(line).unwrap();
+    });
+    assert_eq!(Path::new(rx.recv_timeout(Duration::from_secs(15)).unwrap().trim()), cwd);
+    child
+  };
+  let mut first = launch(&root);
+  let ids = store.sandbox_ids().unwrap();
+  assert_eq!(ids.len(), 1);
+  let sandbox = store.sandbox(ids[0]);
+  let mut second = launch(&nested);
+  assert_eq!(store.sandbox_ids().unwrap(), ids);
+  let record = sandbox.record().unwrap().unwrap();
+  let agent = |pid| record.agents.iter().find(|agent| agent.pid == pid).unwrap().project;
+  let first_project = agent(first.id());
+  let second_project = agent(second.id());
+  assert_ne!(first_project, second_project);
+  for (id, path) in [(first_project, root.as_path()), (second_project, nested.as_path())] {
+    assert_eq!(sandbox.project(id).record().unwrap().unwrap().root, path);
+  }
+  first.stdin.take().unwrap().write_all(b"done\n").unwrap();
+  assert!(wait_child(&mut first, Duration::from_secs(5)).success());
+  assert_eq!(store.sandbox_ids().unwrap(), ids);
+  assert!(second.try_wait().unwrap().is_none());
+  second.stdin.take().unwrap().write_all(b"done\n").unwrap();
+  assert!(wait_child(&mut second, Duration::from_secs(5)).success());
+  let started = Instant::now();
+  while !store.sandbox_ids().unwrap().is_empty() {
+    assert!(
+      started.elapsed() < Duration::from_secs(5),
+      "sandbox remained after its last agent exited"
+    );
+    std::thread::sleep(Duration::from_millis(10));
+  }
+}
+
+#[test]
+fn live_agent_is_frozen_then_resumes_with_its_issued_decoy() {
+  const ACCESS: &str = "witness-access-value";
+  let isolated = Isolated::new();
+  let workspace = tempfile::tempdir().unwrap();
+  let root = workspace.path();
+  std::fs::create_dir(root.join(".git")).unwrap();
+  std::fs::create_dir(root.join(".config")).unwrap();
+  std::fs::write(
+    root.join("fnox.toml"),
+    "[providers.plain]\ntype = \"plain\"\n\n[secrets]\nISSUER = { provider = \"plain\", value = \"issuer-client-value\" }\nACCESS = { provider = \"plain\", value = \"previous-access-value\" }\n",
+  )
+  .unwrap();
+  let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+  let port = upstream.local_addr().unwrap().port();
+  std::fs::write(
+    root.join(".config/arkham.toml"),
+    format!(
+      "[proxy.resolve]\n\"issuer.test\" = [\"127.0.0.1\"]\n\n[rules.issuer]\nenv = \"ISSUER\"\nallow = [\"http://issuer.test:{port}\"]\n\n[rules.issuer.oauth2]\nflow = \"refresh\"\ntoken_url = \"http://issuer.test:{port}/token\"\naccess_key = \"ACCESS\"\n"
+    ),
+  )
+  .unwrap();
+  let witness = std::thread::spawn(move || witness_oauth_restart(&upstream, ACCESS));
+  let state = isolated.runtime.path().join("state");
+  let settings = [("ARKHAM_STATE_DIR", state.to_str().unwrap())];
+  let mut daemon = Daemon::start_with(&isolated, &settings);
+  let script = r#"
+    set -eu
+    base="http://issuer.test:$1"
+    response=$(curl -fsS --noproxy '*' --max-time 5 --resolve "issuer.test:$1:192.0.2.1" -X POST "$base/token")
+    token=${response#*'"access_token":"'}
+    token=${token%%'"'*}
+    test -n "$token"
+    printf '%s\n' "$token"
+    read -r resume
+    curl -fsS --max-time 5 --resolve "issuer.test:$1:192.0.2.1" -H "Authorization: Bearer $token" "$base/use"
+    printf '\n'
+  "#;
+  let mut agent = isolated
+    .command(&["agent", "--", "sh", "-c", script, "agent", &port.to_string()])
+    .current_dir(root)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+  let stdout = agent.stdout.take().unwrap();
+  let (tx, rx) = std::sync::mpsc::channel();
+  std::thread::spawn(move || {
+    for line in BufReader::new(stdout).lines() {
+      tx.send(line.unwrap()).unwrap();
+    }
+  });
+  let token = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+  assert!(!token.is_empty() && token != ACCESS, "agent only receives an access-token decoy");
+  let store = SandboxStore::at(&state);
+  let ids = store.sandbox_ids().unwrap();
+  let [id] = ids.as_slice() else {
+    panic!("expected one live sandbox, got {ids:?}")
+  };
+  let sandbox = store.sandbox(*id);
+  let record = sandbox.record().unwrap().unwrap();
+  let wrapper = record.agents.iter().find(|member| member.pid == agent.id()).unwrap();
+  let project = sandbox.project(wrapper.project);
+  assert!(project.minted().unwrap().iter().any(|pair| pair.decoy == token));
+  let minted = state.join(format!("sandboxes/{id}/projects/{}/minted.toml", wrapper.project));
+  assert!(!std::fs::read_to_string(minted).unwrap().contains(ACCESS));
+  let frozen = record.cgroup.join("cgroup.freeze");
+  let daemon_pid = Pid::from_raw(i32::try_from(daemon.child.id()).unwrap()).unwrap();
+  kill_process(daemon_pid, Signal::TERM).unwrap();
+  assert!(wait_child(&mut daemon.child, Duration::from_secs(10)).success());
+  assert_eq!(std::fs::read_to_string(&frozen).unwrap().trim(), "1");
+  assert!(agent.try_wait().unwrap().is_none());
+  let _restarted = Daemon::start_with(&isolated, &settings);
+  assert_eq!(std::fs::read_to_string(&frozen).unwrap().trim(), "0");
+  agent.stdin.take().unwrap().write_all(b"resume\n").unwrap();
+  assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "accepted");
+  assert!(wait_child(&mut agent, Duration::from_secs(5)).success());
+  witness.join().unwrap();
+}
+
+fn witness_oauth_restart(upstream: &TcpListener, access: &str) {
+  for issuing in [true, false] {
+    let (mut stream, _) = upstream.accept().unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut request = String::new();
+    loop {
+      let start = request.len();
+      assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+      if &request[start..] == "\r\n" {
+        break;
+      }
+    }
+    let body = if issuing {
+      assert!(request.starts_with("POST /token "));
+      format!(r#"{{"access_token":"{access}"}}"#)
+    } else if request.lines().any(|line| {
+      line
+        .split_once(':')
+        .is_some_and(|(header, value)| header.eq_ignore_ascii_case("authorization") && value.trim().strip_prefix("Bearer ") == Some(access))
+    }) {
+      "accepted".to_string()
+    } else {
+      "rejected".to_string()
+    };
+    write!(
+      stream,
+      "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+      body.len()
+    )
+    .unwrap();
+  }
+}
+
+#[test]
 fn the_sandbox_env_comes_from_the_agent() {
   let isolated = Isolated::new();
   let workspace = tempfile::tempdir().unwrap();
@@ -253,8 +433,14 @@ fn activation_without_self_placement_is_rejected() {
   let _daemon = Daemon::start(&isolated);
   let before = std::fs::read_to_string("/proc/self/cgroup").unwrap();
   let mut stream = UnixStream::connect(isolated.runtime.path().join("arkham/daemon.sock")).unwrap();
-  let request = serde_json::json!({ "cwd": workspace.path(), "profile": "workspace-write", "env": {} });
-  writeln!(stream, "{request}").unwrap();
+  let mut request = encode_request(&ControlRequest::Register(RegisterRequest {
+    cwd: workspace.path().to_path_buf(),
+    profile: WriteProfile::WorkspaceWrite,
+    env: BTreeMap::new(),
+  }))
+  .unwrap();
+  request.push(b'\n');
+  stream.write_all(&request).unwrap();
   let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
   let mut response = String::new();
   reader.read_line(&mut response).unwrap();
@@ -284,7 +470,7 @@ fn a_wrapper_never_starts_the_command_without_activation_acknowledgement() {
   let listener = UnixListener::bind(socket_dir.join("daemon.sock")).unwrap();
   std::fs::set_permissions(socket_dir.join("daemon.sock"), std::fs::Permissions::from_mode(0o600)).unwrap();
   let unit = isolated.runtime.path().join("fake-unit");
-  let cgroup = unit.join("arkham-host").join("1-1");
+  let cgroup = unit.join("arkham-host").join("1-1").join("project");
   std::fs::create_dir_all(&cgroup).unwrap();
   std::fs::write(unit.join("cgroup.procs"), "").unwrap();
   std::fs::write(cgroup.join("cgroup.procs"), "").unwrap();
@@ -1043,9 +1229,10 @@ fn a_landlock_failure_does_not_start_the_command() {
   let missing = dir.path().join("missing-workspace");
   let plan = dir.path().join("plan.json");
   let body = format!(
-    r#"{{"profile":"workspace-write","workspace":"{workspace}","binds":[],"protected":[],"ca_host":"{ca}","ca_dest":"/arkham/ca.pem","env":[],"workdir":"/tmp","shell":"sh"}}"#,
+    r#"{{"profile":"workspace-write","workspace":"{workspace}","binds":[],"protected":[],"ca_host":"{ca}","ca_dest":"/arkham/ca.pem","requests":"{requests}","env":[],"workdir":"/tmp","shell":"sh"}}"#,
     workspace = missing.display(),
     ca = dir.path().join("ca.pem").display(),
+    requests = dir.path().join("requests").display(),
   );
   std::fs::write(&plan, body).unwrap();
   let output = Command::new(env!("CARGO_BIN_EXE_arkham"))
@@ -1066,9 +1253,10 @@ fn danger_full_access_starts_the_command() {
   let missing = dir.path().join("missing-workspace");
   let plan = dir.path().join("plan.json");
   let body = format!(
-    r#"{{"profile":"danger-full-access","workspace":"{workspace}","binds":[],"protected":[],"ca_host":"{ca}","ca_dest":"/arkham/ca.pem","env":[],"workdir":"/tmp","shell":"sh"}}"#,
+    r#"{{"profile":"danger-full-access","workspace":"{workspace}","binds":[],"protected":[],"ca_host":"{ca}","ca_dest":"/arkham/ca.pem","requests":"{requests}","env":[],"workdir":"/tmp","shell":"sh"}}"#,
     workspace = missing.display(),
     ca = dir.path().join("ca.pem").display(),
+    requests = dir.path().join("requests").display(),
   );
   std::fs::write(&plan, body).unwrap();
   let output = Command::new(env!("CARGO_BIN_EXE_arkham"))

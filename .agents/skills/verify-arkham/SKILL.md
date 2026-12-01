@@ -31,7 +31,7 @@ This runs `check`, the full workspace test suite, then the user-path checks belo
 | `verify:ca` | [ca](features/ca.md) | `ca.pem`/`ca.crt`/`ca.key`, key never on stdout |
 | `verify:rules` | [rules](features/rules.md) | derived and uncovered fnox names |
 | `verify:config` | [config](features/config.md) | reference config |
-| `verify:registry` | [registry](features/registry.md) | `from-oidc` / `from-openapi` fragments |
+| `verify:registry` | [registry](features/registry.md) | `from-oidc` / `from-openapi` write fnox leases and arkham rules |
 | `verify:http-swap` | [credential-swap](features/credential-swap.md), [grant-gate](features/grant-gate.md) | tutorial §1–6 |
 | `verify:https-swap` | [https-swap](features/https-swap.md) | tutorial §7, offline |
 | `verify:agent` | [confine-agent](features/confine-agent.md) | daemon + agent, eBPF capture |

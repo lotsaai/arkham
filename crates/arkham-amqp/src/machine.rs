@@ -1,60 +1,41 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
 use amq_protocol::auth::SASLMechanism;
-use amq_protocol::frame::parsing::{parse_channel, parse_frame_type};
-use amq_protocol::frame::{AMQPFrame, AMQPFrameType, ParserError, ProtocolVersion, WriteContext, gen_frame, parse_frame};
-use amq_protocol::protocol::constants::{FRAME_BODY, FRAME_END, FRAME_HEADER, FRAME_METHOD};
-use amq_protocol::protocol::{AMQPClass, channel, connection};
-use amq_protocol::types::ShortString;
-use amq_protocol::types::parsing::{parse_id, parse_long_long_uint, parse_long_uint, parse_short_uint};
-use fe2o3_amqp_types::definitions::{Error as AmqpError, MAJOR, MINOR, REVISION};
-use fe2o3_amqp_types::performatives::{Close, Detach, End, MaxFrameSize, Open, Transfer};
+use amq_protocol::frame::parsing::parse_frame_type;
+use amq_protocol::frame::{AMQPFrame, ParserError, ProtocolVersion, WriteContext, gen_frame, parse_frame};
+use amq_protocol::protocol::constants::{FRAME_END, FRAME_METHOD};
+use amq_protocol::protocol::metadata::NAME;
+use amq_protocol::protocol::{AMQPClass, connection};
+use amq_protocol::types::parsing::{parse_id, parse_long_uint};
+use fe2o3_amqp_types::definitions::{MAJOR, MINOR, REVISION};
 use fe2o3_amqp_types::primitives::Binary;
 use fe2o3_amqp_types::sasl::{SaslInit, SaslResponse};
 use secrecy::ExposeSecret as _;
+use serde_amqp::Error as SerdeError;
 use serde_amqp::descriptor::Descriptor;
+use serde_amqp::format_code::EncodingCodes;
 use serde_amqp::primitives::Symbol;
 use serde_amqp::serde::de::DeserializeOwned;
 use serde_amqp::serde::{Deserialize, Serialize};
 
-use arkham_transport::{
-  CredentialPair, Direction, Hit, Location, NeedleFound, Rewritten, Wire, find_new_match, needle_prefix_suffix_len, replace_bytes,
-  scan_close_hold,
-};
+use arkham_transport::{Direction, Hit, Location, Rewritten, Wire};
 
-use crate::Error;
 use crate::config::AmqpScope;
 
 /// Protocol header length. `parse_protocol_header` does not return a partial version.
 const PROTOCOL_HEADER_LEN: usize = 8;
 
-/// A credential or close frame is stored only up to this many bytes.
-/// A larger body or transfer still withholds its tail. Anything else is forwarded.
+/// A credential frame is stored only up to this many bytes. A larger frame is forwarded.
 pub(crate) const MAX_CREDENTIAL_FRAME: usize = 16_384;
-
-/// Smallest `frame-max` an AMQP 0-9-1 peer can negotiate.
-const MIN_FRAME_091: usize = 4096;
-
-/// Smallest `max-frame-size` an AMQP 1.0 peer can negotiate.
-const MIN_FRAME_10: usize = 512;
-
-/// Retained payload bytes one connection may hold.
-const CARRY_BYTES: usize = MAX_CREDENTIAL_FRAME;
-
-/// Unfinished links one connection may remember.
-const CARRY_ENTRIES: usize = 32;
 
 const TYPE_CHANNEL_AND_SIZE: usize = 7;
 
 const CLASS_AND_METHOD_IDS: usize = 4;
 
 const FRAME_HEADER_10: usize = 8;
-
-/// AMQP frame type. Not exported by `fe2o3-amqp-types`.
-const FRAME_AMQP: u8 = 0;
 
 /// SASL frame type. Not exported by `fe2o3-amqp-types`.
 const FRAME_SASL: u8 = 1;
@@ -67,22 +48,6 @@ fn start_ok_ids() -> (u16, u16) {
   })
 }
 
-fn connection_close_ids() -> (u16, u16) {
-  static IDS: OnceLock<(u16, u16)> = OnceLock::new();
-  *IDS.get_or_init(|| {
-    let method = connection::Close::default();
-    (method.get_amqp_class_id(), method.get_amqp_method_id())
-  })
-}
-
-fn channel_close_ids() -> (u16, u16) {
-  static IDS: OnceLock<(u16, u16)> = OnceLock::new();
-  *IDS.get_or_init(|| {
-    let method = channel::Close::default();
-    (method.get_amqp_class_id(), method.get_amqp_method_id())
-  })
-}
-
 fn sasl_init_code() -> Option<u64> {
   remembered(&SASL_INIT_CODE, &sample_sasl_init())
 }
@@ -91,28 +56,8 @@ fn sasl_response_code() -> Option<u64> {
   remembered(&SASL_RESPONSE_CODE, &sample_sasl_response())
 }
 
-fn detach_code() -> Option<u64> {
-  remembered(&DETACH_CODE, &sample_detach())
-}
-
-fn end_code() -> Option<u64> {
-  remembered(&END_CODE, &sample_end())
-}
-
-fn close_code() -> Option<u64> {
-  remembered(&CLOSE_CODE, &sample_close())
-}
-
-fn transfer_code() -> Option<u64> {
-  remembered(&TRANSFER_CODE, &sample_transfer())
-}
-
 static SASL_INIT_CODE: OnceLock<u64> = OnceLock::new();
 static SASL_RESPONSE_CODE: OnceLock<u64> = OnceLock::new();
-static DETACH_CODE: OnceLock<u64> = OnceLock::new();
-static END_CODE: OnceLock<u64> = OnceLock::new();
-static CLOSE_CODE: OnceLock<u64> = OnceLock::new();
-static TRANSFER_CODE: OnceLock<u64> = OnceLock::new();
 
 fn remembered<T: Serialize>(slot: &OnceLock<u64>, sample: &T) -> Option<u64> {
   if let Some(code) = slot.get() {
@@ -162,16 +107,8 @@ impl FromStr for SaslMechanism {
 
 pub(crate) struct AmqpWire {
   down: Option<Down>,
-  up: Option<CredentialPair>,
   framer: Framer,
   phase: Phase,
-  carries: HashMap<Link, Carry>,
-  /// Bytes withheld so a secret split across reads is visible before it is written.
-  tail: Vec<u8>,
-  /// Typed reason for the close, when the machine has one.
-  fault: Option<Error>,
-  /// The next AMQP frame is the guest Open and must be lowered.
-  lower_open: bool,
   closed: bool,
 }
 
@@ -186,48 +123,21 @@ struct Down {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Framer {
   V091,
-  /// AMQP 1.0. `sasl` while the SASL layer runs: a protocol header may
-  /// follow any of its frames.
-  V10 {
-    sasl: bool,
-  },
+  /// The AMQP 1.0 SASL layer: a protocol header may follow any of its frames.
+  Sasl,
 }
 
 enum Phase {
   Header(Vec<u8>),
   Head(Vec<u8>),
-  Frame { buf: Vec<u8>, total: usize, kind: Kind },
-  Forward(Fwd),
+  Frame {
+    buf: Vec<u8>,
+    total: usize,
+    kind: Kind,
+  },
+  /// Bytes of the current frame still to copy.
+  Forward(usize),
   Opaque,
-}
-
-enum Fwd {
-  Copy { left: usize },
-  Scan { left: usize },
-  Delay { left: usize, delay: Delay },
-}
-
-/// The unread tail of one body or transfer. `keep` is withheld. The frame on the wire is shorter.
-struct Delay {
-  link: Link,
-  new_left: u64,
-  emit_left: usize,
-  keep_left: usize,
-  keep: Vec<u8>,
-  /// Write `FRAME_END` once `emit_left` hits zero. 0-9-1 only.
-  end: bool,
-  ended: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Link {
-  channel: u16,
-  handle: Option<u32>,
-}
-
-struct Carry {
-  held: Vec<u8>,
-  left: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -235,10 +145,6 @@ enum Kind {
   StartOk,
   SaslInit,
   SaslResponse,
-  Open,
-  Close091,
-  CloseEndDetach(u64),
-  Scan,
 }
 
 enum InitRewrite {
@@ -249,36 +155,14 @@ enum InitRewrite {
 
 enum Classified {
   AbsoluteHead(usize),
-  Hold {
-    total: usize,
-    kind: Kind,
-  },
-  Forward {
-    total: usize,
-  },
-  Message {
-    total: usize,
-    transfer: Option<Transfer>,
-    payload_at: usize,
-  },
-}
-
-enum OpenRewrite {
-  Forward,
-  Rewritten(Vec<u8>),
-  Close,
+  Hold { total: usize, kind: Kind },
+  Forward { total: usize },
 }
 
 impl AmqpWire {
-  /// Fresh leg for one rule. `swap` is downstream only: the SASL secret is
-  /// rewritten when it is set. Upstream always redacts the real password.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`Error::SecretTooLong`] when the upstream password cannot fit in one
-  /// 0-9-1 body frame under the protocol minimum frame size.
-  pub(crate) fn new(scope: &AmqpScope, label: &str, dir: Direction, swap: bool) -> Result<Self, Error> {
-    secret_fits(scope.upstream.password.expose_secret().len())?;
+  /// Fresh leg for one rule. Only a downstream leg with `swap` set reads
+  /// frames: it swaps the SASL PLAIN secret. Every other leg relays bytes unchanged.
+  pub(crate) fn new(scope: &AmqpScope, label: &str, dir: Direction, swap: bool) -> Self {
     let down = (dir == Direction::Downstream && swap).then(|| Down {
       fake: scope.downstream.password.expose_secret().as_bytes().to_vec(),
       user: scope.upstream.user.as_bytes().to_vec(),
@@ -286,37 +170,14 @@ impl AmqpWire {
       label: label.to_string(),
       awaiting_response: false,
     });
-    let up = (dir == Direction::Upstream).then(|| CredentialPair {
-      needle: scope.upstream.password.expose_secret().as_bytes().to_vec(),
-      replacement: scope.downstream.password.expose_secret().as_bytes().to_vec(),
-      label: label.to_string(),
-    });
-    let phase = if down.is_some() || up.is_some() {
-      Phase::Header(Vec::new())
-    } else {
-      Phase::Opaque
-    };
-    Ok(Self {
+    let phase = if down.is_some() { Phase::Header(Vec::new()) } else { Phase::Opaque };
+    Self {
       down,
-      up,
       framer: Framer::V091,
       phase,
-      carries: HashMap::new(),
-      tail: Vec::new(),
-      fault: None,
-      lower_open: false,
       closed: false,
-    })
+    }
   }
-}
-
-fn secret_fits(len: usize) -> Result<(), Error> {
-  let held = len.saturating_sub(1);
-  let body = held.saturating_add(TYPE_CHANNEL_AND_SIZE.saturating_add(1));
-  if body > MIN_FRAME_091 {
-    return Err(Error::SecretTooLong { len });
-  }
-  Ok(())
 }
 
 impl Wire for AmqpWire {
@@ -333,7 +194,7 @@ impl AmqpWire {
     if chunk.is_empty() {
       return self.finish();
     }
-    if self.up.is_none() && matches!(self.phase, Phase::Opaque) {
+    if matches!(self.phase, Phase::Opaque) {
       return (Rewritten::Emit(Cow::Borrowed(chunk)), Vec::new());
     }
     let mut input = chunk;
@@ -343,9 +204,6 @@ impl AmqpWire {
       let before = input.len();
       if self.step(&mut input, &mut out, &mut hits).is_err() || input.len() == before {
         self.closed = true;
-        if let Some(err) = self.close_reason() {
-          tracing::debug!(error = %err, "amqp connection closed");
-        }
         return (Rewritten::Close, hits);
       }
     }
@@ -356,117 +214,66 @@ impl AmqpWire {
     }
   }
 
+  /// An unfinished frame at end of stream is a protocol error and closes.
   fn finish(&mut self) -> (Rewritten<'static>, Vec<Hit>) {
-    // An Open that never completed is still the guest's bytes. Emit them.
-    // Any other unfinished frame is a protocol error and closes.
-    let lower = std::mem::take(&mut self.lower_open);
-    let phase = std::mem::replace(&mut self.phase, Phase::Opaque);
-    let pending = match phase {
-      Phase::Header(buf) | Phase::Head(buf) | Phase::Frame { buf, .. } if lower => Some(buf),
-      other => {
-        self.phase = other;
-        None
-      }
-    };
-    if let Some(buf) = pending {
-      return if buf.is_empty() {
-        (Rewritten::Hold, Vec::new())
-      } else {
-        (Rewritten::Emit(Cow::Owned(buf)), Vec::new())
-      };
-    }
     let idle = match &self.phase {
       Phase::Header(buf) | Phase::Head(buf) => buf.is_empty(),
       Phase::Opaque => true,
       Phase::Frame { .. } | Phase::Forward(_) => false,
     };
-    if !idle || self.carries.values().any(|carry| !carry.held.is_empty()) {
+    if !idle {
       self.closed = true;
       return (Rewritten::Close, Vec::new());
     }
-    let flushed = std::mem::take(&mut self.tail);
-    if flushed.is_empty() {
-      (Rewritten::Hold, Vec::new())
-    } else {
-      (Rewritten::Emit(Cow::Owned(flushed)), Vec::new())
-    }
+    (Rewritten::Hold, Vec::new())
   }
 
   fn step(&mut self, input: &mut &[u8], out: &mut Vec<u8>, hits: &mut Vec<Hit>) -> Result<(), ()> {
     match std::mem::replace(&mut self.phase, Phase::Opaque) {
-      Phase::Header(buf) => self.drive_header(buf, input, out, hits),
-      Phase::Head(buf) => self.drive_head(buf, input, out, hits),
-      Phase::Frame { buf, total, kind } => self.drive_frame(buf, total, kind, input, out, hits),
-      Phase::Forward(fwd) => {
-        self.phase = self.forward_rest(fwd, input, out)?;
+      Phase::Header(buf) => {
+        self.drive_header(buf, input, out);
         Ok(())
       }
-      Phase::Opaque => self.opaque(input, out),
+      Phase::Head(buf) => self.drive_head(buf, input, out, hits),
+      Phase::Frame { buf, total, kind } => self.drive_frame(buf, total, kind, input, out, hits),
+      Phase::Forward(left) => {
+        self.phase = forward_rest(left, input, out);
+        Ok(())
+      }
+      Phase::Opaque => {
+        opaque(input, out);
+        Ok(())
+      }
     }
   }
 
-  fn opaque(&mut self, input: &mut &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
-    self.phase = Phase::Opaque;
-    self.pass(input, out)?;
-    *input = &[];
-    Ok(())
-  }
-
-  /// Read one protocol header and pick the framer. A server that opens with
-  /// a frame instead is 0-9-1. Any header the machine does not frame
-  /// forwards the rest of the stream.
-  fn drive_header(&mut self, mut buf: Vec<u8>, input: &mut &[u8], out: &mut Vec<u8>, hits: &mut Vec<Hit>) -> Result<(), ()> {
+  /// Read one protocol header and pick the framer. Any other lead byte or
+  /// header carries no credential, so the rest of the stream is forwarded.
+  fn drive_header(&mut self, mut buf: Vec<u8>, input: &mut &[u8], out: &mut Vec<u8>) {
     if buf.is_empty() && input.first().is_some_and(|lead| *lead != protocol_lead()) {
-      if self.lower_open {
-        self.refuse_open();
-        return Err(());
-      }
-      if self.down.is_some() {
-        return self.opaque(input, out);
-      }
-      self.framer = Framer::V091;
-      return self.drive_head(Vec::new(), input, out, hits);
+      opaque(input, out);
+      return;
     }
     // `parse_protocol_header` returns Incomplete on a short slice and does not yield a partial version.
     take(&mut buf, PROTOCOL_HEADER_LEN, input);
     if buf.len() < PROTOCOL_HEADER_LEN {
       self.phase = Phase::Header(buf);
-      return Ok(());
+      return;
     }
-    self.pass(&buf, out)?;
-    let Some(framer) = header_framer(self.down.is_some(), &buf) else {
-      if self.lower_open {
-        self.refuse_open();
-        return Err(());
-      }
-      self.phase = Phase::Opaque;
-      return Ok(());
-    };
-    self.framer = framer;
-    out.extend(std::mem::take(&mut self.tail));
-    if self.down.is_some() && matches!(framer, Framer::V10 { sasl: false }) {
-      self.lower_open = true;
-    } else if self.lower_open {
-      self.refuse_open();
-      return Err(());
+    out.extend_from_slice(&buf);
+    if let Some(framer) = header_framer(&buf) {
+      self.framer = framer;
+      self.phase = Phase::Head(Vec::new());
     }
-    self.phase = Phase::Head(Vec::new());
-    Ok(())
   }
 
   fn drive_head(&mut self, mut buf: Vec<u8>, input: &mut &[u8], out: &mut Vec<u8>, hits: &mut Vec<Hit>) -> Result<(), ()> {
-    if buf.is_empty() && self.framer == (Framer::V10 { sasl: true }) && input.first() == Some(&protocol_lead()) {
-      if self.down.is_some() && !self.lower_open {
-        return self.opaque(input, out);
-      }
-      return self.drive_header(Vec::new(), input, out, hits);
+    if buf.is_empty() && self.framer == Framer::Sasl && input.first() == Some(&protocol_lead()) {
+      opaque(input, out);
+      return Ok(());
     }
     loop {
-      let Ok(classified) = self.classify(&buf) else {
-        self.refuse_open();
-        return Err(());
-      };
-      match classified {
+      match self.classify(&buf)? {
         Classified::AbsoluteHead(need) => {
           if need <= buf.len() {
             return Err(());
@@ -479,15 +286,7 @@ impl AmqpWire {
         }
         Classified::Hold { total, kind } => return self.drive_frame(buf, total, kind, input, out, hits),
         Classified::Forward { total } => {
-          self.phase = self.begin_forward(&buf, total, input, out)?;
-          return Ok(());
-        }
-        Classified::Message {
-          total,
-          transfer,
-          payload_at,
-        } => {
-          self.phase = self.open_message(&buf, total, transfer, payload_at, input, out)?;
+          self.phase = begin_forward(&buf, total, input, out)?;
           return Ok(());
         }
       }
@@ -496,86 +295,15 @@ impl AmqpWire {
 
   fn classify(&self, buf: &[u8]) -> Result<Classified, ()> {
     match self.framer {
-      Framer::V091 => self.classify_091(buf),
-      Framer::V10 { .. } => self.classify_10(buf),
+      Framer::V091 => classify_091(buf),
+      Framer::Sasl => self.classify_sasl(buf),
     }
   }
 
-  fn classify_091(&self, buf: &[u8]) -> Result<Classified, ()> {
-    let Some(size) = payload_len_091(buf)? else {
-      return Ok(Classified::AbsoluteHead(TYPE_CHANNEL_AND_SIZE));
-    };
-    let total = TYPE_CHANNEL_AND_SIZE
-      .checked_add(size)
-      .and_then(|len| len.checked_add(1))
-      .ok_or(())?;
-    if buf.first() == Some(&FRAME_BODY) && self.up.is_some() {
-      return Ok(Self::ready_message(self, buf, total, TYPE_CHANNEL_AND_SIZE, size, None));
-    }
-    let method = if buf.first() == Some(&FRAME_METHOD)
-      && size >= CLASS_AND_METHOD_IDS
-      && (self.up.is_some() || (self.down.is_some() && total <= MAX_CREDENTIAL_FRAME))
-    {
-      let method_head = TYPE_CHANNEL_AND_SIZE + CLASS_AND_METHOD_IDS;
-      let Some(payload) = buf.get(TYPE_CHANNEL_AND_SIZE..) else {
-        return Ok(Classified::AbsoluteHead(method_head));
-      };
-      match method_ids(payload)? {
-        Some(pair) => Some(pair),
-        None => return Ok(Classified::AbsoluteHead(method_head)),
-      }
-    } else {
-      None
-    };
-    if let Some(pair) = method
-      && self.up.is_some()
-      && (pair == connection_close_ids() || pair == channel_close_ids())
-      && total > MAX_CREDENTIAL_FRAME
-    {
-      return Err(());
-    }
-    if total > MAX_CREDENTIAL_FRAME {
-      if self.up.is_some() && buf.first() == Some(&FRAME_HEADER) {
-        let need = TYPE_CHANNEL_AND_SIZE.saturating_add(12);
-        if buf.len() < need && need <= total {
-          return Ok(Classified::AbsoluteHead(need));
-        }
-      }
-      return Ok(Classified::Forward { total });
-    }
-    if let Some(pair) = method {
-      if pair == start_ok_ids() && self.down.is_some() {
-        return Ok(Classified::Hold {
-          total,
-          kind: Kind::StartOk,
-        });
-      }
-      if self.up.is_some() && (pair == connection_close_ids() || pair == channel_close_ids()) {
-        return Ok(Classified::Hold {
-          total,
-          kind: Kind::Close091,
-        });
-      }
-    }
-    if self.up.is_some() {
-      return Ok(Classified::Hold { total, kind: Kind::Scan });
-    }
-    Ok(Classified::Forward { total })
-  }
-
-  fn classify_10(&self, buf: &[u8]) -> Result<Classified, ()> {
+  fn classify_sasl(&self, buf: &[u8]) -> Result<Classified, ()> {
     let Some((after_size, total)) = frame_len_10(buf)? else {
       return Ok(Classified::AbsoluteHead(FRAME_HEADER_10));
     };
-    if self.lower_open {
-      return if !(FRAME_HEADER_10..=MAX_CREDENTIAL_FRAME).contains(&total) {
-        Err(())
-      } else if buf.len() < total {
-        Ok(Classified::AbsoluteHead(total))
-      } else {
-        Ok(Classified::Hold { total, kind: Kind::Open })
-      };
-    }
     let Some((&doff, after_doff)) = after_size.split_first() else {
       return Ok(Classified::AbsoluteHead(FRAME_HEADER_10));
     };
@@ -587,10 +315,7 @@ impl AmqpWire {
       return Err(());
     }
     let forward = Classified::Forward { total };
-    if self.up.is_some() && frame_type == FRAME_AMQP {
-      return self.classify_amqp(buf, total, data_offset, forward);
-    }
-    if total > MAX_CREDENTIAL_FRAME || frame_type != FRAME_SASL || self.down.is_none() || data_offset == total {
+    if total > MAX_CREDENTIAL_FRAME || frame_type != FRAME_SASL || data_offset == total {
       return Ok(forward);
     }
     if buf.len() < data_offset {
@@ -622,113 +347,6 @@ impl AmqpWire {
     Ok(Classified::Hold { total, kind })
   }
 
-  /// An AMQP frame with an upstream secret. A transfer that does not decode within
-  /// [`MAX_CREDENTIAL_FRAME`] closes. A decoded close, end, or detach larger than that
-  /// cap closes. A teardown that does not decode is forwarded.
-  fn classify_amqp(&self, buf: &[u8], total: usize, data_offset: usize, forward: Classified) -> Result<Classified, ()> {
-    if buf.len() < data_offset {
-      return Ok(Classified::AbsoluteHead(data_offset));
-    }
-    let Some(body) = buf.get(data_offset..) else {
-      return Ok(forward);
-    };
-    let budget = total.checked_sub(data_offset).ok_or(())?;
-    let code = match descriptor_code(body, budget) {
-      DescriptorRead::Code(code) => code,
-      DescriptorRead::Forward => return Ok(Self::plain_amqp(total, forward)),
-      DescriptorRead::Need => return Self::more_bytes(buf, total, data_offset, false),
-    };
-    let transfer = Some(code) == transfer_code();
-    let teardown = Some(code) == detach_code() || Some(code) == end_code() || Some(code) == close_code();
-    if !transfer && !teardown {
-      return Ok(Self::plain_amqp(total, forward));
-    }
-    let Ok(perf) = consume_value(body, PERFORMATIVE_NESTING) else {
-      return Self::more_bytes(buf, total, data_offset, transfer);
-    };
-    if transfer {
-      let Some(encoded) = body.get(..perf) else {
-        return Err(());
-      };
-      let decoded = match serde_amqp::from_slice::<Transfer>(encoded) {
-        Ok(decoded) => decoded,
-        Err(_decode) => {
-          return if total > MAX_CREDENTIAL_FRAME {
-            Err(())
-          } else {
-            Ok(Self::plain_amqp(total, forward))
-          };
-        }
-      };
-      let payload_at = data_offset.saturating_add(perf);
-      let payload_len = total.checked_sub(payload_at).ok_or(())?;
-      return Ok(Self::ready_message(self, buf, total, payload_at, payload_len, Some(decoded)));
-    }
-    if total <= MAX_CREDENTIAL_FRAME && buf.len() < total {
-      return Ok(Classified::AbsoluteHead(total));
-    }
-    if total <= MAX_CREDENTIAL_FRAME {
-      return Ok(Classified::Hold {
-        total,
-        kind: Kind::CloseEndDetach(code),
-      });
-    }
-    Err(())
-  }
-
-  fn plain_amqp(total: usize, forward: Classified) -> Classified {
-    if total > MAX_CREDENTIAL_FRAME {
-      forward
-    } else {
-      Classified::Hold { total, kind: Kind::Scan }
-    }
-  }
-
-  fn more_bytes(buf: &[u8], total: usize, data_offset: usize, close_at_cap: bool) -> Result<Classified, ()> {
-    let need = buf.len().checked_add(1).ok_or(())?;
-    let cap = data_offset.saturating_add(MAX_CREDENTIAL_FRAME);
-    let forward = Classified::Forward { total };
-    if need > cap || need > total {
-      if close_at_cap && (need > cap || total > MAX_CREDENTIAL_FRAME) {
-        return Err(());
-      }
-      return Ok(Self::plain_amqp(total, forward));
-    }
-    Ok(Classified::AbsoluteHead(need))
-  }
-
-  fn ready_message(
-    machine: &Self,
-    buf: &[u8],
-    total: usize,
-    payload_at: usize,
-    payload_len: usize,
-    transfer: Option<Transfer>,
-  ) -> Classified {
-    let head = machine.needle_room().min(payload_len);
-    let need = if total <= MAX_CREDENTIAL_FRAME {
-      total
-    } else {
-      payload_at.saturating_add(head)
-    };
-    if buf.len() < need {
-      Classified::AbsoluteHead(need)
-    } else {
-      Classified::Message {
-        total,
-        transfer,
-        payload_at,
-      }
-    }
-  }
-
-  fn needle_room(&self) -> usize {
-    if let Some(pair) = &self.up {
-      return pair.needle.len().saturating_sub(1);
-    }
-    self.down.as_ref().map_or(0, |down| down.real.len().saturating_sub(1))
-  }
-
   fn drive_frame(
     &mut self,
     mut buf: Vec<u8>,
@@ -738,10 +356,6 @@ impl AmqpWire {
     out: &mut Vec<u8>,
     hits: &mut Vec<Hit>,
   ) -> Result<(), ()> {
-    if total > MAX_CREDENTIAL_FRAME {
-      self.phase = self.begin_forward(&buf, total, input, out)?;
-      return Ok(());
-    }
     take(&mut buf, total, input);
     if buf.len() < total {
       self.phase = Phase::Frame { buf, total, kind };
@@ -754,53 +368,18 @@ impl AmqpWire {
       Kind::StartOk => {
         let rewritten = self.start_ok(&buf, hits)?;
         out.extend_from_slice(rewritten.as_deref().unwrap_or(&buf));
-        self.phase = Phase::Opaque;
       }
-      Kind::SaslInit => {
-        let outcome = self.sasl_init(&buf, hits)?;
-        let await_response = matches!(outcome, InitRewrite::AwaitResponse);
-        let frame = match outcome {
-          InitRewrite::Rewritten(frame) => frame,
-          InitRewrite::Unchanged | InitRewrite::AwaitResponse => buf,
-        };
-        out.extend_from_slice(&frame);
-        if await_response {
+      Kind::SaslInit => match self.sasl_init(&buf, hits)? {
+        InitRewrite::Rewritten(frame) => out.extend_from_slice(&frame),
+        InitRewrite::Unchanged => out.extend_from_slice(&buf),
+        InitRewrite::AwaitResponse => {
+          out.extend_from_slice(&buf);
           self.phase = Phase::Head(Vec::new());
-        } else {
-          self.lower_open = true;
-          self.phase = Phase::Header(Vec::new());
         }
-      }
+      },
       Kind::SaslResponse => {
         let rewritten = self.sasl_response(&buf, hits)?;
         out.extend_from_slice(rewritten.as_deref().unwrap_or(&buf));
-        self.lower_open = true;
-        self.phase = Phase::Header(Vec::new());
-      }
-      Kind::Open => {
-        match self.rewrite_open(&buf) {
-          OpenRewrite::Rewritten(frame) => out.extend_from_slice(&frame),
-          OpenRewrite::Forward => out.extend_from_slice(&buf),
-          OpenRewrite::Close => return Err(()),
-        }
-        self.lower_open = false;
-        self.phase = Phase::Opaque;
-      }
-      Kind::Close091 => {
-        self.forget_091(&buf);
-        let redacted = self.close_091(&buf, hits)?;
-        self.copy_scanned(redacted.as_deref().unwrap_or(&buf), out)?;
-        self.phase = Phase::Head(Vec::new());
-      }
-      Kind::CloseEndDetach(code) => {
-        self.forget_10(&buf, code);
-        let redacted = self.error_10(&buf, code, hits)?;
-        self.copy_scanned(redacted.as_deref().unwrap_or(&buf), out)?;
-        self.phase = Phase::Head(Vec::new());
-      }
-      Kind::Scan => {
-        self.on_scanned(&buf, out)?;
-        self.phase = Phase::Head(Vec::new());
       }
     }
     Ok(())
@@ -851,7 +430,7 @@ impl AmqpWire {
       label: down.label.clone(),
       location: Location::Body,
     });
-    Ok(InitRewrite::Rewritten(encode_10(buf, &init, &[])?))
+    Ok(InitRewrite::Rewritten(encode_10(buf, &init)?))
   }
 
   fn sasl_response(&self, buf: &[u8], hits: &mut Vec<Hit>) -> Result<Option<Vec<u8>>, ()> {
@@ -867,603 +446,56 @@ impl AmqpWire {
       label: down.label.clone(),
       location: Location::Body,
     });
-    Ok(Some(encode_10(buf, &response, &[])?))
-  }
-
-  fn close_091(&self, buf: &[u8], hits: &mut Vec<Hit>) -> Result<Option<Vec<u8>>, ()> {
-    let Some(pair) = self.up.as_ref().filter(|pair| find_new_match(buf, &pair.needle, 0)) else {
-      return Ok(None);
-    };
-    let frame = match parse_whole(buf)? {
-      AMQPFrame::Method(id, AMQPClass::Connection(connection::AMQPMethod::Close(mut close))) => {
-        close.reply_text = redact_short(&close.reply_text, pair)?;
-        AMQPFrame::Method(id, AMQPClass::Connection(connection::AMQPMethod::Close(close)))
-      }
-      AMQPFrame::Method(id, AMQPClass::Channel(channel::AMQPMethod::Close(mut close))) => {
-        close.reply_text = redact_short(&close.reply_text, pair)?;
-        AMQPFrame::Method(id, AMQPClass::Channel(channel::AMQPMethod::Close(close)))
-      }
-      _ => return Err(()),
-    };
-    hits.push(Hit {
-      label: pair.label.clone(),
-      location: Location::Body,
-    });
-    Ok(Some(encode_091(&frame)?))
-  }
-
-  fn error_10(&self, buf: &[u8], code: u64, hits: &mut Vec<Hit>) -> Result<Option<Vec<u8>>, ()> {
-    let Some(pair) = self.up.as_ref().filter(|pair| find_new_match(buf, &pair.needle, 0)) else {
-      return Ok(None);
-    };
-    let frame = if Some(code) == close_code() {
-      let mut close: Close = decode_10(buf)?;
-      redact_error(close.error.as_mut(), pair).then(|| encode_10(buf, &close, &[]))
-    } else if Some(code) == end_code() {
-      let mut end: End = decode_10(buf)?;
-      redact_error(end.error.as_mut(), pair).then(|| encode_10(buf, &end, &[]))
-    } else if Some(code) == detach_code() {
-      let mut detach: Detach = decode_10(buf)?;
-      redact_error(detach.error.as_mut(), pair).then(|| encode_10(buf, &detach, &[]))
-    } else {
-      None
-    };
-    let Some(frame) = frame.transpose()? else {
-      return Ok(None);
-    };
-    hits.push(Hit {
-      label: pair.label.clone(),
-      location: Location::Body,
-    });
-    Ok(Some(frame))
-  }
-
-  fn pass(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
-    let Some(pair) = self.up.as_ref().filter(|pair| !pair.needle.is_empty()) else {
-      out.extend_from_slice(data);
-      return Ok(());
-    };
-    scan_close_hold(&mut self.tail, data, out, std::slice::from_ref(pair)).map_err(|NeedleFound| ())
-  }
-
-  fn suffix(&self, data: &[u8]) -> usize {
-    let Some(pair) = self.up.as_ref() else {
-      return 0;
-    };
-    let bound = pair.needle.len().saturating_sub(1);
-    needle_prefix_suffix_len(data, std::slice::from_ref(pair), bound)
-  }
-
-  fn has_needle(&self, data: &[u8]) -> bool {
-    self
-      .up
-      .as_ref()
-      .is_some_and(|pair| !pair.needle.is_empty() && memchr::memmem::find(data, &pair.needle).is_some())
-  }
-
-  fn crosses(&self, keep: &[u8]) -> bool {
-    if self.has_needle(keep) {
-      return true;
-    }
-    let mut boundary = self.tail.clone();
-    boundary.extend_from_slice(keep);
-    self.has_needle(&boundary)
-  }
-
-  fn copy_scanned(&self, frame: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
-    if self.has_needle(frame) {
-      return Err(());
-    }
-    out.extend_from_slice(frame);
-    Ok(())
-  }
-
-  fn take_link(&mut self, link: Link) -> Carry {
-    self.carries.remove(&link).unwrap_or(Carry {
-      held: Vec::new(),
-      left: None,
-    })
-  }
-
-  fn store(&mut self, link: Link, new_left: u64, kept: Vec<u8>) -> Result<(), ()> {
-    if new_left == 0 && kept.is_empty() {
-      self.carries.remove(&link);
-      return Ok(());
-    }
-    let old = self.carries.get(&link).map_or(0, carry_weight);
-    let bytes = self
-      .carries
-      .values()
-      .map(carry_weight)
-      .sum::<usize>()
-      .saturating_sub(old)
-      .saturating_add(kept.len());
-    let entries = self.carries.len() + usize::from(!self.carries.contains_key(&link));
-    if bytes > CARRY_BYTES || entries > CARRY_ENTRIES {
-      self.fault = Some(Error::CarryBudget { bytes, entries });
-      return Err(());
-    }
-    self.carries.insert(
-      link,
-      Carry {
-        held: kept,
-        left: (new_left > 0).then_some(new_left),
-      },
-    );
-    Ok(())
-  }
-
-  /// The typed close, when the budget or another named failure produced one.
-  fn close_reason(&self) -> Option<&Error> {
-    self.fault.as_ref()
-  }
-
-  /// Record [`Error::OpenUnlowered`] when this leg still has to lower the Open.
-  fn refuse_open(&mut self) {
-    if self.lower_open && self.fault.is_none() {
-      self.fault = Some(Error::OpenUnlowered);
-    }
-  }
-
-  /// Lower `max-frame-size` by the withheld prefix. A value that would fall
-  /// below the protocol minimum closes. Any other failure to lower closes too.
-  fn rewrite_open(&mut self, frame: &[u8]) -> OpenRewrite {
-    if let Ok(done) = self.lower_frame(frame) {
-      return done;
-    }
-    self.refuse_open();
-    OpenRewrite::Close
-  }
-
-  fn lower_frame(&mut self, frame: &[u8]) -> Result<OpenRewrite, ()> {
-    if frame.get(5) != Some(&FRAME_AMQP) {
-      return Err(());
-    }
-    let at = data_offset(frame)?;
-    if at < FRAME_HEADER_10 || at > frame.len() {
-      return Err(());
-    }
-    let body = frame.get(at..).ok_or(())?;
-    let perf = consume_value(body, PERFORMATIVE_NESTING)?;
-    let mut open: Open = serde_amqp::from_slice(body.get(..perf).ok_or(())?).map_err(|_decode| ())?;
-    let room = self.needle_room();
-    if room == 0 {
-      return Ok(OpenRewrite::Forward);
-    }
-    let offered = u32::try_from(usize::from(open.max_frame_size)).map_err(|_wide| ())?;
-    let lowered = u32::try_from(room).ok().and_then(|room_u32| {
-      offered
-        .checked_sub(room_u32)
-        .filter(|value| u32::try_from(MIN_FRAME_10).is_ok_and(|min| *value >= min))
-    });
-    let Some(lowered) = lowered else {
-      self.fault = Some(Error::FrameMax { offered, room });
-      return Err(());
-    };
-    open.max_frame_size = MaxFrameSize(lowered);
-    Ok(OpenRewrite::Rewritten(encode_10(frame, &open, body.get(perf..).unwrap_or(&[]))?))
-  }
-
-  fn forget_091(&mut self, buf: &[u8]) {
-    let Ok(channel) = channel_091(buf) else {
-      return;
-    };
-    let Ok(payload) = frame_payload(Framer::V091, buf) else {
-      return;
-    };
-    let Ok(Some(pair)) = method_ids(payload) else {
-      return;
-    };
-    if pair == connection_close_ids() {
-      self.carries.clear();
-    } else if pair == channel_close_ids() {
-      let link = Link { channel, handle: None };
-      self.carries.remove(&link);
-    }
-  }
-
-  fn forget_10(&mut self, buf: &[u8], code: u64) {
-    if Some(code) == close_code() {
-      self.carries.clear();
-      return;
-    }
-    let Ok(channel) = channel_10(buf) else {
-      self.carries.clear();
-      return;
-    };
-    if Some(code) == end_code() {
-      self.carries.retain(|link, _| link.channel != channel);
-      return;
-    }
-    if Some(code) != detach_code() {
-      return;
-    }
-    let Some(handle) = detach_handle(buf) else {
-      self.carries.retain(|link, _| link.channel != channel);
-      return;
-    };
-    let link = Link {
-      channel,
-      handle: Some(handle),
-    };
-    self.carries.remove(&link);
-  }
-
-  fn on_scanned(&mut self, frame: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
-    if self.up.is_none() {
-      out.extend_from_slice(frame);
-      return Ok(());
-    }
-    if matches!(self.framer, Framer::V091) && matches!(parse_frame_type(frame), Ok((_, AMQPFrameType::Header))) {
-      let payload = frame_payload(self.framer, frame)?;
-      self.arm_size(channel_091(frame)?, content_body_size(payload)?)?;
-    }
-    self.pass(frame, out)?;
-    out.extend(std::mem::take(&mut self.tail));
-    Ok(())
-  }
-
-  fn arm_size(&mut self, channel: u16, body_size: u64) -> Result<(), ()> {
-    let link = Link { channel, handle: None };
-    if let Some(carry) = self.carries.get(&link)
-      && (carry.left.is_some_and(|left| left > 0) || !carry.held.is_empty())
-    {
-      return Err(());
-    }
-    self.store(link, body_size, Vec::new())
-  }
-
-  fn open_message(
-    &mut self,
-    buf: &[u8],
-    total: usize,
-    transfer: Option<Transfer>,
-    payload_at: usize,
-    input: &mut &[u8],
-    out: &mut Vec<u8>,
-  ) -> Result<Phase, ()> {
-    let mut opened = opened_message(buf, total, transfer, payload_at)?;
-    if opened.aborted {
-      self.carries.remove(&opened.link);
-      return self.begin_forward(buf, total, input, out);
-    }
-    let Carry { held, left } = self.take_link(opened.link);
-    let payload_u = u64::try_from(opened.payload_len).map_err(|_wide| ())?;
-    (opened.continues, opened.left) = match left {
-      Some(left) if payload_u > left => return Err(()),
-      Some(left) => (left > payload_u, left.saturating_sub(payload_u)),
-      None => (opened.more_flag, 0),
-    };
-    self.relay(buf, total, &mut opened, held, input, out)
-  }
-
-  /// Bytes to write now, and the suffix that stays on the link.
-  fn release(&self, opened: &Opened, held: &[u8], payload: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ()> {
-    let mut joined = Vec::with_capacity(held.len().saturating_add(payload.len()));
-    joined.extend_from_slice(held);
-    joined.extend_from_slice(payload);
-    if self.has_needle(&joined) {
-      return Err(());
-    }
-    let retain = if opened.continues { self.suffix(&joined) } else { 0 };
-    let keep = joined.split_off(joined.len().saturating_sub(retain));
-    Ok((joined, keep))
-  }
-
-  /// One release decision for a body and a transfer. The emitted bytes go out
-  /// in the same 1.0 transfer, or as their own 0-9-1 body frame.
-  fn relay(
-    &mut self,
-    buf: &[u8],
-    total: usize,
-    opened: &mut Opened,
-    held: Vec<u8>,
-    input: &mut &[u8],
-    out: &mut Vec<u8>,
-  ) -> Result<Phase, ()> {
-    if self.has_needle(buf) {
-      return Err(());
-    }
-    let new_left = opened.left;
-    let k = if buf.len() < total {
-      let watch = self.needle_room().min(opened.payload_len);
-      let end = opened.payload_at.saturating_add(watch);
-      let prefix = buf.get(opened.payload_at..end).ok_or(())?;
-      let mut joined = Vec::with_capacity(held.len().saturating_add(prefix.len()));
-      joined.extend_from_slice(&held);
-      joined.extend_from_slice(prefix);
-      if self.has_needle(&joined) {
-        return Err(());
-      }
-      if opened.continues { watch } else { 0 }
-    } else {
-      let end = opened.payload_at.saturating_add(opened.payload_len);
-      let payload = buf.get(opened.payload_at..end).ok_or(())?;
-      let held_empty = held.is_empty();
-      let (emit, keep) = self.release(opened, &held, payload)?;
-      if opened.transfer.is_some() {
-        if held_empty && keep.is_empty() {
-          self.store(opened.link, new_left, Vec::new())?;
-          return self.begin_forward(buf, total, input, out);
-        }
-        write_transfer(buf, opened, &emit, out)?;
-        self.store(opened.link, new_left, keep)?;
-        return Ok(Phase::Head(Vec::new()));
-      }
-      if opened.continues && emit.len() <= held.len() {
-        Self::write_held(opened, &emit, out)?;
-        self.store(opened.link, new_left, keep)?;
-        return Ok(Phase::Head(Vec::new()));
-      }
-      if opened.continues { keep.len() } else { 0 }
-    };
-    if opened.transfer.is_some() {
-      opened.lead = held;
-      return self.withhold(buf, total, opened, (k, new_left), input, out);
-    }
-    Self::write_held(opened, &held, out)?;
-    if k == 0 {
-      self.store(opened.link, new_left, Vec::new())?;
-      self.begin_forward(buf, total, input, out)
-    } else {
-      self.withhold(buf, total, opened, (k, new_left), input, out)
-    }
-  }
-
-  fn write_held(opened: &Opened, held: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
-    if held.is_empty() {
-      return Ok(());
-    }
-    let frame = encode_091(&AMQPFrame::Body(opened.link.channel, held.to_vec()))?;
-    out.extend_from_slice(&frame);
-    Ok(())
-  }
-
-  fn withhold(
-    &mut self,
-    buf: &[u8],
-    total: usize,
-    opened: &Opened,
-    keep: (usize, u64),
-    input: &mut &[u8],
-    out: &mut Vec<u8>,
-  ) -> Result<Phase, ()> {
-    let (k, new_left) = keep;
-    let send = opened.payload_len.saturating_sub(k);
-    let have = buf.len().saturating_sub(opened.payload_at).min(opened.payload_len);
-    let Some(payload) = buf.get(opened.payload_at..opened.payload_at.saturating_add(have)) else {
-      return Err(());
-    };
-    if self.has_needle(payload) {
-      return Err(());
-    }
-    let send_now = have.min(send);
-    let Some((emit_now, keep_now)) = payload.split_at_checked(send_now) else {
-      return Err(());
-    };
-    if send > 0 || opened.transfer.is_some() {
-      write_prefix(buf, opened, total, k, out)?;
-      self.pass(&opened.lead, out)?;
-      self.pass(emit_now, out)?;
-    }
-    let mut delay = Delay {
-      link: opened.link,
-      new_left,
-      emit_left: send.saturating_sub(send_now),
-      keep_left: k.saturating_sub(keep_now.len()),
-      keep: keep_now.to_vec(),
-      end: opened.transfer.is_none() && send > 0,
-      ended: false,
-    };
-    if delay.emit_left == 0 && delay.keep_left == 0 {
-      self.seal(&mut delay, out)?;
-    }
-    if buf.len() == total {
-      if delay.emit_left != 0 || delay.keep_left != 0 || (delay.end && !delay.ended) {
-        return Err(());
-      }
-      self.store(delay.link, delay.new_left, delay.keep)?;
-      return Ok(Phase::Head(Vec::new()));
-    }
-    let left = total.checked_sub(buf.len()).ok_or(())?;
-    self.forward_rest(Fwd::Delay { left, delay }, input, out)
-  }
-
-  fn seal(&mut self, delay: &mut Delay, out: &mut Vec<u8>) -> Result<(), ()> {
-    if self.crosses(&delay.keep) {
-      return Err(());
-    }
-    out.extend(std::mem::take(&mut self.tail));
-    if delay.end {
-      out.push(FRAME_END);
-    }
-    delay.ended = true;
-    Ok(())
-  }
-
-  fn begin_forward(&mut self, buf: &[u8], total: usize, input: &mut &[u8], out: &mut Vec<u8>) -> Result<Phase, ()> {
-    let left = total.checked_sub(buf.len()).ok_or(())?;
-    if self.up.is_none() {
-      out.extend_from_slice(buf);
-      return self.forward_rest(Fwd::Copy { left }, input, out);
-    }
-    if matches!(self.framer, Framer::V091)
-      && buf.first() == Some(&FRAME_HEADER)
-      && let Some(payload) = buf.get(TYPE_CHANNEL_AND_SIZE..).filter(|payload| payload.len() >= 12)
-    {
-      self.arm_size(channel_091(buf)?, content_body_size(payload)?)?;
-    }
-    self.pass(buf, out)?;
-    self.forward_rest(Fwd::Scan { left }, input, out)
-  }
-
-  fn forward_rest(&mut self, mut fwd: Fwd, input: &mut &[u8], out: &mut Vec<u8>) -> Result<Phase, ()> {
-    while fwd.left() > 0 && !input.is_empty() {
-      let n = fwd.left().min(input.len());
-      let Some(chunk) = input.get(..n) else {
-        return Err(());
-      };
-      let chunk = chunk.to_vec();
-      *input = input.get(n..).ok_or(())?;
-      fwd.reduce(n);
-      self.drive_fwd(&mut fwd, &chunk, out)?;
-    }
-    if fwd.left() == 0 {
-      self.finish_fwd(fwd, out)?;
-      Ok(Phase::Head(Vec::new()))
-    } else {
-      Ok(Phase::Forward(fwd))
-    }
-  }
-
-  fn drive_fwd(&mut self, fwd: &mut Fwd, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
-    match fwd {
-      Fwd::Copy { .. } => {
-        out.extend_from_slice(chunk);
-        Ok(())
-      }
-      Fwd::Scan { .. } => self.pass(chunk, out),
-      Fwd::Delay { delay, .. } => self.drive_delay(delay, chunk, out),
-    }
-  }
-
-  fn drive_delay(&mut self, delay: &mut Delay, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
-    let mut rest = chunk;
-    if delay.emit_left > 0 {
-      let n = rest.len().min(delay.emit_left);
-      let Some(bytes) = rest.get(..n) else {
-        return Err(());
-      };
-      self.pass(bytes, out)?;
-      delay.emit_left = delay.emit_left.saturating_sub(n);
-      rest = rest.get(n..).unwrap_or(&[]);
-    }
-    if delay.keep_left > 0 && !rest.is_empty() {
-      let n = rest.len().min(delay.keep_left);
-      let Some(bytes) = rest.get(..n) else {
-        return Err(());
-      };
-      delay.keep.extend_from_slice(bytes);
-      delay.keep_left = delay.keep_left.saturating_sub(n);
-      rest = rest.get(n..).unwrap_or(&[]);
-    }
-    if delay.emit_left == 0 && delay.keep_left == 0 && !delay.ended {
-      self.seal(delay, out)?;
-    }
-    if rest.is_empty() {
-      return Ok(());
-    }
-    if delay.ended && delay.end && rest == [FRAME_END] {
-      return Ok(());
-    }
-    Err(())
-  }
-
-  fn finish_fwd(&mut self, fwd: Fwd, out: &mut Vec<u8>) -> Result<(), ()> {
-    match fwd {
-      Fwd::Copy { left } => (left == 0).then_some(()).ok_or(()),
-      Fwd::Scan { left } => {
-        if left != 0 {
-          return Err(());
-        }
-        out.extend(std::mem::take(&mut self.tail));
-        Ok(())
-      }
-      Fwd::Delay { left, delay } => {
-        if left != 0 || delay.emit_left != 0 || delay.keep_left != 0 || (delay.end && !delay.ended) {
-          return Err(());
-        }
-        self.store(delay.link, delay.new_left, delay.keep)
-      }
-    }
+    Ok(Some(encode_10(buf, &response)?))
   }
 }
 
-impl Fwd {
-  fn left(&self) -> usize {
-    match self {
-      Fwd::Copy { left } | Fwd::Scan { left } | Fwd::Delay { left, .. } => *left,
-    }
-  }
-
-  fn reduce(&mut self, n: usize) {
-    let left = match self {
-      Fwd::Copy { left } | Fwd::Scan { left } | Fwd::Delay { left, .. } => left,
-    };
-    *left = left.saturating_sub(n);
-  }
+fn opaque(input: &mut &[u8], out: &mut Vec<u8>) {
+  out.extend_from_slice(input);
+  *input = &[];
 }
 
-fn opened_message(buf: &[u8], total: usize, transfer: Option<Transfer>, payload_at: usize) -> Result<Opened, ()> {
-  let (channel, handle, tail, more_flag, aborted) = match &transfer {
-    Some(transfer) => (channel_10(buf)?, Some(transfer.handle.0), 0, transfer.more, transfer.aborted),
-    None => (channel_091(buf)?, None, 1, false, false),
+fn classify_091(buf: &[u8]) -> Result<Classified, ()> {
+  let Some(size) = payload_len_091(buf)? else {
+    return Ok(Classified::AbsoluteHead(TYPE_CHANNEL_AND_SIZE));
   };
-  Ok(Opened {
-    link: Link { channel, handle },
-    payload_at,
-    payload_len: total.checked_sub(payload_at.saturating_add(tail)).ok_or(())?,
-    more_flag,
-    aborted,
-    transfer,
-    lead: Vec::new(),
-    continues: false,
-    left: 0,
+  let total = TYPE_CHANNEL_AND_SIZE
+    .checked_add(size)
+    .and_then(|len| len.checked_add(1))
+    .ok_or(())?;
+  if buf.first() != Some(&FRAME_METHOD) || size < CLASS_AND_METHOD_IDS || total > MAX_CREDENTIAL_FRAME {
+    return Ok(Classified::Forward { total });
+  }
+  let method_head = TYPE_CHANNEL_AND_SIZE + CLASS_AND_METHOD_IDS;
+  let Some(payload) = buf.get(TYPE_CHANNEL_AND_SIZE..) else {
+    return Ok(Classified::AbsoluteHead(method_head));
+  };
+  Ok(match method_ids(payload)? {
+    Some(pair) if pair == start_ok_ids() => Classified::Hold {
+      total,
+      kind: Kind::StartOk,
+    },
+    Some(_) => Classified::Forward { total },
+    None => Classified::AbsoluteHead(method_head),
   })
 }
 
-struct Opened {
-  link: Link,
-  payload_at: usize,
-  payload_len: usize,
-  more_flag: bool,
-  aborted: bool,
-  transfer: Option<Transfer>,
-  /// Bytes spliced in front of this transfer's payload. Empty for 0-9-1.
-  lead: Vec<u8>,
-  /// The body or transfer still has bytes after this frame.
-  continues: bool,
-  /// Bytes still expected on this link after this frame.
-  left: u64,
+fn begin_forward(buf: &[u8], total: usize, input: &mut &[u8], out: &mut Vec<u8>) -> Result<Phase, ()> {
+  let left = total.checked_sub(buf.len()).ok_or(())?;
+  out.extend_from_slice(buf);
+  Ok(forward_rest(left, input, out))
 }
 
-fn carry_weight(carry: &Carry) -> usize {
-  carry.held.len()
-}
-
-fn write_transfer(buf: &[u8], opened: &Opened, payload: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
-  let size = opened.payload_at.checked_add(payload.len()).ok_or(())?;
-  let mut head = buf.get(..opened.payload_at).ok_or(())?.to_vec();
-  let bytes = u32::try_from(size).map_err(|_wide| ())?;
-  head.get_mut(..4).ok_or(())?.copy_from_slice(&bytes.to_be_bytes());
-  out.extend_from_slice(&head);
-  out.extend_from_slice(payload);
-  Ok(())
-}
-
-fn write_prefix(buf: &[u8], opened: &Opened, total: usize, k: usize, out: &mut Vec<u8>) -> Result<(), ()> {
-  if opened.transfer.is_none() {
-    let send = opened.payload_len.saturating_sub(k);
-    let mut head = buf.get(..TYPE_CHANNEL_AND_SIZE).ok_or(())?.to_vec();
-    let size = u32::try_from(send).map_err(|_wide| ())?;
-    head.get_mut(3..7).ok_or(())?.copy_from_slice(&size.to_be_bytes());
-    out.extend_from_slice(&head);
-    return Ok(());
+fn forward_rest(left: usize, input: &mut &[u8], out: &mut Vec<u8>) -> Phase {
+  let n = left.min(input.len());
+  if let Some((head, rest)) = input.split_at_checked(n) {
+    out.extend_from_slice(head);
+    *input = rest;
   }
-  let mut head = buf.get(..opened.payload_at).ok_or(())?.to_vec();
-  let size = total.checked_sub(k).and_then(|len| len.checked_add(opened.lead.len())).ok_or(())?;
-  let size = u32::try_from(size).map_err(|_wide| ())?;
-  head.get_mut(..4).ok_or(())?.copy_from_slice(&size.to_be_bytes());
-  out.extend_from_slice(&head);
-  Ok(())
-}
-
-fn detach_handle(buf: &[u8]) -> Option<u32> {
-  let offset = data_offset(buf).ok()?;
-  let body = buf.get(offset..)?;
-  let perf = consume_value(body, PERFORMATIVE_NESTING).ok()?;
-  let encoded = body.get(..perf)?;
-  serde_amqp::from_slice::<Detach>(encoded).ok().map(|detach| detach.handle.0)
+  match left.saturating_sub(n) {
+    0 => Phase::Head(Vec::new()),
+    left => Phase::Forward(left),
+  }
 }
 
 enum DescriptorRead {
@@ -1473,13 +505,13 @@ enum DescriptorRead {
 }
 
 fn protocol_lead() -> u8 {
-  amq_protocol::protocol::metadata::NAME.as_bytes().first().copied().unwrap_or(0)
+  NAME.as_bytes().first().copied().unwrap_or(0)
 }
 
 /// SASL header. `parse_protocol_header` accepts only protocol id 0, so id 3 never parses.
 fn sasl_header() -> [u8; PROTOCOL_HEADER_LEN] {
   let mut bytes = [0u8; PROTOCOL_HEADER_LEN];
-  for (slot, byte) in bytes.iter_mut().zip(amq_protocol::protocol::metadata::NAME.as_bytes()) {
+  for (slot, byte) in bytes.iter_mut().zip(NAME.as_bytes()) {
     *slot = *byte;
   }
   if let Some(id) = bytes.get_mut(4) {
@@ -1497,27 +529,14 @@ fn sasl_header() -> [u8; PROTOCOL_HEADER_LEN] {
   bytes
 }
 
-/// Class id, weight, then body size. Property flags follow those 12 bytes.
-fn content_body_size(payload: &[u8]) -> Result<u64, ()> {
-  let (rest, _) = parse_id(payload).map_err(|_parse| ())?;
-  let (rest, _) = parse_short_uint(rest).map_err(|_parse| ())?;
-  let (_, body_size) = parse_long_long_uint(rest).map_err(|_parse| ())?;
-  Ok(body_size)
-}
-
-fn header_framer(downstream: bool, buf: &[u8]) -> Option<Framer> {
-  if let Ok((rest, AMQPFrame::ProtocolHeader(version))) = parse_frame(buf) {
-    if rest.is_empty() && downstream && version == ProtocolVersion::amqp_0_9_1() {
-      return Some(Framer::V091);
-    }
-    if rest.is_empty() && version.major == MAJOR && version.minor == MINOR && version.revision == REVISION {
-      return Some(Framer::V10 { sasl: false });
-    }
+fn header_framer(buf: &[u8]) -> Option<Framer> {
+  if let Ok((rest, AMQPFrame::ProtocolHeader(version))) = parse_frame(buf)
+    && rest.is_empty()
+    && version == ProtocolVersion::amqp_0_9_1()
+  {
+    return Some(Framer::V091);
   }
-  if buf == sasl_header().as_slice() {
-    return Some(Framer::V10 { sasl: true });
-  }
-  None
+  (buf == sasl_header().as_slice()).then_some(Framer::Sasl)
 }
 
 fn payload_len_091(buf: &[u8]) -> Result<Option<usize>, ()> {
@@ -1598,8 +617,6 @@ enum DescriptorWidth {
 }
 
 fn descriptor_width(body: &[u8], budget: usize) -> DescriptorWidth {
-  use serde_amqp::format_code::EncodingCodes;
-
   let Some(&marker) = body.first() else {
     return if budget > 0 {
       DescriptorWidth::Need
@@ -1687,14 +704,6 @@ fn symbolic_code(name: &str) -> Option<u64> {
     sasl_init_code()
   } else if type_accepts_name(name, &sample_sasl_response()) {
     sasl_response_code()
-  } else if type_accepts_name(name, &sample_detach()) {
-    detach_code()
-  } else if type_accepts_name(name, &sample_end()) {
-    end_code()
-  } else if type_accepts_name(name, &sample_close()) {
-    close_code()
-  } else if type_accepts_name(name, &sample_transfer()) {
-    transfer_code()
   } else {
     None
   }
@@ -1702,48 +711,14 @@ fn symbolic_code(name: &str) -> Option<u64> {
 
 fn sample_sasl_init() -> SaslInit {
   SaslInit {
-    mechanism: fe2o3_amqp_types::primitives::Symbol::default(),
+    mechanism: Symbol::default(),
     initial_response: None,
     hostname: None,
   }
 }
 
 fn sample_sasl_response() -> SaslResponse {
-  SaslResponse {
-    response: fe2o3_amqp_types::primitives::Binary::new(),
-  }
-}
-
-fn sample_detach() -> Detach {
-  Detach {
-    handle: fe2o3_amqp_types::definitions::Handle::default(),
-    closed: false,
-    error: None,
-  }
-}
-
-fn sample_end() -> End {
-  End { error: None }
-}
-
-fn sample_close() -> Close {
-  Close { error: None }
-}
-
-fn sample_transfer() -> Transfer {
-  Transfer {
-    handle: fe2o3_amqp_types::definitions::Handle::default(),
-    delivery_id: None,
-    delivery_tag: None,
-    message_format: None,
-    settled: None,
-    more: false,
-    rcv_settle_mode: None,
-    state: None,
-    resume: false,
-    aborted: false,
-    batchable: false,
-  }
+  SaslResponse { response: Binary::new() }
 }
 
 fn type_accepts_name<T>(name: &str, sample: &T) -> bool
@@ -1772,8 +747,8 @@ where
   serde_amqp::from_slice::<T>(&renamed).is_ok()
 }
 
-fn descriptor_is_short(err: &serde_amqp::Error) -> bool {
-  matches!(err, serde_amqp::Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof)
+fn descriptor_is_short(err: &SerdeError) -> bool {
+  matches!(err, SerdeError::Io(io) if io.kind() == ErrorKind::UnexpectedEof)
 }
 
 fn take(buf: &mut Vec<u8>, want: usize, input: &mut &[u8]) {
@@ -1811,43 +786,6 @@ fn data_offset(buf: &[u8]) -> Result<usize, ()> {
   usize::from(*doff).checked_mul(4).ok_or(())
 }
 
-fn frame_payload(framer: Framer, frame: &[u8]) -> Result<&[u8], ()> {
-  match framer {
-    Framer::V091 => {
-      let end_at = frame.len().checked_sub(1).ok_or(())?;
-      if end_at < TYPE_CHANNEL_AND_SIZE || frame.get(end_at) != Some(&FRAME_END) {
-        return Err(());
-      }
-      frame.get(TYPE_CHANNEL_AND_SIZE..end_at).ok_or(())
-    }
-    Framer::V10 { .. } => {
-      let header_len = data_offset(frame)?;
-      if header_len < FRAME_HEADER_10 || header_len > frame.len() {
-        return Err(());
-      }
-      frame.get(header_len..).ok_or(())
-    }
-  }
-}
-
-fn channel_091(frame: &[u8]) -> Result<u16, ()> {
-  let (after_type, _) = parse_frame_type(frame).map_err(|_parse| ())?;
-  let (_, channel) = parse_channel(after_type).map_err(|_parse| ())?;
-  Ok(channel.get_id())
-}
-
-fn channel_10(buf: &[u8]) -> Result<u16, ()> {
-  let (after_size, _) = parse_long_uint(buf).map_err(|_parse| ())?;
-  let Some((_, after_doff)) = after_size.split_first() else {
-    return Err(());
-  };
-  let Some((_, after_type)) = after_doff.split_first() else {
-    return Err(());
-  };
-  let (_, channel) = parse_channel(after_type).map_err(|_parse| ())?;
-  Ok(channel.get_id())
-}
-
 fn decode_10<'de, T: Deserialize<'de>>(buf: &'de [u8]) -> Result<T, ()> {
   let body = buf.get(data_offset(buf)?..).ok_or(())?;
   consume_value(body, PERFORMATIVE_NESTING)?;
@@ -1863,13 +801,12 @@ fn consume_value(buf: &[u8], nest: usize) -> Result<usize, ()> {
     return Err(());
   }
   let (&byte, rest) = buf.split_first().ok_or(())?;
-  let code = serde_amqp::format_code::EncodingCodes::try_from(byte).map_err(|_code| ())?;
+  let code = EncodingCodes::try_from(byte).map_err(|_code| ())?;
   let used = consume_payload(&code, rest, nest)?;
   used.checked_add(1).ok_or(())
 }
 
-fn consume_payload(code: &serde_amqp::format_code::EncodingCodes, buf: &[u8], nest: usize) -> Result<usize, ()> {
-  use serde_amqp::format_code::EncodingCodes;
+fn consume_payload(code: &EncodingCodes, buf: &[u8], nest: usize) -> Result<usize, ()> {
   match code {
     EncodingCodes::DescribedType => consume_described(buf, nest),
     EncodingCodes::Null
@@ -1953,7 +890,6 @@ fn compound_payload(buf: &[u8], width: usize, nest: usize, map: bool) -> Result<
 }
 
 fn array_payload(buf: &[u8], width: usize, nest: usize) -> Result<usize, ()> {
-  use serde_amqp::format_code::EncodingCodes;
   let size = read_len(buf, width)?;
   let after = buf.get(width..).ok_or(())?;
   if size > after.len() || size < width {
@@ -2010,61 +946,25 @@ fn read_len(buf: &[u8], width: usize) -> Result<usize, ()> {
   usize::try_from(u32::from_be_bytes(bytes)).map_err(|_wide| ())
 }
 
-fn encode_10<T: Serialize>(buf: &[u8], performative: &T, payload: &[u8]) -> Result<Vec<u8>, ()> {
+fn encode_10<T: Serialize>(buf: &[u8], performative: &T) -> Result<Vec<u8>, ()> {
   let at = data_offset(buf)?;
   let body = serde_amqp::to_vec(performative).map_err(|_encode| ())?;
-  let size = u32::try_from(
-    at.checked_add(body.len())
-      .and_then(|len| len.checked_add(payload.len()))
-      .ok_or(())?,
-  )
-  .map_err(|_wide| ())?;
+  let size = u32::try_from(at.checked_add(body.len()).ok_or(())?).map_err(|_wide| ())?;
   // The original doff, type, channel, and extended header stay.
-  let mut frame = Vec::with_capacity(at.saturating_add(body.len()).saturating_add(payload.len()));
+  let mut frame = Vec::with_capacity(at.saturating_add(body.len()));
   frame.extend_from_slice(&size.to_be_bytes());
   frame.extend_from_slice(buf.get(4..at).ok_or(())?);
   frame.extend_from_slice(&body);
-  frame.extend_from_slice(payload);
   Ok(frame)
-}
-
-fn redact_short(text: &ShortString, pair: &CredentialPair) -> Result<ShortString, ()> {
-  let Some(bytes) = replace_bytes(text.as_str().as_bytes(), &pair.needle, &pair.replacement) else {
-    return Ok(text.clone());
-  };
-  let text = String::from_utf8(bytes).map_err(|_utf8| ())?;
-  ShortString::try_new(text).map_err(|_long| ())
-}
-
-fn redact_error(error: Option<&mut AmqpError>, pair: &CredentialPair) -> bool {
-  let Some(description) = error.and_then(|error| error.description.as_mut()) else {
-    return false;
-  };
-  let Some(bytes) = replace_bytes(description.as_bytes(), &pair.needle, &pair.replacement) else {
-    return false;
-  };
-  match String::from_utf8(bytes) {
-    Ok(text) => {
-      *description = text;
-      true
-    }
-    Err(_utf8) => false,
-  }
 }
 
 #[cfg(test)]
 mod tests {
-  use crate::Error;
   use crate::config::AmqpScope;
-  use amq_protocol::frame::{AMQPContentHeader, AMQPFrame, WriteContext, gen_frame, parse_frame};
-  use amq_protocol::protocol::basic::{self, AMQPProperties};
-  use amq_protocol::protocol::{AMQPClass, channel, connection};
+  use amq_protocol::frame::{AMQPFrame, WriteContext, gen_frame, parse_frame};
+  use amq_protocol::protocol::{AMQPClass, connection};
   use amq_protocol::types::parsing::parse_id;
   use amq_protocol::types::{AMQPValue, FieldTable};
-  use fe2o3_amqp_types::definitions::Error as AmqpError;
-  use fe2o3_amqp_types::definitions::{Handle, MAJOR, MINOR, REVISION};
-  use fe2o3_amqp_types::messaging::{DeliveryState, Rejected};
-  use fe2o3_amqp_types::performatives::{ChannelMax, Close, Detach, Flow, MaxFrameSize, Open, Transfer};
   use fe2o3_amqp_types::primitives::{Binary, Symbol};
   use fe2o3_amqp_types::sasl::SaslInit;
   use serde_amqp::descriptor::Descriptor;
@@ -2088,19 +988,11 @@ mod tests {
 
   fn down(swap: bool) -> AmqpWire {
     let real_scheme = if swap { "amqps" } else { "amqp" };
-    AmqpWire::new(&scope(real_scheme, REAL), "amqp", Direction::Downstream, swap).expect("secret fits")
+    AmqpWire::new(&scope(real_scheme, REAL), "amqp", Direction::Downstream, swap)
   }
 
   fn up() -> AmqpWire {
-    AmqpWire::new(&scope("amqps", REAL), "amqp", Direction::Upstream, false).expect("secret fits")
-  }
-
-  fn up_clear() -> AmqpWire {
-    AmqpWire::new(&scope("amqp", REAL), "amqp", Direction::Upstream, false).expect("secret fits")
-  }
-
-  fn up_password(real: &str) -> AmqpWire {
-    AmqpWire::new(&scope("amqps", real), "amqp", Direction::Upstream, false).expect("secret fits")
+    AmqpWire::new(&scope("amqps", REAL), "amqp", Direction::Upstream, false)
   }
 
   fn encode_frame(frame: &AMQPFrame) -> Vec<u8> {
@@ -2188,338 +1080,11 @@ mod tests {
     haystack.windows(needle.len()).any(|window| window == needle.as_bytes())
   }
 
-  fn password_split() -> (&'static [u8], &'static [u8]) {
-    let prefix = "arkham_real_amqp_pass_";
-    let rest = "longer_01";
-    assert_eq!(prefix.len(), 22, "prefix length");
-    assert_eq!(format!("{prefix}{rest}"), REAL);
-    (prefix.as_bytes(), rest.as_bytes())
-  }
-
-  fn body_091(payload: &[u8]) -> Vec<u8> {
-    body_on(1, payload)
-  }
-
-  fn body_on(channel: u16, payload: &[u8]) -> Vec<u8> {
-    encode_frame(&AMQPFrame::Body(channel, payload.to_vec()))
-  }
-
-  fn content_header(channel: u16, body_size: u64) -> Vec<u8> {
-    encode_frame(&AMQPFrame::Header(
-      channel,
-      AMQPContentHeader {
-        class_id: 60,
-        body_size,
-        properties: AMQPProperties::default(),
-      },
-    ))
-  }
-
-  fn open_frame(max_frame_size: u32) -> Vec<u8> {
-    let performative = serde_amqp::to_vec(&Open {
-      container_id: "mq".into(),
-      hostname: None,
-      max_frame_size: MaxFrameSize(max_frame_size),
-      channel_max: ChannelMax::default(),
-      idle_time_out: None,
-      outgoing_locales: None,
-      incoming_locales: None,
-      offered_capabilities: None,
-      desired_capabilities: None,
-      properties: None,
-    })
-    .unwrap();
-    frame_10(0, 2, &performative, &[])
-  }
-
-  fn wide_transfer(channel: u16, more: bool, payload: &[u8]) -> Vec<u8> {
-    let description = "e".repeat(200);
-    let performative = serde_amqp::to_vec(&Transfer {
-      handle: Handle(0),
-      delivery_id: Some(2),
-      delivery_tag: None,
-      message_format: None,
-      settled: None,
-      more,
-      rcv_settle_mode: None,
-      state: Some(DeliveryState::Rejected(Rejected {
-        error: Some(AmqpError {
-          condition: fe2o3_amqp_types::definitions::AmqpError::InternalError.into(),
-          description: Some(description),
-          info: None::<Box<_>>,
-        }),
-      })),
-      resume: false,
-      aborted: false,
-      batchable: false,
-    })
-    .unwrap();
-    frame_10(channel, 128, &performative, payload)
-  }
-
-  fn frame_10(channel: u16, doff: u8, performative: &[u8], payload: &[u8]) -> Vec<u8> {
-    let at = usize::from(doff).saturating_mul(4);
-    let size = at + performative.len() + payload.len();
-    let mut frame = vec![0; at];
-    frame[..4].copy_from_slice(&u32::try_from(size).unwrap().to_be_bytes());
-    frame[4] = doff;
-    frame.extend_from_slice(performative);
-    frame.extend_from_slice(payload);
-    frame[6..8].copy_from_slice(&channel.to_be_bytes());
-    frame
-  }
-
-  fn frame_is_transfer(frame: &[u8]) -> bool {
-    let at = usize::from(frame.get(4).copied().unwrap_or(0)).saturating_mul(4);
-    let Some(body) = frame.get(at..) else {
-      return false;
-    };
-    let Ok(len) = super::consume_value(body, super::PERFORMATIVE_NESTING) else {
-      return false;
-    };
-    body
-      .get(..len)
-      .is_some_and(|encoded| serde_amqp::from_slice::<Transfer>(encoded).is_ok())
-  }
-
-  fn tune(frame_max: u32) -> Vec<u8> {
-    encode_frame(&AMQPFrame::Method(
-      0,
-      AMQPClass::Connection(connection::AMQPMethod::Tune(connection::Tune {
-        channel_max: 2047,
-        frame_max,
-        heartbeat: 60,
-      })),
-    ))
-  }
-
-  fn tune_ok(frame_max: u32) -> Vec<u8> {
-    encode_frame(&AMQPFrame::Method(
-      0,
-      AMQPClass::Connection(connection::AMQPMethod::TuneOk(connection::TuneOk {
-        channel_max: 2047,
-        frame_max,
-        heartbeat: 60,
-      })),
-    ))
-  }
-
-  fn flow_frame(channel: u16) -> Vec<u8> {
-    let performative = serde_amqp::to_vec(&Flow {
-      next_incoming_id: None,
-      incoming_window: 8,
-      next_outgoing_id: 1,
-      outgoing_window: 8,
-      handle: None,
-      delivery_count: None,
-      link_credit: None,
-      available: None,
-      drain: false,
-      echo: false,
-      properties: None,
-    })
-    .unwrap();
-    frame_10(channel, 2, &performative, &[])
-  }
-
-  fn abort_transfer(channel: u16) -> Vec<u8> {
-    let performative = serde_amqp::to_vec(&Transfer {
-      handle: Handle(0),
-      delivery_id: Some(2),
-      delivery_tag: None,
-      message_format: None,
-      settled: None,
-      more: false,
-      rcv_settle_mode: None,
-      state: None,
-      resume: false,
-      aborted: true,
-      batchable: false,
-    })
-    .unwrap();
-    frame_10(channel, 2, &performative, &[])
-  }
-
-  fn count_transfers(bytes: &[u8]) -> usize {
-    let mut rest = bytes.strip_prefix(&header_10()).unwrap_or(bytes);
-    let mut count = 0usize;
-    while rest.len() >= 8 {
-      let size = usize::try_from(u32::from_be_bytes(rest[..4].try_into().unwrap())).unwrap();
-      if size < 8 || size > rest.len() {
-        break;
-      }
-      if frame_is_transfer(&rest[..size]) {
-        count += 1;
-      }
-      rest = &rest[size..];
-    }
-    count
-  }
-
-  fn first_transfer_at(bytes: &[u8]) -> Option<usize> {
-    let mut rest = bytes.strip_prefix(&header_10()).unwrap_or(bytes);
-    let mut at = bytes.len().saturating_sub(rest.len());
-    while rest.len() >= 8 {
-      let size = usize::try_from(u32::from_be_bytes(rest[..4].try_into().unwrap())).unwrap();
-      if size < 8 || size > rest.len() {
-        break;
-      }
-      if frame_is_transfer(&rest[..size]) {
-        return Some(at);
-      }
-      at = at.saturating_add(size);
-      rest = &rest[size..];
-    }
-    None
-  }
-
-  fn channel_close(channel: u16) -> Vec<u8> {
-    encode_frame(&AMQPFrame::Method(
-      channel,
-      AMQPClass::Channel(channel::AMQPMethod::Close(channel::Close {
-        reply_code: 200,
-        reply_text: "ok".into(),
-        class_id: 0,
-        method_id: 0,
-      })),
-    ))
-  }
-
-  fn detach_frame(channel: u16, handle: u32) -> Vec<u8> {
-    let performative = serde_amqp::to_vec(&Detach {
-      handle: Handle(handle),
-      closed: true,
-      error: None,
-    })
-    .unwrap();
-    let size = 8 + performative.len();
-    let mut frame = Vec::with_capacity(size);
-    frame.extend(u32::try_from(size).unwrap().to_be_bytes());
-    frame.push(2);
-    frame.push(0);
-    frame.extend(channel.to_be_bytes());
-    frame.extend(performative);
-    frame
-  }
-
-  fn ack(channel: u16) -> Vec<u8> {
-    encode_frame(&AMQPFrame::Method(
-      channel,
-      AMQPClass::Basic(basic::AMQPMethod::Ack(basic::Ack {
-        delivery_tag: 1,
-        multiple: false,
-      })),
-    ))
-  }
-
-  fn transfer(channel: u16, more: bool, payload: &[u8]) -> Vec<u8> {
-    transfer_on(channel, 0, more, payload)
-  }
-
-  fn transfer_on(channel: u16, handle: u32, more: bool, payload: &[u8]) -> Vec<u8> {
-    transfer_tagged(channel, handle, more, None, payload)
-  }
-
-  fn transfer_tagged(channel: u16, handle: u32, more: bool, tag: Option<&[u8]>, payload: &[u8]) -> Vec<u8> {
-    let performative = serde_amqp::to_vec(&Transfer {
-      handle: Handle(handle),
-      delivery_id: Some(1),
-      delivery_tag: tag.map(Binary::from),
-      message_format: None,
-      settled: None,
-      more,
-      rcv_settle_mode: None,
-      state: None,
-      resume: false,
-      aborted: false,
-      batchable: false,
-    })
-    .unwrap();
-    let size = 8 + performative.len() + payload.len();
-    let mut frame = Vec::with_capacity(size);
-    frame.extend(u32::try_from(size).unwrap().to_be_bytes());
-    frame.push(2);
-    frame.push(0);
-    frame.extend(channel.to_be_bytes());
-    frame.extend(performative);
-    frame.extend_from_slice(payload);
-    frame
-  }
-
-  fn body_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut payloads = Vec::new();
-    let mut rest = bytes;
-    while !rest.is_empty() {
-      let Ok((next, frame)) = parse_frame(rest) else {
-        break;
-      };
-      if next.len() >= rest.len() {
-        break;
-      }
-      if let AMQPFrame::Body(_, payload) = frame {
-        payloads.push(payload);
-      }
-      rest = next;
-    }
-    payloads
-  }
-
-  fn ends_with_secret_prefix(payload: &[u8]) -> bool {
-    let secret = REAL.as_bytes();
-    let max = payload.len().min(secret.len().saturating_sub(1));
-    (1..=max).any(|len| payload.ends_with(&secret[..len]))
-  }
-
-  fn assert_no_secret_prefix(bytes: &[u8]) {
-    for payload in body_payloads(bytes) {
-      assert!(
-        !ends_with_secret_prefix(&payload),
-        "a delivered body ends with a prefix of the real secret"
-      );
-    }
-    assert!(!contains(bytes, REAL), "guest bytes contain the password");
-  }
-
-  async fn feed_open(machine: &mut AmqpWire, chunk: &[u8]) -> Vec<u8> {
-    match machine.feed(chunk).await.0 {
-      Rewritten::Emit(emitted) => emitted.into_owned(),
-      Rewritten::Hold => Vec::new(),
-      Rewritten::Close => panic!("expected the machine to stay open"),
-    }
-  }
-
-  fn header_10() -> [u8; 8] {
-    let mut bytes = *b"AMQP\x00\x00\x00\x00";
-    bytes[5] = MAJOR;
-    bytes[6] = MINOR;
-    bytes[7] = REVISION;
-    bytes
-  }
-
-  fn bodies_spell_password(bytes: &[u8]) -> bool {
-    let payloads = body_payloads(bytes);
-    let password = REAL.as_bytes();
-    for start in 0..payloads.len() {
-      let mut joined = Vec::new();
-      for payload in payloads.iter().skip(start) {
-        joined.extend_from_slice(payload);
-        if joined.as_slice() == password {
-          return true;
-        }
-      }
-    }
-    false
-  }
-
   fn method_ids_on_the_wire(frame: &[u8]) -> (u16, u16) {
     let payload = frame.get(7..).expect("method payload");
     let (rest, class_id) = parse_id(payload).unwrap();
     let (_, method_id) = parse_id(rest).unwrap();
     (class_id, method_id)
-  }
-
-  fn method_frame(channel: u16, class: AMQPClass) -> Vec<u8> {
-    encode_frame(&AMQPFrame::Method(channel, class))
   }
 
   fn numeric_descriptor<T: Serialize>(value: &T) -> u64 {
@@ -2532,22 +1097,11 @@ mod tests {
 
   #[test]
   fn class_and_method_ids_match_generated_frames() {
-    let start_ok = method_frame(
+    let start_ok = encode_frame(&AMQPFrame::Method(
       0,
       AMQPClass::Connection(connection::AMQPMethod::StartOk(connection::StartOk::default())),
-    );
+    ));
     assert_eq!(method_ids_on_the_wire(&start_ok), super::start_ok_ids(), "start-ok");
-    let connection_close = method_frame(
-      0,
-      AMQPClass::Connection(connection::AMQPMethod::Close(connection::Close::default())),
-    );
-    assert_eq!(
-      method_ids_on_the_wire(&connection_close),
-      super::connection_close_ids(),
-      "connection.close"
-    );
-    let channel_close = method_frame(1, AMQPClass::Channel(channel::AMQPMethod::Close(channel::Close::default())));
-    assert_eq!(method_ids_on_the_wire(&channel_close), super::channel_close_ids(), "channel.close");
   }
 
   #[test]
@@ -2557,9 +1111,6 @@ mod tests {
       super::sasl_response_code(),
       Some(numeric_descriptor(&super::sample_sasl_response()))
     );
-    assert_eq!(super::detach_code(), Some(numeric_descriptor(&super::sample_detach())));
-    assert_eq!(super::end_code(), Some(numeric_descriptor(&super::sample_end())));
-    assert_eq!(super::close_code(), Some(numeric_descriptor(&super::sample_close())));
   }
 
   #[test]
@@ -2567,10 +1118,6 @@ mod tests {
     assert!(super::type_accepts_name("amqp:sasl-init:list", &super::sample_sasl_init()));
     assert!(!super::type_accepts_name("amqp:sasl-response:list", &super::sample_sasl_init()));
     assert!(super::type_accepts_name("amqp:sasl-response:list", &super::sample_sasl_response()));
-    assert!(super::type_accepts_name("amqp:detach:list", &super::sample_detach()));
-    assert!(super::type_accepts_name("amqp:end:list", &super::sample_end()));
-    assert!(super::type_accepts_name("amqp:close:list", &super::sample_close()));
-    assert!(!super::type_accepts_name("amqp:close:list", &super::sample_end()));
   }
 
   #[test]
@@ -2662,16 +1209,10 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn amqp_connection_close_reply_text_is_redacted_to_the_decoy() {
+  async fn amqp_server_close_reaches_the_guest_unchanged() {
     let wire = close_091(&format!("ACCESS_REFUSED - password {REAL} refused"));
     let out = run(&mut up(), &wire).await.expect("emitted");
-    assert!(!contains(&out, REAL));
-    let (rest, frame) = parse_frame(out.as_slice()).unwrap();
-    assert!(rest.is_empty(), "one frame");
-    let AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::Close(close))) = frame else {
-      panic!("connection.close");
-    };
-    assert_eq!(close.reply_text.as_str(), format!("ACCESS_REFUSED - password {FAKE} refused"));
+    assert_eq!(out, wire);
   }
 
   #[tokio::test]
@@ -2703,1124 +1244,5 @@ mod tests {
       assert!(!mechanism.swaps(), "{name}");
     }
     "SCRAM-SHA-256".parse::<SaslMechanism>().unwrap_err();
-  }
-
-  #[tokio::test]
-  async fn body_frames_split_across_two_reads_close_before_the_second_payload() {
-    let (prefix, rest) = password_split();
-    let header = content_header(1, u64::try_from(prefix.len() + rest.len()).unwrap());
-    let frame_a = body_091(prefix);
-    let frame_b = body_091(rest);
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header).await;
-    assert_eq!(guest, header, "the content header is delivered");
-    guest.extend(feed_open(&mut machine, &frame_a).await);
-    assert_no_secret_prefix(&guest);
-    assert!(
-      !contains(&guest, std::str::from_utf8(prefix).unwrap()),
-      "the real prefix was delivered"
-    );
-    let second = machine.feed(&frame_b).await.0;
-    assert!(matches!(second, Rewritten::Close), "the completing body was delivered");
-    assert!(!bodies_spell_password(&guest), "body payloads concatenate to the password");
-  }
-
-  #[tokio::test]
-  async fn body_frames_cut_inside_the_second_header_close() {
-    let (prefix, rest) = password_split();
-    let header = content_header(1, u64::try_from(prefix.len() + rest.len()).unwrap());
-    let frame_a = body_091(prefix);
-    let frame_b = body_091(rest);
-    let mut wire = header.clone();
-    wire.extend_from_slice(&frame_a);
-    wire.extend_from_slice(&frame_b);
-    let cut = header.len() + frame_a.len() + 7;
-    let (head, tail) = wire.split_at(cut);
-    let mut machine = up();
-    let guest = feed_open(&mut machine, head).await;
-    assert_no_secret_prefix(&guest);
-    assert!(
-      !contains(&guest, std::str::from_utf8(prefix).unwrap()),
-      "the real prefix was delivered"
-    );
-    assert!(
-      matches!(machine.feed(tail).await.0, Rewritten::Close),
-      "the second payload was delivered"
-    );
-    assert!(!bodies_spell_password(&guest), "body payloads concatenate to the password");
-  }
-
-  #[tokio::test]
-  async fn body_frames_that_do_not_continue_the_password_stay_open() {
-    let (prefix, _) = password_split();
-    let header = content_header(1, u64::try_from(prefix.len() + 4).unwrap());
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header).await;
-    guest.extend(feed_open(&mut machine, &body_091(prefix)).await);
-    assert_no_secret_prefix(&guest);
-    guest.extend(feed_open(&mut machine, &body_091(b"bbbb")).await);
-    assert!(!contains(&guest, REAL), "guest bytes contain the password");
-    let payloads = body_payloads(&guest);
-    let mut joined = Vec::new();
-    for payload in &payloads {
-      joined.extend_from_slice(payload);
-    }
-    assert_eq!(joined, [prefix, b"bbbb"].concat(), "the finished body is delivered whole");
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn body_frames_on_another_channel_do_not_drop_the_held_suffix() {
-    let (prefix, rest) = password_split();
-    let header = content_header(1, u64::try_from(prefix.len() + rest.len()).unwrap());
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header).await;
-    guest.extend(feed_open(&mut machine, &body_091(prefix)).await);
-    let other = ack(2);
-    let emitted = feed_open(&mut machine, &other).await;
-    assert_eq!(emitted, other, "the other channel is forwarded");
-    guest.extend(emitted);
-    assert_no_secret_prefix(&guest);
-    assert!(
-      matches!(machine.feed(&body_091(rest)).await.0, Rewritten::Close),
-      "the original channel completed the password"
-    );
-    assert!(
-      !contains(&guest, std::str::from_utf8(prefix).unwrap()),
-      "the real prefix was delivered"
-    );
-  }
-
-  #[tokio::test]
-  async fn a_merged_body_stays_inside_the_negotiated_frame_max() {
-    let (prefix, _) = password_split();
-    let filler = vec![b'q'; 40];
-    let body_size = u64::try_from(prefix.len() + filler.len()).unwrap();
-    let frame_max = 48u32;
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &tune(frame_max)).await;
-    guest.extend(feed_open(&mut machine, &content_header(1, body_size)).await);
-    guest.extend(feed_open(&mut machine, &body_091(prefix)).await);
-    assert_no_secret_prefix(&guest);
-    guest.extend(feed_open(&mut machine, &body_091(&filler)).await);
-    let limit = usize::try_from(frame_max).unwrap();
-    let mut joined = Vec::new();
-    let mut rest = guest.as_slice();
-    let mut saw_body = false;
-    while !rest.is_empty() {
-      let (next, frame) = parse_frame(rest).unwrap();
-      assert!(rest.len() - next.len() <= limit, "a delivered frame exceeds frame-max");
-      if let AMQPFrame::Body(_, payload) = frame {
-        saw_body = true;
-        joined.extend(payload);
-      }
-      rest = next;
-    }
-    assert!(saw_body, "the finished body was delivered");
-    assert_eq!(joined, [prefix, filler.as_slice()].concat());
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn a_large_body_frame_holds_its_suffix_until_the_content_ends() {
-    let (prefix, rest) = password_split();
-    let mut payload = vec![b'z'; super::MAX_CREDENTIAL_FRAME];
-    let start = payload.len() - prefix.len();
-    payload[start..].copy_from_slice(prefix);
-    let header = content_header(1, u64::try_from(payload.len() + rest.len()).unwrap());
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header).await;
-    guest.extend(feed_open(&mut machine, &body_091(&payload)).await);
-    assert_no_secret_prefix(&guest);
-    assert!(
-      !contains(&guest, std::str::from_utf8(prefix).unwrap()),
-      "the real prefix was delivered"
-    );
-    assert!(matches!(machine.feed(&body_091(rest)).await.0, Rewritten::Close));
-  }
-
-  #[tokio::test]
-  async fn transfer_frames_with_more_close_before_the_second_payload() {
-    let (prefix, rest) = password_split();
-    let frame_a = transfer(1, true, prefix);
-    let frame_b = transfer(1, false, rest);
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    assert_eq!(guest, header_10());
-    guest.extend(feed_open(&mut machine, &frame_a).await);
-    let performative = serde_amqp::to_vec(&Transfer {
-      handle: Handle(0),
-      delivery_id: Some(1),
-      delivery_tag: None,
-      message_format: None,
-      settled: None,
-      more: true,
-      rcv_settle_mode: None,
-      state: None,
-      resume: false,
-      aborted: false,
-      batchable: false,
-    })
-    .unwrap();
-    let delivered = guest.split_off(header_10().len());
-    let payload = delivered
-      .get(8..)
-      .and_then(|body| body.strip_prefix(performative.as_slice()))
-      .unwrap_or(&delivered);
-    assert!(
-      !ends_with_secret_prefix(payload),
-      "the transfer payload ends with a prefix of the real secret"
-    );
-    assert!(!contains(payload, std::str::from_utf8(prefix).unwrap()));
-    assert!(
-      matches!(machine.feed(&frame_b).await.0, Rewritten::Close),
-      "the second transfer was delivered"
-    );
-    assert!(!contains(&guest, REAL));
-  }
-
-  fn wide_header(channel: u16, body_size: u64) -> Vec<u8> {
-    let mut table = FieldTable::default();
-    table.insert("x-pad".into(), AMQPValue::LongString("z".repeat(20 * 1024).into()));
-    encode_frame(&AMQPFrame::Header(
-      channel,
-      AMQPContentHeader {
-        class_id: 60,
-        body_size,
-        properties: AMQPProperties::default().with_headers(table),
-      },
-    ))
-  }
-
-  fn transfer_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut rest = bytes.strip_prefix(&header_10()).unwrap_or(bytes);
-    let mut payloads = Vec::new();
-    while rest.len() >= 8 {
-      let size = usize::try_from(u32::from_be_bytes(rest[..4].try_into().unwrap())).unwrap();
-      if size > rest.len() || size < 8 {
-        break;
-      }
-      let body = &rest[8..size];
-      let len = super::consume_value(body, super::PERFORMATIVE_NESTING).unwrap();
-      payloads.push(body[len..].to_vec());
-      rest = &rest[size..];
-    }
-    payloads
-  }
-
-  #[tokio::test]
-  async fn a_wide_content_header_still_arms_hold_back() {
-    let (prefix, rest) = password_split();
-    let header = wide_header(1, u64::try_from(prefix.len() + rest.len()).unwrap());
-    assert!(header.len() > super::MAX_CREDENTIAL_FRAME, "the header exceeds the whole-frame cap");
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header).await;
-    assert_wide_header_holds(&mut machine, &header, &mut guest, prefix, rest).await;
-  }
-
-  #[tokio::test]
-  async fn a_wide_content_header_split_inside_its_body_size_still_arms_hold_back() {
-    let (prefix, rest) = password_split();
-    let header = wide_header(1, u64::try_from(prefix.len() + rest.len()).unwrap());
-    assert!(header.len() > super::MAX_CREDENTIAL_FRAME, "the header exceeds the whole-frame cap");
-    let split = super::TYPE_CHANNEL_AND_SIZE + 3;
-    assert!(split < super::TYPE_CHANNEL_AND_SIZE + 12, "the cut is inside the body size");
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header[..split]).await;
-    guest.extend(feed_open(&mut machine, &header[split..]).await);
-    assert_wide_header_holds(&mut machine, &header, &mut guest, prefix, rest).await;
-  }
-
-  async fn assert_wide_header_holds(machine: &mut AmqpWire, header: &[u8], guest: &mut Vec<u8>, prefix: &[u8], rest: &[u8]) {
-    assert!(guest.starts_with(header), "the wide header is delivered");
-    guest.extend(feed_open(machine, &body_091(prefix)).await);
-    assert_no_secret_prefix(guest);
-    assert!(
-      !contains(guest, std::str::from_utf8(prefix).unwrap()),
-      "the real prefix was delivered"
-    );
-    assert!(
-      matches!(machine.feed(&body_091(rest)).await.0, Rewritten::Close),
-      "the completing body was delivered"
-    );
-    assert!(!bodies_spell_password(guest), "body payloads concatenate to the password");
-  }
-
-  #[tokio::test]
-  async fn a_small_client_frame_caps_a_merge_the_server_tune_would_allow() {
-    let (prefix, _) = password_split();
-    let filler = vec![b'q'; 40];
-    let body_size = u64::try_from(prefix.len() + filler.len()).unwrap();
-    let second = body_091(&filler);
-    let limit = second.len();
-    assert!(limit < 131_072, "the client frame is below the server tune");
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &tune(131_072)).await;
-    guest.extend(feed_open(&mut machine, &content_header(1, body_size)).await);
-    guest.extend(feed_open(&mut machine, &body_091(prefix)).await);
-    assert_no_secret_prefix(&guest);
-    guest.extend(feed_open(&mut machine, &second).await);
-    let mut joined = Vec::new();
-    let mut rest = guest.as_slice();
-    while !rest.is_empty() {
-      let (next, frame) = parse_frame(rest).unwrap();
-      assert!(rest.len() - next.len() <= limit, "a delivered frame exceeds the client frame");
-      if let AMQPFrame::Body(_, payload) = frame {
-        joined.extend(payload);
-      }
-      rest = next;
-    }
-    assert_eq!(joined, [prefix, filler.as_slice()].concat());
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn opaque_split_secret_closes_before_the_second_read() {
-    let (prefix, rest) = password_split();
-    let header = *b"AMQP\x01\x01\x00\x00";
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header).await;
-    assert_eq!(guest, header, "an unknown header is forwarded");
-    guest.extend(feed_open(&mut machine, prefix).await);
-    assert!(
-      !contains(&guest, std::str::from_utf8(prefix).unwrap()),
-      "the real prefix was delivered"
-    );
-    assert!(
-      matches!(machine.feed(rest).await.0, Rewritten::Close),
-      "the second read was delivered"
-    );
-    assert!(!contains(&guest, REAL));
-  }
-
-  #[tokio::test]
-  async fn transfer_frames_that_do_not_continue_the_password_stay_open() {
-    let (prefix, _) = password_split();
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    guest.extend(feed_open(&mut machine, &transfer(1, true, prefix)).await);
-    guest.extend(feed_open(&mut machine, &transfer(1, false, b"bbbb")).await);
-    let mut joined = Vec::new();
-    for payload in transfer_payloads(&guest) {
-      joined.extend(payload);
-    }
-    assert_eq!(joined, [prefix, b"bbbb"].concat(), "the held prefix is delivered intact");
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn transfers_on_two_handles_do_not_share_a_carry() {
-    let (prefix, rest) = password_split();
-    let other = b"other-link-bytes";
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    guest.extend(feed_open(&mut machine, &transfer_on(1, 0, true, prefix)).await);
-    guest.extend(feed_open(&mut machine, &transfer_on(1, 1, false, other)).await);
-    let payloads = transfer_payloads(&guest);
-    assert!(
-      !contains(&guest, std::str::from_utf8(prefix).unwrap()),
-      "link A's prefix was delivered"
-    );
-    assert!(
-      payloads.iter().any(|payload| payload.as_slice() == other),
-      "link B was rewritten with link A's prefix"
-    );
-    assert!(
-      matches!(machine.feed(&transfer_on(1, 0, false, rest)).await.0, Rewritten::Close),
-      "link A's continuation was delivered"
-    );
-    assert!(!bodies_spell_password(&guest));
-    assert!(!contains(&guest, REAL));
-  }
-
-  fn padded(len: usize, tail: &[u8]) -> Vec<u8> {
-    let mut payload = vec![b'z'; len];
-    let start = payload.len().saturating_sub(tail.len());
-    payload[start..].copy_from_slice(tail);
-    payload
-  }
-
-  fn assert_10_frames_within(bytes: &[u8], limit: usize) {
-    let mut rest = bytes.strip_prefix(&header_10()).unwrap_or(bytes);
-    while !rest.is_empty() {
-      assert!(rest.len() >= 8, "a 1.0 header");
-      let size = usize::try_from(u32::from_be_bytes(rest[..4].try_into().unwrap())).unwrap();
-      assert!(size <= limit, "a delivered frame exceeds the limit");
-      assert!(size <= rest.len() && size >= 8, "the size stays inside the buffer");
-      rest = &rest[size..];
-    }
-  }
-
-  #[tokio::test]
-  async fn a_large_transfer_holds_its_suffix_across_a_second_large_transfer() {
-    let (prefix, rest) = password_split();
-    let first_payload = padded(super::MAX_CREDENTIAL_FRAME, prefix);
-    let mut second_payload = rest.to_vec();
-    second_payload.resize(super::MAX_CREDENTIAL_FRAME, b'q');
-    let first = transfer_on(1, 0, true, &first_payload);
-    let second = transfer_on(1, 0, false, &second_payload);
-    assert!(
-      first.len() > super::MAX_CREDENTIAL_FRAME,
-      "the first transfer exceeds the whole-frame cap"
-    );
-    assert!(
-      second.len() > super::MAX_CREDENTIAL_FRAME,
-      "the second transfer exceeds the whole-frame cap"
-    );
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    guest.extend(feed_open(&mut machine, &first).await);
-    assert!(
-      !contains(&guest, std::str::from_utf8(prefix).unwrap()),
-      "the real prefix was delivered"
-    );
-    assert!(
-      matches!(machine.feed(&second).await.0, Rewritten::Close),
-      "the completing transfer was delivered"
-    );
-    assert!(!contains(&guest, REAL));
-  }
-
-  #[tokio::test]
-  async fn a_held_prefix_is_prepended_to_a_following_large_transfer() {
-    let (prefix, _) = password_split();
-    let filler = vec![b'q'; super::MAX_CREDENTIAL_FRAME];
-    let large = transfer_on(1, 0, false, &filler);
-    assert!(
-      large.len() > super::MAX_CREDENTIAL_FRAME,
-      "the transfer exceeds the whole-frame cap"
-    );
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    guest.extend(feed_open(&mut machine, &transfer_on(1, 0, true, prefix)).await);
-    assert!(
-      !contains(&guest, std::str::from_utf8(prefix).unwrap()),
-      "the real prefix was delivered"
-    );
-    guest.extend(feed_open(&mut machine, &large).await);
-    let mut joined = Vec::new();
-    for payload in transfer_payloads(&guest) {
-      joined.extend(payload);
-    }
-    assert_eq!(
-      joined,
-      [prefix, filler.as_slice()].concat(),
-      "the held prefix precedes the large payload"
-    );
-    assert_10_frames_within(&guest, large.len().saturating_add(prefix.len()));
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn a_full_size_final_body_stays_within_the_replaced_frame() {
-    let (prefix, _) = password_split();
-    let filler = vec![b'q'; super::MAX_CREDENTIAL_FRAME];
-    let last = body_091(&filler);
-    assert!(
-      last.len() > super::MAX_CREDENTIAL_FRAME,
-      "the last body fills past the whole-frame cap"
-    );
-    let body_size = u64::try_from(prefix.len() + filler.len()).unwrap();
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &content_header(1, body_size)).await;
-    guest.extend(feed_open(&mut machine, &body_091(prefix)).await);
-    assert_no_secret_prefix(&guest);
-    guest.extend(feed_open(&mut machine, &last).await);
-    let mut joined = Vec::new();
-    let mut rest = guest.as_slice();
-    while !rest.is_empty() {
-      let (next, frame) = parse_frame(rest).unwrap();
-      assert!(
-        rest.len() - next.len() <= last.len(),
-        "a delivered frame exceeds the replaced frame"
-      );
-      if let AMQPFrame::Body(_, payload) = frame {
-        joined.extend(payload);
-      }
-      rest = next;
-    }
-    assert_eq!(
-      joined,
-      [prefix, filler.as_slice()].concat(),
-      "the held prefix precedes the final payload"
-    );
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn detach_then_handle_reuse_drops_the_held_prefix() {
-    let (prefix, _) = password_split();
-    let fresh = b"bbbb";
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    guest.extend(feed_open(&mut machine, &transfer_on(1, 7, true, prefix)).await);
-    assert!(
-      !contains(&guest, std::str::from_utf8(prefix).unwrap()),
-      "the real prefix was delivered"
-    );
-    guest.extend(feed_open(&mut machine, &detach_frame(1, 7)).await);
-    guest.extend(feed_open(&mut machine, &transfer_on(1, 7, false, fresh)).await);
-    let payloads = transfer_payloads(&guest);
-    assert!(
-      payloads.iter().any(|payload| payload.as_slice() == fresh),
-      "the reused handle delivers its own payload"
-    );
-    assert!(
-      !payloads
-        .iter()
-        .any(|payload| payload.windows(prefix.len()).any(|window| window == prefix)),
-      "bytes from the detached delivery were prepended"
-    );
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn channel_close_mid_body_lets_the_channel_reopen() {
-    let (prefix, rest) = password_split();
-    let again = b"bbbb";
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &content_header(1, u64::try_from(prefix.len() + rest.len()).unwrap())).await;
-    guest.extend(feed_open(&mut machine, &body_091(prefix)).await);
-    assert!(
-      !contains(&guest, std::str::from_utf8(prefix).unwrap()),
-      "the real prefix was delivered"
-    );
-    guest.extend(feed_open(&mut machine, &channel_close(1)).await);
-    guest.extend(feed_open(&mut machine, &content_header(1, u64::try_from(again.len()).unwrap())).await);
-    guest.extend(feed_open(&mut machine, &body_091(again)).await);
-    let payloads = body_payloads(&guest);
-    assert_eq!(payloads.last().map(Vec::as_slice), Some(again.as_slice()));
-    assert!(
-      !payloads
-        .iter()
-        .any(|payload| payload.windows(prefix.len()).any(|window| window == prefix)),
-      "the closed channel's prefix was prepended"
-    );
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn a_transfer_performative_past_the_cap_closes() {
-    let mut body = vec![0x00, 0x53, 0x14];
-    body.resize(super::MAX_CREDENTIAL_FRAME.saturating_add(64), 0xa0);
-    let total = 8usize.saturating_add(body.len());
-    let mut frame = Vec::with_capacity(total);
-    frame.extend(u32::try_from(total).unwrap().to_be_bytes());
-    frame.extend([2, 0, 0, 1]);
-    frame.extend(body);
-    assert!(frame.len() > super::MAX_CREDENTIAL_FRAME, "the performative exceeds the cap");
-    let mut machine = up();
-    let _guest = feed_open(&mut machine, &header_10()).await;
-    assert!(
-      matches!(machine.feed(&frame).await.0, Rewritten::Close),
-      "an undecodable transfer was forwarded"
-    );
-  }
-
-  #[tokio::test]
-  async fn end_of_stream_with_a_held_prefix_closes() {
-    let (prefix, rest) = password_split();
-    let mut machine = up();
-    let _header = feed_open(&mut machine, &content_header(1, u64::try_from(prefix.len() + rest.len()).unwrap())).await;
-    let _body = feed_open(&mut machine, &body_091(prefix)).await;
-    assert!(
-      matches!(machine.feed(&[]).await.0, Rewritten::Close),
-      "a held prefix was flushed at end of stream"
-    );
-  }
-
-  #[tokio::test]
-  async fn a_three_way_split_never_spells_the_password() {
-    let parts: [&[u8]; 3] = [b"arkham_real_amqp_pass_", b"longer", b"_01"];
-    let body_size = parts.iter().map(|part| part.len()).sum::<usize>();
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &content_header(1, u64::try_from(body_size).unwrap())).await;
-    let mut closed = false;
-    for part in parts {
-      match machine.feed(&body_091(part)).await.0 {
-        Rewritten::Emit(emitted) => guest.extend(emitted.into_owned()),
-        Rewritten::Hold => {}
-        Rewritten::Close => {
-          closed = true;
-          break;
-        }
-      }
-    }
-    assert!(closed, "the completing body was delivered");
-    assert!(!contains(&body_payloads(&guest).concat(), REAL));
-  }
-
-  #[tokio::test]
-  async fn a_three_way_transfer_split_never_spells_the_password() {
-    let parts: [(&[u8], bool); 3] = [(b"arkham_real_amqp_pass_", true), (b"longer", true), (b"_01", false)];
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    let mut closed = false;
-    for (part, more) in parts {
-      match machine.feed(&transfer_on(1, 0, more, part)).await.0 {
-        Rewritten::Emit(emitted) => guest.extend(emitted.into_owned()),
-        Rewritten::Hold => {}
-        Rewritten::Close => {
-          closed = true;
-          break;
-        }
-      }
-    }
-    assert!(closed, "the completing transfer was delivered");
-    assert!(!contains(&transfer_payloads(&guest).concat(), REAL));
-  }
-
-  #[tokio::test]
-  async fn a_released_prefix_does_not_add_a_transfer() {
-    let (prefix, _) = password_split();
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    guest.extend(feed_open(&mut machine, &transfer(1, true, prefix)).await);
-    guest.extend(feed_open(&mut machine, &transfer(1, false, b"bbbb")).await);
-    assert_eq!(
-      transfer_payloads(&guest).len(),
-      2,
-      "the guest saw a different number of transfers than the server sent"
-    );
-    assert_eq!(transfer_payloads(&guest).concat(), [prefix, b"bbbb"].concat());
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn a_wide_transfer_stays_inside_the_negotiated_max() {
-    let (prefix, _) = password_split();
-    let max = 4_096usize;
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    guest.extend(feed_open(&mut machine, &open_frame(u32::try_from(max).unwrap())).await);
-    guest.extend(feed_open(&mut machine, &transfer(1, true, prefix)).await);
-    let wide = wide_transfer(1, false, b"bbbb");
-    assert!(wide.len() > super::MIN_FRAME_10 && wide.len() <= max, "frame is {}", wide.len());
-    match machine.feed(&wide).await.0 {
-      Rewritten::Emit(emitted) => guest.extend(emitted.into_owned()),
-      Rewritten::Hold => {}
-      Rewritten::Close => panic!("a frame inside max-frame-size closed the connection"),
-    }
-    let mut rest = guest.strip_prefix(header_10().as_slice()).unwrap_or(&guest);
-    let mut transfers = 0usize;
-    while rest.len() >= 8 {
-      let size = usize::try_from(u32::from_be_bytes(rest[..4].try_into().unwrap())).unwrap();
-      assert!(size <= max, "an emitted frame is {size} bytes");
-      assert!(size <= rest.len() && size >= 8);
-      let frame = &rest[..size];
-      let at = usize::from(frame[4]).saturating_mul(4);
-      if serde_amqp::from_slice::<Transfer>(&frame[at..]).is_ok() || frame_is_transfer(frame) {
-        transfers += 1;
-      }
-      rest = &rest[size..];
-    }
-    assert_eq!(transfers, 2, "the guest saw a different number of transfers than the server sent");
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn a_released_body_is_its_own_frame() {
-    let real = format!("{}uniq", "z".repeat(70));
-    let held = "z".repeat(70);
-    let mut guest_side = down(true);
-    let mut client = start_ok("PLAIN", plain("agent", FAKE));
-    client.extend(tune_ok(64));
-    let _ = feed_open(&mut guest_side, &client).await;
-    assert!(guest_side.take_peer_note().is_none(), "a tune-ok produced a peer note");
-    let mut machine = up_password(&real);
-    let mut guest = feed_open(&mut machine, &tune(131_072)).await;
-    guest.extend(feed_open(&mut machine, &content_header(1, 74)).await);
-    guest.extend(feed_open(&mut machine, &body_091(&[b'z'; 50])).await);
-    guest.extend(feed_open(&mut machine, &body_091(&[b'z'; 20])).await);
-    guest.extend(feed_open(&mut machine, &body_091(b"bbbb")).await);
-    assert!(
-      body_payloads(&guest).iter().any(|payload| payload.as_slice() == held.as_bytes()),
-      "the released prefix was not its own body frame"
-    );
-    assert_eq!(body_payloads(&guest).concat(), [held.as_bytes(), b"bbbb"].concat());
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn held_bytes_over_the_budget_close() {
-    let real = "p".repeat(449);
-    let mut machine = up_password(&real);
-    let held = real.as_bytes()[..448].to_vec();
-    let _ = feed_open(&mut machine, &header_10()).await;
-    let mut closed = false;
-    for handle in 0..40u32 {
-      match machine.feed(&transfer_on(1, handle, true, &held)).await.0 {
-        Rewritten::Close => {
-          closed = true;
-          break;
-        }
-        Rewritten::Emit(_) | Rewritten::Hold => {}
-      }
-    }
-    assert!(closed, "the carry map kept the held bytes");
-    assert!(
-      matches!(machine.close_reason(), Some(Error::CarryBudget { .. })),
-      "the close was not the carry budget"
-    );
-  }
-
-  #[tokio::test]
-  async fn too_many_carry_entries_close() {
-    let mut machine = up();
-    let _ = feed_open(&mut machine, &header_10()).await;
-    let mut closed = false;
-    for handle in 0..33u32 {
-      match machine.feed(&transfer_on(1, handle, true, b"a")).await.0 {
-        Rewritten::Close => {
-          closed = true;
-          break;
-        }
-        Rewritten::Emit(_) | Rewritten::Hold => {}
-      }
-    }
-    assert!(closed, "the carry map kept every link");
-    assert!(
-      matches!(machine.close_reason(), Some(Error::CarryBudget { .. })),
-      "the close was not the carry budget"
-    );
-  }
-
-  #[tokio::test]
-  async fn a_transfer_just_over_the_cap_keeps_a_short_payload() {
-    let tag = vec![b't'; 16_350];
-    let middle = transfer_tagged(1, 0, true, Some(&tag), b"longer");
-    assert!((16_387..=16_397).contains(&middle.len()), "the frame is {} bytes", middle.len());
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    guest.extend(feed_open(&mut machine, &transfer_on(1, 0, true, b"arkham_real_amqp_pass_")).await);
-    match machine.feed(&middle).await.0 {
-      Rewritten::Emit(emitted) => guest.extend(emitted.into_owned()),
-      Rewritten::Hold => {}
-      Rewritten::Close => panic!("the short payload closed early"),
-    }
-    let last = transfer_on(1, 0, false, b"_01");
-    let mut closed = false;
-    match machine.feed(&last).await.0 {
-      Rewritten::Emit(emitted) => guest.extend(emitted.into_owned()),
-      Rewritten::Hold => {}
-      Rewritten::Close => closed = true,
-    }
-    assert!(!contains(&transfer_payloads(&guest).concat(), REAL));
-    assert!(closed, "the completing transfer was delivered");
-  }
-
-  #[tokio::test]
-  async fn a_zero_length_middle_frame_never_spells_the_password() {
-    let (prefix, rest) = password_split();
-    let body_size = u64::try_from(prefix.len() + rest.len()).unwrap();
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &content_header(1, body_size)).await;
-    guest.extend(feed_open(&mut machine, &body_091(prefix)).await);
-    guest.extend(feed_open(&mut machine, &body_091(&[])).await);
-    assert!(
-      matches!(machine.feed(&body_091(rest)).await.0, Rewritten::Close),
-      "the completing body was delivered"
-    );
-    assert!(!contains(&body_payloads(&guest).concat(), REAL));
-  }
-
-  #[tokio::test]
-  async fn a_large_close_closes_the_connection() {
-    let performative = serde_amqp::to_vec(&Close { error: None }).unwrap();
-    let total = super::MAX_CREDENTIAL_FRAME.saturating_add(1);
-    let mut frame = Vec::with_capacity(total);
-    frame.extend(u32::try_from(total).unwrap().to_be_bytes());
-    frame.extend([2, 0, 0, 0]);
-    frame.extend(performative);
-    frame.resize(total, b'b');
-    let mut machine = up();
-    let _guest = feed_open(&mut machine, &header_10()).await;
-    assert!(
-      matches!(machine.feed(&frame).await.0, Rewritten::Close),
-      "a close larger than 16 KiB was forwarded"
-    );
-  }
-
-  #[test]
-  fn a_secret_longer_than_the_minimum_frame_is_rejected() {
-    let password = "p".repeat(4090);
-    assert!(matches!(
-      AmqpWire::new(&scope("amqps", &password), "amqp", Direction::Upstream, false),
-      Err(Error::SecretTooLong { len }) if len == password.len()
-    ));
-  }
-
-  #[tokio::test]
-  async fn a_tune_ok_does_not_split_a_released_body() {
-    let real = format!("{}uniq", "z".repeat(70));
-    let held = "z".repeat(70);
-    let mut guest_side = down(true);
-    let mut client = start_ok("PLAIN", plain("agent", FAKE));
-    client.extend(tune_ok(64));
-    let forwarded = feed_open(&mut guest_side, &client).await;
-    assert!(
-      forwarded.windows(tune_ok(64).len()).any(|window| window == tune_ok(64)),
-      "tune-ok was rewritten"
-    );
-    assert!(guest_side.take_peer_note().is_none(), "a tune-ok produced a peer note");
-    let mut server = up_password(&real);
-    let mut guest = feed_open(&mut server, &tune(131_072)).await;
-    guest.extend(feed_open(&mut server, &content_header(1, 74)).await);
-    guest.extend(feed_open(&mut server, &body_091(&[b'z'; 50])).await);
-    guest.extend(feed_open(&mut server, &body_091(&[b'z'; 20])).await);
-    guest.extend(feed_open(&mut server, &body_091(b"bbbb")).await);
-    assert!(
-      body_payloads(&guest).iter().any(|payload| payload.as_slice() == held.as_bytes()),
-      "the released prefix was not its own body frame"
-    );
-    assert!(matches!(server.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn a_tune_ok_frame_max_of_zero_stays_open() {
-    let real = format!("{}uniq", "z".repeat(70));
-    let held = "z".repeat(70);
-    let mut guest_side = down(true);
-    let mut client = start_ok("PLAIN", plain("agent", FAKE));
-    client.extend(tune_ok(0));
-    let _ = feed_open(&mut guest_side, &client).await;
-    assert!(guest_side.take_peer_note().is_none(), "tune-ok frame-max 0 produced a peer note");
-    let mut server = up_password(&real);
-    let mut guest = feed_open(&mut server, &tune(0)).await;
-    guest.extend(feed_open(&mut server, &content_header(1, 74)).await);
-    guest.extend(feed_open(&mut server, &body_091(&[b'z'; 50])).await);
-    guest.extend(feed_open(&mut server, &body_091(&[b'z'; 20])).await);
-    match server.feed(&body_091(b"bbbb")).await.0 {
-      Rewritten::Emit(emitted) => guest.extend(emitted.into_owned()),
-      Rewritten::Hold => {}
-      Rewritten::Close => panic!("frame-max 0 closed the connection on the first release"),
-    }
-    assert!(
-      body_payloads(&guest).iter().any(|payload| payload.as_slice() == held.as_bytes()),
-      "an unlimited frame-max split or dropped the release"
-    );
-    assert!(matches!(server.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  fn hold_room() -> usize {
-    REAL.len().saturating_sub(1)
-  }
-
-  fn forwarded_open_max(bytes: &[u8]) -> u32 {
-    let header = header_10();
-    let at = bytes
-      .windows(header.len())
-      .position(|window| window == header.as_slice())
-      .expect("amqp header");
-    let rest = &bytes[at + header.len()..];
-    let size = usize::try_from(u32::from_be_bytes(rest[..4].try_into().unwrap())).unwrap();
-    let frame = &rest[..size];
-    let open: Open = serde_amqp::from_slice(&frame[8..]).expect("open");
-    u32::try_from(usize::from(open.max_frame_size)).unwrap()
-  }
-
-  fn frame_of_len(more: bool, total: usize) -> (Vec<u8>, Vec<u8>) {
-    let empty = transfer(1, more, b"");
-    assert!(
-      total > empty.len(),
-      "frame of {total} cannot hold a performative of {}",
-      empty.len()
-    );
-    let payload = vec![b'q'; total - empty.len()];
-    (transfer(1, more, &payload), payload)
-  }
-
-  fn assert_frames_within(bytes: &[u8], limit: usize) {
-    let mut rest = bytes.strip_prefix(header_10().as_slice()).unwrap_or(bytes);
-    while rest.len() >= 8 {
-      let size = usize::try_from(u32::from_be_bytes(rest[..4].try_into().unwrap())).unwrap();
-      assert!(
-        size <= limit && size <= rest.len() && size >= 8,
-        "a frame of {size} bytes exceeds the guest max-frame-size {limit}"
-      );
-      rest = &rest[size..];
-    }
-  }
-
-  async fn forward_open(max: u32) -> Vec<u8> {
-    let mut guest_side = down(true);
-    let mut client = sasl_init("PLAIN", Some(plain("agent", FAKE)));
-    client.extend(header_10());
-    client.extend(open_frame(max));
-    feed_open(&mut guest_side, &client).await
-  }
-
-  fn after_sasl(tail: &[u8]) -> Vec<u8> {
-    let mut client = sasl_init("PLAIN", Some(plain("agent", FAKE)));
-    client.extend(header_10());
-    client.extend(tail);
-    client
-  }
-
-  async fn assert_open_unlowered(tail: &[u8]) {
-    let mut guest_side = down(true);
-    assert!(
-      matches!(guest_side.feed(&after_sasl(tail)).await.0, Rewritten::Close),
-      "an open that cannot be lowered was forwarded"
-    );
-    assert!(
-      matches!(guest_side.close_reason(), Some(Error::OpenUnlowered)),
-      "the close was not the unlowered open"
-    );
-  }
-
-  #[tokio::test]
-  async fn an_undecodable_open_closes() {
-    let performative = [0x00, 0x53, 0x10, 0x45, 0x00];
-    assert_open_unlowered(&frame_10(0, 2, &performative, &[])).await;
-  }
-
-  #[tokio::test]
-  async fn an_oversized_open_closes() {
-    let total = u32::try_from(super::MAX_CREDENTIAL_FRAME.saturating_add(8)).unwrap();
-    let mut frame = total.to_be_bytes().to_vec();
-    frame.extend([2, 0, 0, 0]);
-    assert_open_unlowered(&frame).await;
-  }
-
-  #[tokio::test]
-  async fn a_bad_header_after_sasl_closes() {
-    let mut guest_side = down(true);
-    let mut client = sasl_init("PLAIN", Some(plain("agent", FAKE)));
-    client.extend(b"AMQP\x02\x00\x00\x00");
-    assert!(
-      matches!(guest_side.feed(&client).await.0, Rewritten::Close),
-      "a bad header after sasl was forwarded"
-    );
-    assert!(
-      matches!(guest_side.close_reason(), Some(Error::OpenUnlowered)),
-      "the close was not the unlowered open"
-    );
-  }
-
-  #[tokio::test]
-  async fn a_frame_in_place_of_the_open_header_closes() {
-    let mut guest_side = down(true);
-    let sasl = sasl_init("PLAIN", Some(plain("agent", FAKE)));
-    assert!(
-      matches!(guest_side.feed(&sasl).await.0, Rewritten::Emit(_)),
-      "sasl was not forwarded"
-    );
-    let frame = [0, 0, 0, 8, 2, 1, 0, 0];
-    assert!(
-      matches!(guest_side.feed(&frame).await.0, Rewritten::Close),
-      "a frame where the open header belongs was forwarded"
-    );
-    assert!(
-      matches!(guest_side.close_reason(), Some(Error::OpenUnlowered)),
-      "the close was not the unlowered open"
-    );
-  }
-
-  #[tokio::test]
-  async fn a_bad_open_doff_closes() {
-    let frame = vec![0, 0, 0, 8, 0, 0, 0, 0];
-    assert_open_unlowered(&frame).await;
-  }
-
-  #[tokio::test]
-  async fn a_non_amqp_open_closes() {
-    for frame_type in [1, 2] {
-      let mut frame = open_frame(4_096);
-      frame[5] = frame_type;
-      assert_open_unlowered(&frame).await;
-    }
-  }
-
-  #[tokio::test]
-  async fn a_guest_without_sasl_lowers_the_open() {
-    let room = u32::try_from(hold_room()).unwrap();
-    let offered = 4_096u32;
-    let mut guest_side = down(true);
-    let mut client = header_10().to_vec();
-    client.extend(open_frame(offered));
-    let forwarded = feed_open(&mut guest_side, &client).await;
-    assert_eq!(
-      forwarded_open_max(&forwarded),
-      offered - room,
-      "a 1.0 open without sasl was not lowered"
-    );
-  }
-
-  #[tokio::test]
-  async fn a_cleartext_upstream_closes_on_the_real_password_like_tls() {
-    let (prefix, rest) = password_split();
-    let mut input = header_10().to_vec();
-    input.extend(transfer(1, true, prefix));
-    input.extend(transfer(1, false, rest));
-    let mut clear = up_clear();
-    let mut tls = up();
-    assert!(
-      matches!(clear.feed(&input).await.0, Rewritten::Close),
-      "cleartext upstream delivered the password"
-    );
-    assert!(
-      matches!(tls.feed(&input).await.0, Rewritten::Close),
-      "tls upstream delivered the password"
-    );
-  }
-
-  #[tokio::test]
-  async fn a_cleartext_downstream_forwards_the_open_unchanged() {
-    let mut guest_side = down(false);
-    let client = after_sasl(&open_frame(4_096));
-    let out = feed_open(&mut guest_side, &client).await;
-    assert_eq!(out, client);
-  }
-
-  #[tokio::test]
-  async fn a_guest_open_is_lowered_by_the_withheld_prefix() {
-    let room = u32::try_from(hold_room()).unwrap();
-    for offered in [542u32, 4_096] {
-      let forwarded = forward_open(offered).await;
-      assert_eq!(
-        forwarded_open_max(&forwarded),
-        offered - room,
-        "open {offered} was not lowered by the withheld prefix"
-      );
-    }
-  }
-
-  #[tokio::test]
-  async fn a_guest_open_below_the_minimum_after_the_prefix_closes() {
-    let mut guest_side = down(true);
-    let mut client = sasl_init("PLAIN", Some(plain("agent", FAKE)));
-    client.extend(header_10());
-    client.extend(open_frame(512));
-    assert!(
-      matches!(guest_side.feed(&client).await.0, Rewritten::Close),
-      "an open of 512 was forwarded"
-    );
-    assert!(
-      matches!(guest_side.close_reason(), Some(Error::FrameMax { offered: 512, .. })),
-      "the close was not the open headroom failure"
-    );
-  }
-
-  #[tokio::test]
-  async fn a_near_max_release_stays_inside_the_guest_open() {
-    let guest_max = 4_096u32;
-    let room = u32::try_from(hold_room()).unwrap();
-    let lowered = guest_max - room;
-    let forwarded = forward_open(guest_max).await;
-    assert_eq!(forwarded_open_max(&forwarded), lowered);
-    let (prefix, _) = password_split();
-    let mut server = up();
-    let mut guest = feed_open(&mut server, &header_10()).await;
-    guest.extend(feed_open(&mut server, &transfer(1, true, prefix)).await);
-    let (near, payload) = frame_of_len(false, usize::try_from(lowered).unwrap());
-    assert_eq!(near.len(), usize::try_from(lowered).unwrap());
-    guest.extend(feed_open(&mut server, &near).await);
-    assert_frames_within(&guest, usize::try_from(guest_max).unwrap());
-    assert_eq!(transfer_payloads(&guest).concat(), [prefix, payload.as_slice()].concat());
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(server.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn a_streamed_message_filling_the_guest_max_stays_open_without_a_secret() {
-    let guest_max = 32_768u32;
-    let room = u32::try_from(hold_room()).unwrap();
-    let lowered = guest_max - room;
-    let forwarded = forward_open(guest_max).await;
-    assert_eq!(forwarded_open_max(&forwarded), lowered);
-    let (big, big_payload) = frame_of_len(true, super::MAX_CREDENTIAL_FRAME + 64);
-    assert!(big.len() > super::MAX_CREDENTIAL_FRAME);
-    let (fin, fin_payload) = frame_of_len(false, usize::try_from(lowered).unwrap());
-    let mut server = up();
-    let mut guest = feed_open(&mut server, &header_10()).await;
-    guest.extend(feed_open(&mut server, &big).await);
-    guest.extend(feed_open(&mut server, &fin).await);
-    assert_frames_within(&guest, usize::try_from(guest_max).unwrap());
-    assert_eq!(
-      transfer_payloads(&guest).concat(),
-      [big_payload.as_slice(), fin_payload.as_slice()].concat()
-    );
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(server.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn an_aborted_delivery_still_shows_the_transfer_already_sent() {
-    let (prefix, _) = password_split();
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    guest.extend(feed_open(&mut machine, &transfer(1, true, prefix)).await);
-    assert_eq!(count_transfers(&guest), 1, "the withheld transfer was not sent before the abort");
-    guest.extend(feed_open(&mut machine, &abort_transfer(1)).await);
-    assert_eq!(
-      count_transfers(&guest),
-      2,
-      "the abort discarded the transfer the server already sent"
-    );
-    assert!(!contains(&guest, std::str::from_utf8(prefix).unwrap()));
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn a_detach_does_not_drop_the_transfer_sent_ahead_of_it() {
-    let (prefix, _) = password_split();
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    guest.extend(feed_open(&mut machine, &transfer_on(1, 7, true, prefix)).await);
-    let detach = detach_frame(1, 7);
-    guest.extend(feed_open(&mut machine, &detach).await);
-    let transfer_at = first_transfer_at(&guest).expect("the detach discarded the withheld transfer");
-    let detach_at = guest
-      .windows(detach.len())
-      .position(|window| window == detach.as_slice())
-      .expect("the detach was forwarded");
-    assert!(transfer_at < detach_at, "the detach overtook the withheld transfer");
-    assert!(!contains(&guest, std::str::from_utf8(prefix).unwrap()));
-    guest.extend(feed_open(&mut machine, &transfer_on(1, 8, false, b"other")).await);
-    assert_eq!(
-      count_transfers(&guest),
-      2,
-      "the guest saw a different number of transfers than the server sent"
-    );
-    assert!(
-      transfer_payloads(&guest).iter().any(|payload| payload.as_slice() == b"other"),
-      "the later link was rewritten with the detached prefix"
-    );
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
-  }
-
-  #[tokio::test]
-  async fn a_flow_cannot_overtake_a_withheld_transfer() {
-    let (prefix, _) = password_split();
-    let mut machine = up();
-    let mut guest = feed_open(&mut machine, &header_10()).await;
-    guest.extend(feed_open(&mut machine, &transfer(1, true, prefix)).await);
-    let flow = flow_frame(1);
-    guest.extend(feed_open(&mut machine, &flow).await);
-    let transfer_at = first_transfer_at(&guest).expect("the flow was sent before the withheld transfer");
-    let flow_at = guest
-      .windows(flow.len())
-      .position(|window| window == flow.as_slice())
-      .expect("the flow was forwarded");
-    assert!(transfer_at < flow_at, "the flow overtook the withheld transfer");
-    assert!(!contains(&guest, std::str::from_utf8(prefix).unwrap()));
-    guest.extend(feed_open(&mut machine, &transfer(1, false, b"bbbb")).await);
-    let mut joined = Vec::new();
-    for payload in transfer_payloads(&guest) {
-      joined.extend(payload);
-    }
-    assert_eq!(joined, [prefix, b"bbbb"].concat(), "the flow dropped the withheld prefix");
-    assert!(!contains(&guest, REAL));
-    assert!(matches!(machine.feed(&[]).await.0, Rewritten::Hold), "machine stays open");
   }
 }

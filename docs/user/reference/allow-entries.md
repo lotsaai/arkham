@@ -37,11 +37,11 @@ allow = [
 
 Two checks run at different layers:
 
-- The pre-TLS interception check looks at host and port, ignoring scheme, and decides MITM versus splice.
+- The pre-TLS interception check looks at host and port, ignoring scheme, and decides which protocol swaps the credential. A connection no entry covers has its TLS terminated too, so its HTTP response can be redacted.
 - Request matching then needs scheme, port, and host to agree for the substitution to happen.
 
 Consequences worth knowing:
 
-- Only an `https://` entry makes a host TLS-eligible. A `tcp://host:443` entry alone captures the connection but never terminates its TLS.
+- Only an `https://` entry makes a granted host's TLS connection swap credentials. A `tcp://host:443` entry alone captures the connection but never terminates its TLS.
 - arkham matches the request authority, not the path. A grant to `https://api.example.com` also permits `https://api.example.com/admin`.
 - Under transparent capture, a raw TCP connection has no SNI: the destination address is the identity, so a `tcp://` entry must name the literal dialled address.

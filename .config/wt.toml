@@ -1,8 +1,8 @@
 # Graft a paired jj working copy into each new worktree (backed by the
 # colocated repo's git store) so both git tooling and `jj` work inside it.
 # No-op when jj is missing, the primary checkout isn't jj-colocated, or the
-# worktree already has .jj. Never fails worktree creation.
-pre-start = "command -v jj >/dev/null && test -d {{ primary_worktree_path }}/.jj && test ! -d .jj && jj git init --git-repo={{ primary_worktree_path }}/.git . || true"
+# worktree already has .jj. A failing `jj git init` fails the hook.
+pre-start = "if test -n \"$(command -v jj)\" && test -d {{ primary_worktree_path }}/.jj && test ! -d .jj; then jj git init --git-repo={{ primary_worktree_path }}/.git .; fi"
 
 # Copy gitignored files (.env, .config/nats, node_modules, target) from the
 # primary worktree into each new worktree, in the background after creation.
@@ -14,4 +14,4 @@ copy = "wt step copy-ignored"
 # alive, export resurrects it). Delete the bookmark from jj afterwards — this
 # also removes any recreated git ref via export. Runs in the primary worktree.
 [post-remove]
-jj-cleanup = "{% if branch %}test -d {{ primary_worktree_path }}/.jj && command -v jj >/dev/null && jj bookmark delete {{ branch }} || true{% endif %}"
+jj-cleanup = "{% if branch %}if test -d {{ primary_worktree_path }}/.jj && test -n \"$(command -v jj)\" && test -n \"$(jj bookmark list -T name {{ branch }})\"; then jj bookmark delete {{ branch }}; fi{% endif %}"

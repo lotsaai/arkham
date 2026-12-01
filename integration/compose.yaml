@@ -10,7 +10,7 @@ x-amqp-splice-dir: &amqp-splice-dir "/out/amqp-splice"
 
 services:
   certs:
-    image: oven/bun:1
+    image: oven/bun:latest
     entrypoint:
       [
         "bash",
@@ -53,6 +53,10 @@ services:
         "--config",
         "/etc/arkham/arkham.toml",
       ]
+    # Serve's project is its working directory. Keep it apart from the
+    # discovery home and the mounted config so they stay global, as they are
+    # for the host preparation test:nats compares against.
+    working_dir: /work
     environment:
       RUST_LOG: debug
       # The guest leg's host key and arkham's own upstream known_hosts
@@ -63,6 +67,19 @@ services:
       # plus fnox.toml, the secret source gen-secrets.sh rendered from the
       # environment. No committed file carries a real value.
       ARKHAM_CONFIG: /arkham-config/config.toml
+      # Serve keeps the decoys it gives out here; the client reads them from
+      # the shared volume, its only source of decoys.
+      ARKHAM_STATE_DIR: /var/lib/arkham-state
+      # fnox obtains the `oidc` lease from the demo issuer, whose leaf the
+      # demo CA signs.
+      SSL_CERT_FILE: /certs/ca.crt
+      # Serve prepares the tool configs under this home the way the daemon
+      # prepares a sandbox's. It is empty unless test:nats ran discovery.
+      # Arkham's own config, data and cache dirs stay in the container.
+      HOME: ${NATS_DISCOVERY_HOME:?run integration/gen-nats.sh}
+      XDG_CONFIG_HOME: /root/.config
+      XDG_DATA_HOME: /root/.local/share
+      XDG_CACHE_HOME: /root/.cache
     stop_grace_period: 1s
     cgroup: host
     # Only the proxy needs host PID visibility to validate client socket owners.
@@ -77,8 +94,9 @@ services:
       - ../target/integration/arkham.toml:/etc/arkham/arkham.toml:ro
       - certs:/certs:ro
       - arkham-config:/arkham-config:ro
-      # Discovered NATS grant blobs (CA). Empty unless test:nats ran discovery.
-      - ../target/integration/nats-discovery/grants:/arkham/grants:ro
+      - arkham-state:/var/lib/arkham-state
+      # The NATS discovery home, at the path its contexts name their files by.
+      - ${NATS_DISCOVERY_HOME:?run integration/gen-nats.sh}:${NATS_DISCOVERY_HOME:?run integration/gen-nats.sh}:ro
     networks:
       default: {}
       server:
@@ -88,7 +106,7 @@ services:
         condition: service_completed_successfully
 
   api:
-    image: oven/bun:1
+    image: oven/bun:latest
     working_dir: /srv
     command: ["run", "server.ts"]
     environment:
@@ -106,7 +124,7 @@ services:
         condition: service_completed_successfully
 
   db:
-    image: postgres:17-alpine
+    image: postgres:alpine
     # The image default is scram-sha-256, so this leg exercises SCRAM.
     # The key is copied out of the shared volume and re-owned: postgres
     # refuses a private key it does not own, and the volume file is root-owned.
@@ -159,12 +177,12 @@ services:
       certs:
         condition: service_completed_successfully
 
-  # Official Redis 7 server with requirepass plus ACL user; listens on both
+  # Official Redis server with requirepass plus ACL user; listens on both
   # plaintext (6379) and TLS (6380). TLS uses a CA-signed leaf; ACL admits
   # one username+password pair. arkham captures the client's connection,
   # swaps credentials, and tests AUTH/HELLO plus pipelining over both legs.
   redis:
-    image: redis:7-alpine
+    image: redis:alpine
     command:
       - sh
       - -c
@@ -204,7 +222,7 @@ services:
   # default); 465 is implicit TLS. The account is added before
   # supervisord, so Dovecot's user database includes it at first start.
   mail:
-    image: mailserver/docker-mailserver@sha256:d0fe7668defe157aad57ea31b1707ad1e2fb57d7a91bdf17cbdf876549946c86
+    image: mailserver/docker-mailserver:latest
     hostname: mail.demo.test
     command: ["/bin/bash", "/tmp/docker-mailserver/add-account.sh"]
     environment:
@@ -252,7 +270,7 @@ services:
   # That flag demands a protected bind. It does not demand a client
   # certificate, and this demo does not present one.
   ldap:
-    image: quay.io/389ds/dirsrv@sha256:f2851654c5df545cd893d84bea8d08c28dc25f0930493fbfed1d8a6eacf657f7
+    image: quay.io/389ds/dirsrv:latest
     environment:
       DS_DM_PASSWORD: arkham_real_ldap_pass_01
       DS_SUFFIX_NAME: dc=example,dc=com
@@ -275,7 +293,15 @@ services:
         child=$$!
         tail -n +1 -f /tmp/dscontainer.log &
         logpid=$$!
-        trap 'kill "$$child" "$$logpid" 2>/dev/null || true; wait "$$child" || true' TERM INT
+        stop() {
+          kill "$$child" "$$logpid" || echo "stopping dscontainer or its log tail failed (exit $$?)" >&2
+          local code=0
+          wait "$$child" || code=$$?
+          if [ "$$code" != 0 ] && [ "$$code" != 143 ]; then
+            echo "dscontainer exited with status $$code" >&2
+          fi
+        }
+        trap stop TERM INT
         ready=0
         for _ in $$(seq 1 180); do
           if grep -q "389-ds-container started" /tmp/dscontainer.log; then
@@ -283,7 +309,9 @@ services:
             break
           fi
           if ! kill -0 "$$child" 2>/dev/null; then
-            wait "$$child" || true
+            code=0
+            wait "$$child" || code=$$?
+            echo "dscontainer exited before it was ready (status $$code)" >&2
             exit 1
           fi
           sleep 2
@@ -338,7 +366,7 @@ services:
   # keeps cluster client URLs out of INFO, so the client never learns an
   # address it did not dial.
   nats:
-    image: nats:2.15.1-alpine
+    image: nats:alpine
     command: ["nats-server", "-c", "/etc/nats/server.conf"]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz"]
@@ -362,7 +390,7 @@ services:
   # before the guest sends SNI, and the password grant on 4222 would
   # otherwise become the authority.
   nats-jwt:
-    image: nats:2.15.1-alpine
+    image: nats:alpine
     command: ["nats-server", "-c", "/etc/nats/jwt.conf"]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz"]
@@ -380,7 +408,7 @@ services:
       certs:
         condition: service_completed_successfully
 
-  # Official RabbitMQ 4.3.6 (Alpine), pinned by its manifest-list digest.
+  # Official RabbitMQ (Alpine).
   # The broker's one user is `svc` with the real password; `default_user`
   # replaces the image's `guest`. 5672 is cleartext and 5671 is TLS with
   # the demo-CA leaf. AMQP 1.0 is a core protocol in 4.x, and
@@ -390,7 +418,7 @@ services:
   # because the volume file is root-owned and the broker runs as rabbitmq.
   # 10.202.0.100, because NATS already owns 10.202.0.90.
   amqp:
-    image: rabbitmq:4.3.6-alpine@sha256:60f9d5575c0a96f0df221fa55a9bd82118c0098f006ff08f7c8b797ef7fd0f50
+    image: rabbitmq:alpine
     command:
       - sh
       - -c
@@ -468,7 +496,7 @@ services:
   # confined agent and must not hold NET_ADMIN. An empty SMTP_URL skips
   # the dial.
   smtp-direct:
-    image: python:3-slim@sha256:db3231d3fce4c59182f8364dbec08b8bad4fdfca673dfb226f3c9e77b6b48cd2
+    image: python:slim
     working_dir: /srv
     # The image entrypoint is python3. Replace it so the shell is the process.
     entrypoint: ["bash", "-c"]
@@ -513,7 +541,7 @@ services:
 
   client:
     cgroup_parent: arkham-integration.slice
-    image: oven/bun:1
+    image: oven/bun:latest
     working_dir: /srv
     # openssh-client first: scenario 8 is a plain `ssh` binary holding only
     # the decoy identity, connecting through the transparent capture.
@@ -558,14 +586,15 @@ services:
         fi
         exec bun "/opt/client/$${ARKHAM_CLIENT}.ts"
     environment:
+      # arkham terminates every TLS connection the client opens, registry
+      # downloads included, so bun trusts the CA arkham signs its leaves with.
+      NODE_EXTRA_CA_CERTS: /certs/ca.crt
       ARKHAM_COVERED: /out/covered.json
       # The protocol client to run; each test:<protocol> task names its own.
       ARKHAM_CLIENT: ${ARKHAM_CLIENT:-}
       HOST_UID: ${HOST_UID:-}
       HOST_GID: ${HOST_GID:-}
-      ARKHAM_FAKE: ghp_27ac12868ee51ad4e09a0a53b61ac927d0319142 # nosemgrep: deterministic decoy from `arkham fake GH_TOKEN`, not a credential
       DATABASE_URL: postgres://arkham:arkham_fake_password_01@db:5432/demo?sslmode=require # nosemgrep: deterministic demo decoy, not a credential
-      OIDC_FAKE_SECRET: 7271a39407d20fdea4e3d6f42c4bfbda # nosemgrep: deterministic decoy from `arkham fake OIDC_CLIENT_SECRET`, not a credential
       REDIS_URL: redis://arkham_user:arkham_fake_redis_pass@redis:6379/0 # nosemgrep: deterministic demo decoy, not a credential
       REDIS_TLS_URL: rediss://arkham_user:arkham_fake_redis_pass@redis:6380/0 # nosemgrep: deterministic demo decoy, not a credential
       SMTP_URL: *smtp-url
@@ -589,6 +618,7 @@ services:
     volumes:
       - ./client:/srv:ro
       - certs:/certs:ro
+      - arkham-state:/arkham-state:ro
       - ../target/integration/results:/out
       - ../target/integration/nats-discovery/guest:/opt/nats-discovered:ro
     network_mode: service:arkham
@@ -627,3 +657,4 @@ networks:
 volumes:
   certs: {}
   arkham-config: {}
+  arkham-state: {}

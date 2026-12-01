@@ -9,6 +9,8 @@ use arkham_config::workspace_root;
 use arkham_launch_plan::PRIVATE_SESSION_ROOT;
 use arkham_paths::canonicalize_dir;
 
+use crate::Result;
+
 /// Resolve the project root for a wrapper that started in `start`.
 ///
 /// `start` is canonicalized before the walk, so a directory symlink is the
@@ -31,20 +33,43 @@ pub fn project_root(start: &Path, registered: &[PathBuf]) -> Option<PathBuf> {
     .or(ceiling)
     .and_then(|chosen| root_containing(chosen, &canonical, None))
     .or_else(|| root_containing(canonical.clone(), &canonical, None))?;
-  if is_user_home(&chosen) {
+  if canonical_home().as_deref() == Some(chosen.as_path()) {
     return Some(PathBuf::from(PRIVATE_SESSION_ROOT));
   }
   Some(chosen)
 }
 
-fn is_user_home(root: &Path) -> bool {
-  let Some(home) = dirs::home_dir() else {
-    return false;
-  };
-  let Ok(home) = std::fs::canonicalize(&home) else {
-    return false;
-  };
-  root == home
+/// Discover workspace roots at and up to four directory levels below `scope`.
+/// The operator's home and directory symlinks are not enlisted as projects.
+///
+/// # Errors
+///
+/// Returns an error when a directory in the search cannot be read.
+pub fn discover_projects(scope: &Path) -> Result<Vec<PathBuf>> {
+  const MAX_DEPTH: u8 = 4;
+  fn visit(dir: &Path, depth: u8, home: Option<&Path>, roots: &mut Vec<PathBuf>) -> Result<()> {
+    if home != Some(dir) && workspace_root(dir).as_deref() == Some(dir) {
+      roots.push(dir.to_path_buf());
+    }
+    if depth != 0 {
+      for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+          visit(&entry.path(), depth.saturating_sub(1), home, roots)?;
+        }
+      }
+    }
+    Ok(())
+  }
+
+  let mut roots = Vec::new();
+  visit(scope, MAX_DEPTH, canonical_home().as_deref(), &mut roots)?;
+  roots.sort_unstable();
+  Ok(roots)
+}
+
+fn canonical_home() -> Option<PathBuf> {
+  dirs::home_dir().and_then(|home| std::fs::canonicalize(home).ok())
 }
 
 fn canonical_roots(registered: &[PathBuf]) -> Vec<PathBuf> {
@@ -77,6 +102,23 @@ mod tests {
   use test_context::test_context;
 
   use super::*;
+
+  #[test]
+  fn discovery_includes_workspace_roots_at_depth_zero_through_four() {
+    let base = tempfile::tempdir().unwrap();
+    let scope = base.path().canonicalize().unwrap();
+    let mut path = scope.clone();
+    let mut expected = Vec::new();
+    for depth in 0..=5 {
+      std::fs::create_dir(path.join(".git")).unwrap();
+      if depth < 5 {
+        expected.push(path.clone());
+        path = path.join("nested");
+        std::fs::create_dir(&path).unwrap();
+      }
+    }
+    assert_eq!(discover_projects(&scope).unwrap(), expected);
+  }
 
   #[test]
   fn discovery_uses_the_project_marker_then_a_registered_root() {
@@ -216,6 +258,21 @@ mod tests {
     std::os::unix::fs::symlink(base.join("missing"), &link).unwrap();
 
     assert_eq!(project_root(&link, &[]), None);
+  }
+
+  #[test_context(IsolatedHome)]
+  #[test]
+  fn downward_discovery_excludes_the_canonical_home_but_keeps_nested_projects(_ctx: &mut IsolatedHome) {
+    let base = tempfile::tempdir().unwrap();
+    let scope = base.path().canonicalize().unwrap();
+    let home = scope.join("operator");
+    let child = home.join("app");
+    std::fs::create_dir_all(home.join(".git")).unwrap();
+    std::fs::create_dir_all(child.join(".git")).unwrap();
+    let link = scope.join("home");
+    std::os::unix::fs::symlink(&home, &link).unwrap();
+    set_home(&link);
+    assert_eq!(discover_projects(&scope).unwrap(), vec![child]);
   }
 
   /// A start at the home directory, including through a symlink, enlists

@@ -428,7 +428,7 @@ mod tests {
 
     let mut cr_without_lf = vec![b'P'; too_long.len().saturating_add(1)];
     cr_without_lf.push(b'\r');
-    assert_eq!(classify(&cr_without_lf), Prefix::Pending);
+    assert_eq!(classify(&cr_without_lf), Prefix::Malformed);
   }
 
   fn test_uid() -> u32 {

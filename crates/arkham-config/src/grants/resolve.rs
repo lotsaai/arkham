@@ -1,8 +1,10 @@
 use secrecy::{ExposeSecret as _, SecretString};
 
-use crate::config::{AppConfig, ProxyCfg, RuleCfg, fake_for};
+use crate::config::{AppConfig, DEFAULT_PATTERN, ProxyCfg, RuleCfg};
 use crate::error::Error;
 use crate::plugins::{ResolvedPlugin, resolve_plugins};
+use crate::registry::OAuthFlow;
+use crate::sandboxes::SandboxDecoys;
 
 use super::scope::{Credential, EndpointScope, GuestTlsMode, HostPat, Scheme, SshScope, connection_entry};
 
@@ -19,7 +21,7 @@ pub enum Grant {
     /// Decoy template this grant's decoys render from.
     pattern: Option<String>,
     /// `OAuth2` token-issuer flow, when this grant's rule declares one.
-    oauth2: Option<crate::registry::OAuthFlow>,
+    oauth2: Option<Box<OAuthFlow>>,
   },
   /// One SSH identity mapping: the guest presents the decoy key, arkham
   /// presents the real key upstream. No wire substitution, so no credential.
@@ -181,16 +183,19 @@ impl ConnectionRule {
 /// Parse every rule's `allow` entries into grants, and pass through the
 /// connection-string rules a protocol crate claims. A rule's entries must
 /// all be one kind; the kind comes from their schemes, and the grant carries
-/// only that kind's fields. `claimed` lists the schemes of the protocol
-/// crates the binary serves.
+/// only that kind's fields. A token rule with no entries becomes a grant no
+/// endpoint matches: its value is only redacted from responses. `claimed`
+/// lists the schemes of the protocol crates the binary serves. A token
+/// grant's decoy comes from `decoys`.
 ///
 /// # Errors
 ///
 /// Returns an error when an `allow` entry is not a valid URI grant, or when
-/// one rule mixes endpoint and database entries.
-pub fn resolve(cfg: &AppConfig, claimed: &[&'static str]) -> Result<ResolvedConfig, Error> {
+/// one rule mixes endpoint and database entries, or when a token rule’s origin is invalid.
+pub fn resolve(cfg: &AppConfig, claimed: &[&'static str], decoys: &mut SandboxDecoys) -> Result<ResolvedConfig, Error> {
   let mut collector = GrantCollector {
     claimed,
+    decoys,
     grants: Vec::new(),
     connections: Vec::new(),
   };
@@ -212,6 +217,8 @@ pub fn resolve(cfg: &AppConfig, claimed: &[&'static str]) -> Result<ResolvedConf
 struct GrantCollector<'a> {
   /// Schemes protocol crates claim.
   claimed: &'a [&'static str],
+  /// Scoped tables for token grants.
+  decoys: &'a mut SandboxDecoys,
   grants: Vec<Grant>,
   connections: Vec<ConnectionRule>,
 }
@@ -224,8 +231,7 @@ impl GrantCollector<'_> {
     }
     let parsed = self.parse_entries(label, rule)?;
     if parsed.is_empty() {
-      tracing::warn!(label, env = %rule.env, "rule has no allow entries; no grant");
-      return Ok(());
+      return self.token(label, rule, parsed);
     }
     // An ssh table that cannot apply — the rule's entries are not ssh —
     // would vanish silently; that is a misspecified rule, fail closed.
@@ -235,8 +241,7 @@ impl GrantCollector<'_> {
     if parsed.first().is_some_and(|(_, scope)| scope.scheme == Scheme::Ssh) {
       return self.ssh(label, rule, parsed);
     }
-    self.token(label, rule, parsed);
-    Ok(())
+    self.token(label, rule, parsed)
   }
 
   /// The fake and real strings of a connection-string rule. No allow
@@ -374,19 +379,25 @@ impl GrantCollector<'_> {
   }
 
   /// Token rule: `allow` names the hosts and `value` is the real secret.
-  fn token(&mut self, label: &str, rule: &RuleCfg, parsed: Vec<(String, EndpointScope)>) {
+  fn token(&mut self, label: &str, rule: &RuleCfg, parsed: Vec<(String, EndpointScope)>) -> Result<(), Error> {
     let Some(value) = rule.value.clone() else {
       // `secrets::resolve` fills this before `serve`; a caller that skips
       // resolution gets no grant rather than a rule that swaps in nothing.
       tracing::warn!(label, env = %rule.env, "rule has no resolved value; no grant");
-      return;
+      return Ok(());
     };
     let allow: Vec<EndpointScope> = parsed.into_iter().map(|(_, scope)| scope).collect();
-    // A decoy is a key the proxy maps back to the real value; its shape is
-    // a prop for the observer. Raw TCP grants need the decoy at the real
-    // value's length (the raw swap is equal-length only), so the decoy
-    // falls back to a length-matched render there.
-    let (fake, _) = decoy_for_rule(&rule.env, rule.pattern.as_deref(), &allow, value.expose_secret().len());
+    // The decoy has the real value's length, so a swap never changes the
+    // length of what carries it.
+    let template = rule
+      .pattern
+      .as_deref()
+      .filter(|pattern| !pattern.is_empty())
+      .unwrap_or(DEFAULT_PATTERN);
+    let fake = self
+      .decoys
+      .table(&rule.origin)?
+      .decoy(&rule.env, template, Some(value.expose_secret().len()));
     self.grants.push(Grant::Token {
       credential: Credential {
         label: label.to_string(),
@@ -395,23 +406,12 @@ impl GrantCollector<'_> {
       },
       allow,
       pattern: rule.pattern.clone(),
-      oauth2: rule.oauth2.clone(),
+      oauth2: rule.oauth2.clone().map(|mut flow| {
+        flow.env = Some(rule.env.clone());
+        Box::new(flow)
+      }),
     });
-  }
-}
-
-/// The decoy a rule's grant will use: the shaped decoy, falling back to a
-/// length-matched render when the rule has a `tcp://` allow entry and the
-/// shape renders another length than the real value. Returns the decoy and
-/// whether the length-matched fallback fired.
-#[must_use]
-pub fn decoy_for_rule(env: &str, pattern: Option<&str>, allow: &[EndpointScope], value_len: usize) -> (String, bool) {
-  let shaped = fake_for(env, pattern);
-  if allow.iter().any(|scope| scope.scheme == Scheme::Tcp) && shaped.len() != value_len {
-    let length_pattern = format!("{{hex:{value_len}}}");
-    (crate::config::fake_for(env, Some(&length_pattern)), true)
-  } else {
-    (shaped, false)
+    Ok(())
   }
 }
 

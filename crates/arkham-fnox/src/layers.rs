@@ -2,21 +2,23 @@
 //! with one extra level.
 //!
 //! Copied verbatim: load, `load_with_recursion`, `load_recursive`,
-//! `find_project_dir`, `load_global`, and `merge_configs`. The only change inside the
-//! copied bodies is the level added in `load_recursive`, which reads
+//! `find_project_dir`, `load_global`, and `merge_configs`. Two changes sit
+//! inside the copied bodies: the level added in `load_recursive`, which reads
 //! <config-dir>/arkham/fnox.toml and its profile stand-in after fnox own global
-//! config and stacks them above it.
+//! config and stacks them above it, and the [`Loaders`] record, which notes
+//! the directory of the level that loaded each file.
 //!
 //! Associated functions became free functions because Rust does not allow
 //! inherent impls on a foreign type. Merge order, parent recursion, root = true,
 //! and import handling are unchanged. fnox's `load_explicit` is not copied: it
 //! serves explicit `--config` paths, which arkham has none of.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use arkham_config::config_dir;
 use fnox_core::FnoxError;
 use fnox_core::Result;
 use fnox_core::config::Config;
@@ -26,6 +28,80 @@ use fnox_core::config::all_config_filenames;
 use fnox_core::env;
 use fnox_core::settings::Settings;
 use fnox_core::source_registry;
+
+/// The canonical directories of the configuration levels that loaded each
+/// fnox file. A level loads its own files and the files they import; imports
+/// do not chain. One file reached through two spellings of its path, such as
+/// two relative imports from different directories, is one entry.
+#[derive(Clone, Debug, Default)]
+pub struct Loaders {
+  /// Canonical path of each `source_path` fnox recorded on a secret.
+  canonical: BTreeMap<PathBuf, PathBuf>,
+  /// Loading directories of each canonical file, in load order.
+  dirs: BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
+impl Loaders {
+  /// Union canonical file identities and their loading directories.
+  pub fn merge(&mut self, other: &Self) {
+    self
+      .canonical
+      .extend(other.canonical.iter().map(|(source, file)| (source.clone(), file.clone())));
+    for (file, incoming) in &other.dirs {
+      let dirs = self.dirs.entry(file.clone()).or_default();
+      for dir in incoming {
+        if !dirs.contains(dir) {
+          dirs.push(dir.clone());
+        }
+      }
+    }
+  }
+
+  /// Record `loader` as a level that loaded every file the secrets of
+  /// `config` come from.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when `loader` or a loaded file does not resolve to a
+  /// canonical path.
+  pub fn record(&mut self, config: &Config, loader: &Path) -> Result<()> {
+    let dir = canonical(loader)?;
+    let secrets = config
+      .secrets
+      .values()
+      .chain(config.profiles.values().flat_map(|profile| profile.secrets.values()));
+    for source in secrets.filter_map(|secret| secret.source_path.as_ref()) {
+      let file = if let Some(file) = self.canonical.get(source) {
+        file.clone()
+      } else {
+        let file = canonical(source)?;
+        self.canonical.insert(source.clone(), file.clone());
+        file
+      };
+      let dirs = self.dirs.entry(file).or_default();
+      if !dirs.contains(&dir) {
+        dirs.push(dir.clone());
+      }
+    }
+    Ok(())
+  }
+
+  /// The canonical directories that loaded the file fnox records as a
+  /// secret's `source_path`, or `None` when no load recorded it.
+  #[must_use]
+  pub fn loaded_by(&self, source: &Path) -> Option<&[PathBuf]> {
+    let file = self.canonical.get(source)?;
+    self.dirs.get(file).map(Vec::as_slice)
+  }
+}
+
+fn canonical(path: &Path) -> Result<PathBuf> {
+  fs::canonicalize(path).map_err(|source| FnoxError::ConfigReadFailed {
+    path: path.to_path_buf(),
+    source,
+  })
+}
+
 /// Parse one fnox config file into a layered [`Config`].
 ///
 /// # Errors
@@ -68,14 +144,13 @@ pub fn load<P: AsRef<Path>>(path: P) -> Result<Config> {
   Ok(config)
 }
 
-fn load_with_recursion<P: AsRef<Path>>(start_path: P, include_local_sync: bool) -> Result<Config> {
-  // Search upwards from the caller's start, not from the process cwd. The
-  // host daemon's cwd is not the project it is preparing.
-  let current_dir = start_path.as_ref().to_path_buf();
+type LayerFilter<'a> = &'a mut dyn FnMut(&mut Config, &Path);
 
+fn load_with_recursion(current_dir: &Path, include_local_sync: bool, filter: LayerFilter<'_>) -> Result<(Config, Loaders)> {
   let requested_profiles = Config::get_profiles(&[]);
   let mut profiles = requested_profiles.clone();
-  let (mut config, mut found) = load_recursive(&current_dir, false, &profiles, include_local_sync)?;
+  let mut loaders = Loaders::default();
+  let (mut config, mut found) = load_recursive(current_dir, false, &profiles, include_local_sync, &mut loaders, filter)?;
 
   // Profile inheritance can select additional profile-specific files. Keep
   // loading until discovering those files no longer expands the stack.
@@ -85,7 +160,8 @@ fn load_with_recursion<P: AsRef<Path>>(start_path: P, include_local_sync: bool) 
       break;
     }
     profiles = expanded;
-    (config, found) = load_recursive(&current_dir, false, &profiles, include_local_sync)?;
+    loaders = Loaders::default();
+    (config, found) = load_recursive(current_dir, false, &profiles, include_local_sync, &mut loaders, filter)?;
   }
 
   if !found {
@@ -102,11 +178,18 @@ fn load_with_recursion<P: AsRef<Path>>(start_path: P, include_local_sync: bool) 
 
   // Find the nearest directory to cwd that contains a config file.
   // This is the project root used for scoping the lease ledger.
-  config.project_dir = find_project_dir(&current_dir, &profiles);
-  Ok(config)
+  config.project_dir = find_project_dir(current_dir, &profiles);
+  Ok((config, loaders))
 }
 
-fn load_recursive(dir: &Path, found_any: bool, profiles: &[String], include_local_sync: bool) -> Result<(Config, bool)> {
+fn load_recursive(
+  dir: &Path,
+  found_any: bool,
+  profiles: &[String],
+  include_local_sync: bool,
+  loaders: &mut Loaders,
+  filter: LayerFilter<'_>,
+) -> Result<(Config, bool)> {
   let filenames = all_config_filenames(profiles);
 
   // Load all existing config files in order (later files override earlier ones)
@@ -133,6 +216,8 @@ fn load_recursive(dir: &Path, found_any: bool, profiles: &[String], include_loca
           set_source_paths(&mut file_config, &path);
         }
       }
+      loaders.record(&file_config, dir)?;
+      filter(&mut file_config, dir);
       config = merge_configs(config, file_config);
       found = true;
     }
@@ -142,13 +227,15 @@ fn load_recursive(dir: &Path, found_any: bool, profiles: &[String], include_loca
   if config.root {
     // Load imports if any
     for import_path in &config.import.clone() {
-      let import_config = Config::load_import(import_path, dir)?;
+      let mut import_config = Config::load_import(import_path, dir)?;
+      loaders.record(&import_config, dir)?;
+      filter(&mut import_config, dir);
       config = merge_configs(import_config, config);
     }
     // Load global config as the base even for root configs
-    let (global_config, global_found) = load_global()?;
+    let (global_config, global_found) = load_global(loaders, filter)?;
     // arkham level, read after fnox's global config so it stacks above it.
-    let (arkham_config, arkham_found) = load_arkham_level(profiles)?;
+    let (arkham_config, arkham_found) = load_arkham_level(profiles, loaders, filter)?;
     if global_found || arkham_found {
       let base = merge_configs(global_config, arkham_config);
       config = merge_configs(base, config);
@@ -159,20 +246,22 @@ fn load_recursive(dir: &Path, found_any: bool, profiles: &[String], include_loca
 
   // Load imports first (they get overridden by local config)
   for import_path in &config.import.clone() {
-    let import_config = Config::load_import(import_path, dir)?;
+    let mut import_config = Config::load_import(import_path, dir)?;
+    loaders.record(&import_config, dir)?;
+    filter(&mut import_config, dir);
     config = merge_configs(import_config, config);
   }
 
   // If we have a parent directory, recurse up and merge
   if let Some(parent_dir) = dir.parent() {
-    let (parent_config, parent_found) = load_recursive(parent_dir, found, profiles, include_local_sync)?;
+    let (parent_config, parent_found) = load_recursive(parent_dir, found, profiles, include_local_sync, loaders, filter)?;
     config = merge_configs(parent_config, config);
     found = found || parent_found;
   } else {
     // At the filesystem root, try to load global config as base
-    let (global_config, global_found) = load_global()?;
+    let (global_config, global_found) = load_global(loaders, filter)?;
     // arkham level, read after fnox's global config so it stacks above it.
-    let (arkham_config, arkham_found) = load_arkham_level(profiles)?;
+    let (arkham_config, arkham_found) = load_arkham_level(profiles, loaders, filter)?;
     if global_found || arkham_found {
       let base = merge_configs(global_config, arkham_config);
       config = merge_configs(base, config);
@@ -249,7 +338,7 @@ fn find_project_dir(start: &Path, profiles: &[String]) -> Option<PathBuf> {
   None
 }
 
-fn load_global() -> Result<(Config, bool)> {
+fn load_global(loaders: &mut Loaders, filter: LayerFilter<'_>) -> Result<(Config, bool)> {
   let global_config_path = Config::global_config_path();
 
   if global_config_path.exists() {
@@ -257,8 +346,12 @@ fn load_global() -> Result<(Config, bool)> {
     let mut config = Config::load(&global_config_path)?;
 
     let dir = global_config_path.parent().unwrap_or_else(|| Path::new(""));
+    loaders.record(&config, dir)?;
+    filter(&mut config, dir);
     for import_path in &config.import.clone() {
-      let import_config = Config::load_import(import_path, dir)?;
+      let mut import_config = Config::load_import(import_path, dir)?;
+      loaders.record(&import_config, dir)?;
+      filter(&mut import_config, dir);
       config = merge_configs(import_config, config);
     }
 
@@ -269,19 +362,45 @@ fn load_global() -> Result<(Config, bool)> {
 }
 
 /// Load the chain fnox discovers from the process cwd, plus arkham's own level.
-pub(crate) fn discover() -> Result<Config> {
+pub(crate) fn discover() -> Result<(Config, Loaders)> {
   let current_dir = env::current_dir().map_err(|err| FnoxError::Config(format!("Failed to get current directory: {err}")))?;
-  load_with_recursion(&current_dir, true)
+  load_with_recursion(&current_dir, true, &mut |_, _| {})
 }
 
 /// Load the chain fnox discovers starting at `start`, plus arkham's own level.
-pub(crate) fn discover_from(start: &Path) -> Result<Config> {
+pub(crate) fn discover_from(start: &Path) -> Result<(Config, Loaders)> {
+  discover_with_filter(start, &mut |_, _| {})
+}
+
+/// Apply sandbox ownership to declarations before joining each layer.
+pub fn discover_with_filter(start: &Path, filter: LayerFilter<'_>) -> Result<(Config, Loaders)> {
   let start = if start.is_dir() {
     start.to_path_buf()
   } else {
     start.parent().map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
   };
-  load_with_recursion(&start, true)
+  load_with_recursion(&start, true, filter)
+}
+
+/// Every file whose change can change what the chain discovered from `start`
+/// resolves: each name fnox looks for in `start` and every directory above
+/// it, fnox's global config, and arkham's level. Files that do not exist yet
+/// are listed too, since creating one changes the chain.
+/// shortcut: imported files and the files of inherited profiles are not
+/// listed; a change to one is read at the sandbox's next registration.
+#[must_use]
+pub fn chain_files(start: &Path) -> Vec<PathBuf> {
+  let profiles = Config::get_profiles(&[]);
+  let names = all_config_filenames(&profiles);
+  let mut files: Vec<PathBuf> = start
+    .ancestors()
+    .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+    .collect();
+  files.push(Config::global_config_path());
+  if let Some(dir) = config_dir() {
+    files.extend(arkham_filenames(&profiles).into_iter().map(|name| dir.join(name)));
+  }
+  files
 }
 
 /// Arkham's level filenames in read order. The plain file first, then the
@@ -306,8 +425,8 @@ fn arkham_filenames(profiles: &[String]) -> Vec<String> {
 /// Arkham's level: `<config-dir>/arkham/fnox.toml` and its profile stand-in,
 /// read after fnox's global config so it stacks above it and below every
 /// project level.
-fn load_arkham_level(profiles: &[String]) -> Result<(Config, bool)> {
-  let Some(dir) = arkham_config::config_dir() else {
+fn load_arkham_level(profiles: &[String], loaders: &mut Loaders, filter: LayerFilter<'_>) -> Result<(Config, bool)> {
+  let Some(dir) = config_dir() else {
     return Ok((Config::new(), false));
   };
   let mut config = Config::new();
@@ -318,10 +437,14 @@ fn load_arkham_level(profiles: &[String]) -> Result<(Config, bool)> {
       continue;
     }
     let mut file_config = load(&path)?;
+    loaders.record(&file_config, &dir)?;
+    filter(&mut file_config, &dir);
     // Imports resolve against the importing file's directory, as in load_global.
     let file_dir = path.parent().unwrap_or_else(|| Path::new(""));
     for import_path in &file_config.import.clone() {
-      let import_config = Config::load_import(import_path, file_dir)?;
+      let mut import_config = Config::load_import(import_path, file_dir)?;
+      loaders.record(&import_config, &dir)?;
+      filter(&mut import_config, &dir);
       file_config = merge_configs(import_config, file_config);
     }
     config = merge_configs(config, file_config);
@@ -592,6 +715,8 @@ mod tests {
   use test_context::test_context;
 
   use super::*;
+  use crate::{FnoxSource, RulePass};
+  use arkham_config::{AppConfig, Origin, ProxyCfg, Registry, WorkspaceCfg};
 
   /// Enter `dir` as the process cwd, restoring the previous one on drop.
   struct CwdGuard(PathBuf);
@@ -666,7 +791,7 @@ mod tests {
     let arkham = host.write("arkham/fnox.toml", &secret("GITHUB_TOKEN", "arkham"));
     let _cwd = host.enter("work");
 
-    let config = discover().unwrap();
+    let (config, _) = discover().unwrap();
     let secret = config.get_secret(&Config::get_profiles(&[]), "GITHUB_TOKEN").unwrap().unwrap();
     assert_eq!(secret.default.as_deref(), Some("arkham"));
     assert_eq!(secret.source_path.as_deref(), Some(arkham.as_path()));
@@ -679,7 +804,7 @@ mod tests {
     host.write("arkham/fnox.toml", &secret("GITHUB_TOKEN", "arkham"));
     let _cwd = host.enter("work");
 
-    let config = discover().unwrap();
+    let (config, _) = discover().unwrap();
     assert_eq!(value(&config, "GITHUB_TOKEN").as_deref(), Some("arkham"));
   }
 
@@ -692,8 +817,23 @@ mod tests {
     host.write("work/fnox.toml", &secret("GITHUB_TOKEN", "project"));
     let _cwd = host.enter("work");
 
-    let config = discover().unwrap();
+    let (config, _) = discover().unwrap();
     assert_eq!(value(&config, "GITHUB_TOKEN").as_deref(), Some("project"));
+  }
+
+  #[test_context(IsolatedHome)]
+  #[test]
+  fn chain_files_name_every_level_a_project_reads(_ctx: &mut IsolatedHome) {
+    let host = Host::new();
+    let project = host.write("work/fnox.toml", &secret("GITHUB_TOKEN", "project"));
+    let global = host.write("fnox/config.toml", &secret("GITHUB_TOKEN", "global"));
+    let arkham = host.dir.path().join("arkham").join("fnox.toml");
+    let parent = host.dir.path().join("fnox.local.toml");
+
+    let files = chain_files(&host.dir.path().join("work"));
+    for expected in [&project, &global, &arkham, &parent] {
+      assert!(files.contains(expected), "{} is not watched: {files:?}", expected.display());
+    }
   }
 
   #[test_context(IsolatedHome)]
@@ -704,7 +844,7 @@ mod tests {
     host.write("arkham/fnox.local.toml", &secret("GITHUB_TOKEN", "local"));
     let _cwd = host.enter("work");
 
-    let config = discover().unwrap();
+    let (config, _) = discover().unwrap();
     assert_eq!(value(&config, "GITHUB_TOKEN").as_deref(), Some("local"));
   }
 
@@ -718,7 +858,7 @@ mod tests {
     set_profile("staging");
     let _cwd = host.enter("work");
 
-    let config = discover().unwrap();
+    let (config, _) = discover().unwrap();
     assert_eq!(value(&config, "GITHUB_TOKEN").as_deref(), Some("staging"));
   }
 
@@ -733,7 +873,7 @@ mod tests {
     host.write("work/fnox.local.toml", &secret("GITHUB_TOKEN", "local"));
     let _cwd = host.enter("work");
 
-    let config = discover().unwrap();
+    let (config, _) = discover().unwrap();
     assert_eq!(value(&config, "GITHUB_TOKEN").as_deref(), Some("local"));
     assert_eq!(value(&config, "ONLY_PLAIN").as_deref(), Some("plain"));
   }
@@ -749,7 +889,7 @@ mod tests {
     set_profile("staging");
     let _cwd = host.enter("work");
 
-    let config = discover().unwrap();
+    let (config, _) = discover().unwrap();
     assert_eq!(value(&config, "TOKEN").as_deref(), Some("from-profile"));
     assert_eq!(value(&config, "ONLY_ROOT").as_deref(), Some("root"));
   }
@@ -763,7 +903,7 @@ mod tests {
     host.write("work/inner/fnox.toml", &format!("root = true\n{}", secret("GITHUB_TOKEN", "inner")));
     let _cwd = host.enter("work/inner");
 
-    let config = discover().unwrap();
+    let (config, _) = discover().unwrap();
     assert_eq!(value(&config, "GITHUB_TOKEN").as_deref(), Some("inner"));
     assert_eq!(value(&config, "ONLY_OUTER"), None);
   }
@@ -782,7 +922,7 @@ mod tests {
     );
     let _cwd = host.enter("work");
 
-    let config = discover().unwrap();
+    let (config, _) = discover().unwrap();
     assert_eq!(value(&config, "GITHUB_TOKEN").as_deref(), Some("file"));
     assert_eq!(value(&config, "ONLY_IMPORTED").as_deref(), Some("yes"));
   }
@@ -806,7 +946,7 @@ mod tests {
     set_profile("staging");
     let _cwd = host.enter("work");
 
-    let config = discover().unwrap();
+    let (config, _) = discover().unwrap();
     assert_eq!(value(&config, "GITHUB_TOKEN").as_deref(), Some("from-prod"));
   }
 
@@ -830,7 +970,7 @@ mod tests {
     host.write("arkham/fnox.toml", "import = [\"extra.toml\"]\n");
     let _cwd = host.enter("work");
 
-    let config = discover().unwrap();
+    let (config, _) = discover().unwrap();
     assert_eq!(value(&config, "GITHUB_TOKEN").as_deref(), Some("imported"));
   }
 
@@ -845,7 +985,7 @@ mod tests {
     host.write("work/fnox.local.toml", &secret("SHARED", "local"));
     let _cwd = host.enter("work");
 
-    let ours = discover().unwrap();
+    let (ours, _) = discover().unwrap();
     let theirs = fnox_core::Fnox::discover().unwrap();
     let profiles = Config::get_profiles(&[]);
     for key in ["GLOBAL_ONLY", "PROJECT", "SHARED"] {
@@ -855,5 +995,64 @@ mod tests {
     }
     assert_eq!(ours.import, theirs.config().import);
     assert_eq!(ours.project_dir, theirs.config().project_dir);
+  }
+
+  /// The origin of the rule derived for `key` from the chain discovered at
+  /// the cwd.
+  fn derived_origin(key: &str) -> Origin {
+    let fnox = FnoxSource::open().unwrap().unwrap();
+    let registry = Registry::load(None).unwrap();
+    let pass = RulePass {
+      registry: &registry,
+      fnox: Some(&fnox),
+      values: BTreeMap::new(),
+      claimed: &[],
+    };
+    let mut config = AppConfig {
+      proxy: ProxyCfg {
+        listen: "127.0.0.1:8080".parse().unwrap(),
+        handoff_socket: None,
+        handoff_uid: None,
+        ca_file: None,
+        state_dir: None,
+        root_certs: Vec::new(),
+        ssh_host_key: None,
+        ssh_known_hosts: None,
+        handshake_timeout_secs: 10,
+        resolve: BTreeMap::new(),
+      },
+      workspace: WorkspaceCfg::default(),
+      rules: BTreeMap::new(),
+      plugins: BTreeMap::new(),
+      tools: BTreeMap::new(),
+    };
+    pass.derive_catalog(&mut config).unwrap();
+    config.rules[&key.to_lowercase()].origin.clone()
+  }
+
+  #[test_context(IsolatedHome)]
+  #[test]
+  fn an_imported_secret_is_loaded_by_every_level_that_imports_it(_ctx: &mut IsolatedHome) {
+    let host = Host::new();
+    let team = host.write("shared/team.toml", &secret("GITHUB_TOKEN", "team"));
+    host.write("work/fnox.toml", "import = [\"../shared/team.toml\"]\n");
+    let _cwd = host.enter("work");
+    let canonical = |path: &Path| fs::canonicalize(path).unwrap();
+    let work = canonical(&host.dir.path().join("work"));
+
+    let Origin::Declared { file, loaded_by } = derived_origin("GITHUB_TOKEN") else {
+      panic!("a derived rule is declared in a file");
+    };
+    assert_eq!(canonical(&file), canonical(&team));
+    assert_eq!(loaded_by, vec![work.clone()]);
+
+    host.write("fnox/config.toml", "import = [\"../shared/team.toml\"]\n");
+    let Origin::Declared { file, loaded_by } = derived_origin("GITHUB_TOKEN") else {
+      panic!("a derived rule is declared in a file");
+    };
+    assert_eq!(canonical(&file), canonical(&team));
+    let global = canonical(&host.dir.path().join("fnox"));
+    assert_eq!(loaded_by.len(), 2, "{loaded_by:?}");
+    assert!(loaded_by.contains(&work) && loaded_by.contains(&global), "{loaded_by:?}");
   }
 }

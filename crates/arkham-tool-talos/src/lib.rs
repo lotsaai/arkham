@@ -12,21 +12,18 @@
 //! granted context: arkham's CA and that context's guest pair.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use arkham_config::RewriteFormat;
 use arkham_config::{EndpointScope, HostPat};
-use arkham_pki::{CertAuthority, load_or_generate_client_pair};
+use arkham_config::{Origin, RewriteFormat, SandboxDecoys};
+use arkham_pki::{CertAuthority, client_pair_pem};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_yaml::{Mapping, Value, from_str};
 
 use arkham_tool_config::context_label;
-use arkham_tool_config::{GrantFragment, RewriteAdapted, decode, materialize_client_tls, render_decoy, render_fragment};
-
-/// Prefix used for Talos client material in the grants state directory.
-pub const BLOB_PREFIX_TALOS: &str = "talos-";
+use arkham_tool_config::{DerivedRule, Error as ToolError, RewriteAdapted, decode, held_client_tls, origin, render_decoy};
+use secrecy::SecretString;
 
 /// Context tag of one Talos context.
 const CONTEXT_TAG: &str = "talos";
@@ -40,15 +37,6 @@ pub enum Error {
   /// A certificate authority failure.
   #[error(transparent)]
   Pki(#[from] arkham_pki::Error),
-  /// An identity file could not be read.
-  #[error("read {}: {source}", path.display())]
-  ReadFile {
-    /// File that could not be read.
-    path: PathBuf,
-    /// Underlying I/O failure.
-    #[source]
-    source: std::io::Error,
-  },
   /// An adapted rewrite is not valid YAML.
   #[error("file rewrite `{}`: does not parse as YAML: {source}", file.display())]
   RewriteYaml {
@@ -66,7 +54,7 @@ impl Error {
   pub fn registration_summary(&self) -> &'static str {
     match self {
       Self::Shared(source) => source.registration_summary(),
-      Self::Pki(_) | Self::ReadFile { .. } | Self::RewriteYaml { .. } => "configuration could not be read",
+      Self::Pki(_) | Self::RewriteYaml { .. } => "configuration could not be read",
     }
   }
 }
@@ -120,9 +108,11 @@ struct Allowed {
   scope: EndpointScope,
 }
 
-/// Map a talosconfig onto one grant per context and one decoy document. A
-/// context without endpoints or a client pair, or with an `auth` block, gets
-/// no grant and loses its real material in the decoy.
+/// Map a talosconfig onto one derived rule per context and one decoy
+/// document. A context without endpoints or a client pair, or with an
+/// `auth` block, gets no rule and loses its real material in the decoy.
+/// Each context's guest pair is kept in the sandbox's decoy table, so
+/// preparing the sandbox again gives the same decoy document.
 ///
 /// # Errors
 ///
@@ -130,7 +120,7 @@ struct Allowed {
 /// missing, unknown, or has nothing to substitute, an endpoint is not an
 /// allow entry, a certificate field is not base64, or two granted contexts
 /// cannot be told apart on one destination.
-pub fn adapt(source: &Path, content: &[u8], ca: &CertAuthority, guests_dir: &Path) -> Result<Vec<RewriteAdapted>> {
+pub fn adapt(source: &Path, content: &[u8], ca: &CertAuthority, decoys: &mut SandboxDecoys) -> Result<Vec<RewriteAdapted>> {
   let text = String::from_utf8_lossy(content);
   let doc: TalosDoc = from_str(&text).map_err(|err| Error::RewriteYaml {
     file: source.to_path_buf(),
@@ -168,6 +158,8 @@ pub fn adapt(source: &Path, content: &[u8], ca: &CertAuthority, guests_dir: &Pat
   if prepared.is_empty() {
     return Err(invalid(format!("context `{}` did not produce a grant", doc.context)));
   }
+  let origin = origin(source)?;
+  let table = decoys.table(&origin).map_err(|source| ToolError::Origin(Box::new(source)))?;
   let labels = prepared
     .iter()
     .map(|item| context_label(source, CONTEXT_TAG, &item.name).map_err(Error::from))
@@ -175,15 +167,15 @@ pub fn adapt(source: &Path, content: &[u8], ca: &CertAuthority, guests_dir: &Pat
   let mut guest_certs = Vec::with_capacity(prepared.len());
   let mut guest_keys = Vec::with_capacity(prepared.len());
   for label in &labels {
-    let (cert_path, key_path) = load_or_generate_client_pair(ca, guests_dir, label)?;
-    guest_certs.push(fs::read(&cert_path).map_err(|source| Error::ReadFile { path: cert_path, source })?);
-    guest_keys.push(fs::read(&key_path).map_err(|source| Error::ReadFile { path: key_path, source })?);
+    let (cert, key) = table.pair(label, || client_pair_pem(ca, label))?;
+    guest_certs.push(cert.into_bytes());
+    guest_keys.push(key.into_bytes());
   }
   require_distinct_endpoints(&prepared, invalid)?;
   let decoy = decoy_doc(&text, source, ca, &prepared, &guest_certs, &guest_keys, &stripped)?;
   let mut grants = Vec::with_capacity(prepared.len());
   for (item, label) in prepared.iter().zip(labels.iter()) {
-    grants.push(one_grant(source, item, label, &decoy)?);
+    grants.push(one_grant(item, label, &decoy, origin.clone()));
   }
   Ok(grants)
 }
@@ -342,45 +334,39 @@ fn client_key_pem(raw: &[u8]) -> Vec<u8> {
   pem::encode_many(&renamed).into_bytes()
 }
 
-/// One context's fragment, its materialized blobs, and the shared decoy.
-///
-/// # Errors
-///
-/// Returns an error when the fragment fails to serialize.
-fn one_grant(source: &Path, item: &Prepared, label: &str, decoy: &str) -> Result<RewriteAdapted> {
+/// One context's derived rule, holding its real pair and CA in memory, and
+/// the shared decoy.
+fn one_grant(item: &Prepared, label: &str, decoy: &str, origin: Origin) -> RewriteAdapted {
   let value = String::from_utf8_lossy(&item.crt).into_owned();
-  let (tls, materialized) = materialize_client_tls(label, Some((item.crt.clone(), client_key_pem(&item.key))), Some(item.ca.clone()));
+  let tls = held_client_tls(label, Some((item.crt.clone(), client_key_pem(&item.key))), Some(item.ca.clone()));
   let allows = item.allows.iter().map(|allow| allow.entry.clone()).collect::<Vec<_>>();
-  let fragment = render_fragment(
-    source,
-    label,
-    &GrantFragment {
-      env: label.replace('-', "_").to_ascii_uppercase(),
-      registry: false,
-      allow: allows.clone(),
-      value: Some(value),
-      real: None,
-      generated: false,
-      if_missing: None,
-      tls: allows.into_iter().map(|allow| (allow, tls.clone())).collect(),
-      ssh: BTreeMap::new(),
-    },
-  )?;
-  Ok(RewriteAdapted {
-    fragment,
+  let rule = DerivedRule {
+    env: label.replace('-', "_").to_ascii_uppercase(),
+    registry: false,
+    allow: allows.clone(),
+    value: Some(SecretString::from(value)),
+    real: None,
+    generated: false,
+    if_missing: None,
+    tls: allows.into_iter().map(|allow| (allow, tls.clone())).collect(),
+    ssh: BTreeMap::new(),
+    origin,
+  };
+  RewriteAdapted {
+    rules: vec![(label.to_string(), rule.into())],
     decoy: decoy.to_string(),
-    materialized,
     decoy_files: Vec::new(),
-  })
+  }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_tool_config::GRANTS_STATE_DIR;
+  use arkham_config::{Material, RuleCfg};
   use rustls::pki_types::pem::PemObject as _;
+  use serde::Serialize;
 
-  const SOURCE: &str = "/home/ivan/.talos/config";
+  const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/talosconfig");
 
   fn test_ca() -> CertAuthority {
     CertAuthority::generate().unwrap()
@@ -395,10 +381,22 @@ mod tests {
     )
   }
 
+  /// Every derived rule rendered as config TOML under `[rules.<label>]`,
+  /// held material showing its name only, plus the decoy document.
   fn parts(adapted: &[RewriteAdapted]) -> (String, String) {
-    let fragment = adapted.iter().map(|grant| grant.fragment.as_str()).collect::<Vec<_>>().join("\n");
+    #[derive(Serialize)]
+    struct Rules<'a> {
+      rules: BTreeMap<&'a str, &'a RuleCfg>,
+    }
+    let rules = Rules {
+      rules: adapted
+        .iter()
+        .flat_map(|grant| grant.rules.iter().map(|(label, rule)| (label.as_str(), rule)))
+        .collect(),
+    };
+    let rendered = toml::to_string(&rules).unwrap();
     let decoy = adapted.first().map_or_default(|grant| grant.decoy.clone());
-    (fragment, decoy)
+    (rendered, decoy)
   }
 
   fn prod_label() -> String {
@@ -427,14 +425,15 @@ mod tests {
       STANDARD.encode(b"CRT"),
       STANDARD.encode(key_pem.as_bytes()),
     );
-    let dir = tempfile::tempdir().unwrap();
-    let adapted = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), dir.path()).unwrap();
-    let (_, key) = adapted[0]
-      .materialized
-      .iter()
-      .find(|(name, _)| name.ends_with(".client.key"))
-      .expect("client key");
-    let parsed = rustls::pki_types::PrivateKeyDer::from_pem_slice(key).expect("rustls reads the written key");
+    let mut table = SandboxDecoys::new("/fixture".into());
+    let adapted = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), &mut table).unwrap();
+    let (_, rule) = &adapted[0].rules[0];
+    let tls = rule.tls.values().next().expect("tls entry");
+    let Some(Material::Held(_)) = &tls.client_key else {
+      panic!("the client key is held in memory");
+    };
+    let key = tls.client_key.as_ref().unwrap().read().unwrap();
+    let parsed = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key).expect("rustls reads the held key");
     let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&parsed).expect("signing key");
     assert_eq!(signing.algorithm(), rustls::SignatureAlgorithm::ED25519);
   }
@@ -448,20 +447,19 @@ mod tests {
 
   #[test]
   fn valid_doc_adapts_with_https_grant_and_guest_identity() {
-    let dir = tempfile::tempdir().unwrap();
-    let adapted = adapt(Path::new(SOURCE), doc("      - 10.5.0.6\n").as_bytes(), &test_ca(), dir.path()).unwrap();
+    let mut table = SandboxDecoys::new("/fixture".into());
+    let adapted = adapt(Path::new(SOURCE), doc("      - 10.5.0.6\n").as_bytes(), &test_ca(), &mut table).unwrap();
     let (fragment, decoy) = parts(&adapted);
     let label = prod_label();
     assert!(fragment.contains("allow = [\"https://10.5.0.6:50000\"]"), "{fragment}");
     assert!(fragment.contains(&format!("[rules.{label}]")), "{fragment}");
-    assert!(
-      fragment.contains(&format!("client_cert = \"{GRANTS_STATE_DIR}/rules.d/")),
-      "{fragment}"
-    );
+    assert!(fragment.contains("client_cert = \"held material `"), "{fragment}");
     assert!(fragment.contains("guest_tls_mode = \"mtls\""), "{fragment}");
     assert!(decoy.contains("endpoints:\n    - 10.5.0.6"), "{decoy}");
     assert!(decoy.contains("context: prod"), "{decoy}");
-    assert_eq!(adapted[0].materialized.len(), 3);
+    let (_, rule) = &adapted[0].rules[0];
+    let tls = rule.tls.values().next().expect("tls entry");
+    assert!(tls.client_cert.is_some() && tls.client_key.is_some() && tls.root_cert.is_some());
   }
 
   #[test]
@@ -475,8 +473,8 @@ mod tests {
       STANDARD.encode(b"CRT2"),
       STANDARD.encode(b"KEY2"),
     );
-    let dir = tempfile::tempdir().unwrap();
-    let adapted = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), dir.path()).unwrap();
+    let mut table = SandboxDecoys::new("/fixture".into());
+    let adapted = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), &mut table).unwrap();
     let (fragment, decoy) = parts(&adapted);
     assert!(fragment.contains("https://10.5.0.6:50000"), "{fragment}");
     assert!(fragment.contains("https://10.6.0.7:50000"), "{fragment}");
@@ -500,12 +498,12 @@ mod tests {
 
   #[test]
   fn url_endpoint_passes_through() {
-    let dir = tempfile::tempdir().unwrap();
+    let mut table = SandboxDecoys::new("/fixture".into());
     let adapted = adapt(
       Path::new(SOURCE),
       doc("      - https://omni.example:443\n").as_bytes(),
       &test_ca(),
-      dir.path(),
+      &mut table,
     )
     .unwrap();
     let (fragment, _) = parts(&adapted);
@@ -514,14 +512,14 @@ mod tests {
 
   #[test]
   fn missing_or_unknown_context_fails_closed() {
-    let dir = tempfile::tempdir().unwrap();
-    let err = adapt(Path::new(SOURCE), b"context:\ncontexts: {}\n", &test_ca(), dir.path()).unwrap_err();
+    let mut table = SandboxDecoys::new("/fixture".into());
+    let err = adapt(Path::new(SOURCE), b"context:\ncontexts: {}\n", &test_ca(), &mut table).unwrap_err();
     assert!(err.to_string().contains("missing `context`"), "{err}");
     let err = adapt(
       Path::new(SOURCE),
       b"context: nope\ncontexts:\n  prod:\n    endpoints: [10.5.0.6]\n",
       &test_ca(),
-      dir.path(),
+      &mut table,
     )
     .unwrap_err();
     assert!(err.to_string().contains("unknown context `nope`"), "{err}");
@@ -529,29 +527,29 @@ mod tests {
 
   #[test]
   fn empty_endpoints_or_half_identity_fails_closed() {
-    let dir = tempfile::tempdir().unwrap();
+    let mut table = SandboxDecoys::new("/fixture".into());
     let no_endpoints = doc("");
-    let err = adapt(Path::new(SOURCE), no_endpoints.as_bytes(), &test_ca(), dir.path()).unwrap_err();
+    let err = adapt(Path::new(SOURCE), no_endpoints.as_bytes(), &test_ca(), &mut table).unwrap_err();
     assert!(
       err.to_string().contains("context `prod`") && err.to_string().contains("nothing to substitute"),
       "{err}"
     );
     let auth = doc("      - 10.5.0.6\n").replace(&STANDARD.encode(b"CRT"), "");
-    let err = adapt(Path::new(SOURCE), auth.as_bytes(), &test_ca(), dir.path()).unwrap_err();
+    let err = adapt(Path::new(SOURCE), auth.as_bytes(), &test_ca(), &mut table).unwrap_err();
     assert!(
       err.to_string().contains("context `prod`") && err.to_string().contains("nothing to substitute"),
       "{err}"
     );
     let bad = doc("      - 10.5.0.6\n").replace("Q0E=", "not-base64");
-    let err = adapt(Path::new(SOURCE), bad.as_bytes(), &test_ca(), dir.path()).unwrap_err();
+    let err = adapt(Path::new(SOURCE), bad.as_bytes(), &test_ca(), &mut table).unwrap_err();
     assert!(err.to_string().contains("not valid base64"), "{err}");
   }
 
   #[test]
   fn alternative_auth_fails_closed() {
-    let dir = tempfile::tempdir().unwrap();
+    let mut table = SandboxDecoys::new("/fixture".into());
     let omni = "context: omni\ncontexts:\n  omni:\n    endpoints: [omni.example]\n    auth:\n      siderov1:\n        identity: me\n";
-    let err = adapt(Path::new(SOURCE), omni.as_bytes(), &test_ca(), dir.path()).unwrap_err();
+    let err = adapt(Path::new(SOURCE), omni.as_bytes(), &test_ca(), &mut table).unwrap_err();
     assert!(
       err.to_string().contains("context `omni`") && err.to_string().contains("`auth` block"),
       "{err}"
@@ -560,9 +558,9 @@ mod tests {
 
   #[test]
   fn nodes_carry_into_decoy() {
-    let dir = tempfile::tempdir().unwrap();
+    let mut table = SandboxDecoys::new("/fixture".into());
     let with_nodes = doc("      - 10.5.0.6\n").replace("    ca:", "    nodes:\n      - 10.5.0.7\n    ca:");
-    let adapted = adapt(Path::new(SOURCE), with_nodes.as_bytes(), &test_ca(), dir.path()).unwrap();
+    let adapted = adapt(Path::new(SOURCE), with_nodes.as_bytes(), &test_ca(), &mut table).unwrap();
     let (_, decoy) = parts(&adapted);
     assert!(decoy.contains("nodes:\n    - 10.5.0.7"), "{decoy}");
   }
@@ -578,8 +576,8 @@ mod tests {
     let body = format!(
       "context: prod\ncontexts:\n  prod:\n    endpoints:\n      - 10.5.0.6\n    ca: {prod_ca}\n    crt: {prod_crt}\n    key: {prod_key}\n  staging:\n    endpoints:\n      - 10.6.0.7\n    ca: {staging_ca}\n    crt: {staging_crt}\n    key: {staging_key}\n",
     );
-    let dir = tempfile::tempdir().unwrap();
-    let adapted = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), dir.path()).unwrap();
+    let mut table = SandboxDecoys::new("/fixture".into());
+    let adapted = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), &mut table).unwrap();
     let (fragment, decoy) = parts(&adapted);
     assert!(
       fragment.contains("https://10.5.0.6:50000") && fragment.contains("https://10.6.0.7:50000"),
@@ -604,8 +602,8 @@ mod tests {
       STANDARD.encode(b"CRT2"),
       STANDARD.encode(b"KEY2"),
     );
-    let dir = tempfile::tempdir().unwrap();
-    let err = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), dir.path()).expect_err("shared endpoint");
+    let mut table = SandboxDecoys::new("/fixture".into());
+    let err = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), &mut table).expect_err("shared endpoint");
     assert!(
       err
         .to_string()
@@ -623,8 +621,8 @@ mod tests {
       STANDARD.encode(b"CRT"),
       STANDARD.encode(b"KEY"),
     );
-    let dir = tempfile::tempdir().unwrap();
-    let adapted = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), dir.path()).unwrap();
+    let mut table = SandboxDecoys::new("/fixture".into());
+    let adapted = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), &mut table).unwrap();
     let (fragment, decoy) = parts(&adapted);
     assert!(fragment.contains("https://10.5.0.6:50000"), "prod is granted: {fragment}");
     assert!(!fragment.contains("omni.example"), "omni is not an allow entry: {fragment}");
@@ -634,12 +632,12 @@ mod tests {
 
   #[test]
   fn cleartext_endpoint_becomes_a_grant() {
-    let dir = tempfile::tempdir().unwrap();
+    let mut table = SandboxDecoys::new("/fixture".into());
     let adapted = adapt(
       Path::new(SOURCE),
       doc("      - http://10.5.0.6:50000\n").as_bytes(),
       &test_ca(),
-      dir.path(),
+      &mut table,
     )
     .unwrap();
     let (fragment, _) = parts(&adapted);
@@ -654,8 +652,8 @@ mod tests {
       STANDARD.encode(b"CRT-STAGING"),
       STANDARD.encode(b"KEY-STAGING"),
     );
-    let dir = tempfile::tempdir().unwrap();
-    let err = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), dir.path()).unwrap_err();
+    let mut table = SandboxDecoys::new("/fixture".into());
+    let err = adapt(Path::new(SOURCE), body.as_bytes(), &test_ca(), &mut table).unwrap_err();
     let text = err.to_string();
     assert!(text.contains("prod"), "{text}");
     assert!(text.contains("endpoints"), "{text}");

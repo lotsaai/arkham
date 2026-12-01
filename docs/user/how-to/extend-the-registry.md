@@ -51,35 +51,31 @@ When only the hosts need overriding, a names entry is the smaller change:
 hosts = ["https://ghe.corp.example"]
 ```
 
-## 4. Declare an OAuth2 token issuer
+## 4. Import an OAuth2 token issuer
 
-When the service issues its own tokens (an OAuth2 token endpoint instead of one static key), declare the flow so freshly issued tokens never reach the agent as real values.
-
-The two curation commands turn a vendor's own documents into the entry:
+When the service issues its own tokens (an OAuth2 token endpoint instead of one static key), import the issuer so freshly issued tokens never reach the agent as real values. Run the import from the project:
 
 ```sh
-# OIDC discovery: fetch and save the document, then map it
-arkham registry from-oidc issuer.json example EXAMPLE_TOKEN
+# OIDC discovery: fetch and save the document, then import it
+arkham registry from-oidc issuer.json example EXAMPLE_TOKEN --client-id my-client
 
-# OpenAPI: map every `type: oauth2` security scheme
-arkham registry from-openapi openapi.json example EXAMPLE_TOKEN
+# OpenAPI: import every `type: oauth2` security scheme
+arkham registry from-openapi openapi.json example EXAMPLE_TOKEN --client-id my-client
 ```
 
-Both print a `rules.d` TOML fragment to stdout. Review it, then drop it into `rules.d`. They never fetch at runtime and never touch the bundled table.
-
-For hand-written entries, the block is:
+A `client_credentials` issuer becomes a fnox lease:
 
 ```toml
-[providers.acme]
-env = ["ACME_TOKEN"]
-hosts = ["https://api.acme.example.com"]
-
-[providers.acme.oauth2]
-flow = "client_credentials"
-token_url = "https://auth.acme.example.com/oauth/token"
+[leases.example]
+type = "oauth2-client-credentials"
+token_url = "https://auth.example.com/oauth/token"
+client_id = "my-client"
+env_var = "EXAMPLE_TOKEN"
 ```
 
-With the flow declared, the proxy terminates TLS on the token endpoint and rewrites the response body: every `access_token` the issuer returns is replaced with a freshly minted decoy matching the rule's pattern. The agent holds the decoy; the proxy swaps it back on every later request. `expires_in` is logged at mint time; values are never logged.
+Store the client secret in fnox as `OAUTH2_CLIENT_SECRET`, and grant the token endpoint's host in a rule. arkham answers the agent's token request from the lease; the agent holds a decoy that swaps back on later requests to that host.
+
+An `authorization_code` issuer becomes a rule with an `oauth2` block in the project's arkham config. Store the refresh token as the rule's fnox secret. Set `access_key` in the `oauth2` block to a writable fnox secret for the access token. The agent runs the flow itself and receives decoys for both tokens. See [the registry reference](../reference/registry.md).
 
 ## 5. Preview the decoy
 

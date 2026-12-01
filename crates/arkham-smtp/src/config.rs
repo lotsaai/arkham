@@ -332,7 +332,7 @@ mod tests {
   use std::collections::BTreeMap;
   use std::path::PathBuf;
 
-  use arkham_config::{AppConfig, GuestTlsMode, HostTlsCfg, RootCert, resolve};
+  use arkham_config::{AppConfig, GuestTlsMode, HostTlsCfg, RootCert, SandboxDecoys, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use pretty_assertions::assert_eq;
   use secrecy::ExposeSecret as _;
@@ -350,7 +350,7 @@ mod tests {
     HostTlsCfg {
       client_cert: None,
       client_key: None,
-      root_cert,
+      root_cert: root_cert.map(Into::into),
       guest_tls_mode: GuestTlsMode::Mtls,
       guest_cert: Some(PathBuf::from("/in/cert.pem")),
       guest_key: Some(PathBuf::from("/in/key.pem")),
@@ -365,7 +365,7 @@ mod tests {
 
   /// The one rule, claimed by config the way serve resolves it, then parsed here.
   fn route(cfg: &AppConfig) -> crate::Result<SmtpRoute> {
-    let resolved = resolve(cfg, Smtp.schemes()).unwrap();
+    let resolved = resolve(cfg, Smtp.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap();
     let [rule] = resolved.connections.as_slice() else {
       panic!("one claimed rule, got {:?}", resolved.connections);
     };

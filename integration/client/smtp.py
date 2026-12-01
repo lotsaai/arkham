@@ -2,7 +2,7 @@
 """SMTP client for the compose demo.
 
 Uses the stdlib `smtplib`. The password is the decoy from SMTP_URL or
-SMTPS_URL. A reply that contains the real password fails the process.
+SMTPS_URL.
 """
 
 import os
@@ -11,7 +11,6 @@ import ssl
 import sys
 from urllib.parse import unquote, urlparse
 
-REAL = "arkham_real_smtp_pass"
 CA = "/certs/ca.crt"
 
 
@@ -20,19 +19,13 @@ def fail(message: str) -> None:
     sys.exit(1)
 
 
-def check(text: str) -> str:
-    if REAL in text:
-        fail(f"reply leaked the real password: {text}")
-    return text
-
-
 def auth_via(smtp: smtplib.SMTP, mechanism: str, user: str, password: str) -> tuple[int, str]:
     smtp.user = user
     smtp.password = password
     method = smtp.auth_plain if mechanism == "PLAIN" else smtp.auth_login
     code, resp = smtp.auth(mechanism, method)
     text = resp.decode("utf-8", "replace") if isinstance(resp, bytes) else str(resp)
-    return code, check(text)
+    return code, text
 
 
 def context() -> ssl.SSLContext:
@@ -62,7 +55,7 @@ def prove_direct(url: str) -> None:
         except smtplib.SMTPAuthenticationError as err:
             if err.smtp_code != 535:
                 fail(f"decoy refusal on 587 was {err.smtp_code}, expected 535")
-            print(f"decoy refused 587 {check(str(err))}")
+            print(f"decoy refused 587 {err}")
         else:
             fail("decoy authenticated on 587 without the proxy")
     finally:
@@ -79,7 +72,7 @@ def prove_direct(url: str) -> None:
         except smtplib.SMTPAuthenticationError as err:
             if err.smtp_code != 535:
                 fail(f"decoy refusal on 465 was {err.smtp_code}, expected 535")
-            print(f"decoy refused 465 {check(str(err))}")
+            print(f"decoy refused 465 {err}")
         else:
             fail("decoy authenticated on 465 without the proxy")
     finally:
@@ -99,7 +92,7 @@ def prove_submission(url: str) -> None:
         try:
             code, text = auth_via(early, "PLAIN", user, password)
         except smtplib.SMTPException as err:
-            text = check(str(err))
+            text = str(err)
             code = 0
         if code == 235:
             fail(f"AUTH before STARTTLS succeeded: {code} {text}")
@@ -133,7 +126,7 @@ def prove_submission(url: str) -> None:
         try:
             login.login(user, password)
         except smtplib.SMTPException as err:
-            fail(f"SMTP.login after STARTTLS failed: {check(str(err))}")
+            fail(f"SMTP.login after STARTTLS failed: {err}")
         print("login ok 235")
     finally:
         try:
@@ -164,7 +157,7 @@ def prove_submission(url: str) -> None:
         try:
             code, text = auth_via(wrong, "PLAIN", user, "not-the-password")
         except smtplib.SMTPException as err:
-            print(f"wrong refused {check(str(err))}")
+            print(f"wrong refused {err}")
         else:
             if code == 235:
                 fail(f"wrong password authenticated: {text}")
@@ -198,7 +191,7 @@ def prove_smtps(url: str) -> None:
         try:
             code, text = auth_via(wrong, "PLAIN", user, "not-the-password")
         except smtplib.SMTPException as err:
-            print(f"wrong refused {check(str(err))}")
+            print(f"wrong refused {err}")
         else:
             if code == 235:
                 fail(f"wrong password authenticated: {text}")

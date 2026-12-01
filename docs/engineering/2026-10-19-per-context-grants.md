@@ -34,6 +34,6 @@ One grant per context. The allow entry is the context's endpoint. In `/home/ivan
 
 Every `context/<name>.json` is rewritten and granted. A context that lists several servers gets one rule per server. CONNECT selects the context whose decoy fields it carries. A CONNECT that matches no grant is forwarded unchanged.
 
-## Old files
+## Material
 
-`write_state` removes a stale file whose name starts with `kube-`, `talos-`, `ssh-`, `git-`, or `nats-` when that name is not in the current set. `load_or_generate_client_pair` mints a pair for a new label on first use.
+The real key and certificate material an adapter reads stays in memory under a name derived from the label; nothing is written. A label's guest pair and decoy keys live in the sandbox's decoy table, so preparing the sandbox again hands it the same ones, and a label that is gone stops granting with the next preparation.

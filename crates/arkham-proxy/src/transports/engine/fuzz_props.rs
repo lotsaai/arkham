@@ -171,7 +171,7 @@ proptest! {
       pattern: None,
       oauth2: None,
     }];
-    let mut m = Raw::new(&grants, Scheme::Tcp, "h", 1, Direction::Downstream);
+    let mut m = Raw::new(&grants, Scheme::Tcp, "h", 1);
     let mid = FAKE.len() / 2;
     let mut data = pre.clone();
     data.extend_from_slice(&FAKE.as_bytes()[..mid]);

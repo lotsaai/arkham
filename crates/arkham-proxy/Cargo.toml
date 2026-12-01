@@ -11,6 +11,7 @@ publish = false
 base64 = { workspace = true }
 bytes = { workspace = true }
 arkham-config = { workspace = true }
+arkham-fnox = { workspace = true }
 arkham-pki = { workspace = true }
 arkham-plugin = { workspace = true }
 arkham-transport = { workspace = true }
@@ -19,6 +20,7 @@ httparse = { workspace = true }
 rama = { workspace = true, features = ["boring", "tcp", "haproxy"] }
 rustls = { workspace = true }
 secrecy = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -33,7 +35,10 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
+quint-connect = { workspace = true }
+serde = { workspace = true }
 tempfile = { workspace = true }
+test-context = { workspace = true }
 
 [lints]
 workspace = true

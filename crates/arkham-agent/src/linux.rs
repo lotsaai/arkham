@@ -3,25 +3,15 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use arkham_config::WriteProfile;
-use arkham_sandbox::{join_session, peer_uid_allowed, session_exit};
-use arkham_session_protocol::{RegisterRequest, RegisterResponse, daemon_socket_path, read_line, trusted_socket, write_line};
+use arkham_sandbox::{join_session, session_exit};
+use arkham_session_protocol::{
+  ControlRequest, RegisterRequest, RegisterResponse, connect_daemon, decode_response, encode_request, read_line, write_line,
+};
 
 use crate::{Error, Result};
 
 pub(crate) async fn agent(profile: WriteProfile, workspace: Option<&Path>, command: &[OsString]) -> Result<()> {
-  let socket = daemon_socket_path()?;
-  trusted_socket(&socket)?;
-  let mut stream = tokio::net::UnixStream::connect(&socket).await.map_err(|source| {
-    tracing::debug!(%source, "no host daemon");
-    arkham_session_protocol::Error::NoDaemon
-  })?;
-  let cred = stream.peer_cred().map_err(|source| {
-    tracing::debug!(%source, "daemon peer credentials");
-    arkham_session_protocol::Error::SocketOwner
-  })?;
-  if !peer_uid_allowed(cred.uid(), rustix::process::getuid().as_raw()) {
-    return Err(arkham_session_protocol::Error::SocketOwner.into());
-  }
+  let mut stream = connect_daemon().await?;
   let cwd = canonical_workspace(workspace)?;
   let env = std::env::vars_os()
     .map(|(key, value)| {
@@ -34,28 +24,21 @@ pub(crate) async fn agent(profile: WriteProfile, workspace: Option<&Path>, comma
       Ok((key, value))
     })
     .collect::<Result<_>>()?;
-  let request = RegisterRequest { cwd, profile, env };
-  let bytes = serde_json::to_vec(&request).map_err(|source| arkham_session_protocol::Error::ControlMessage { source })?;
-  write_line(&mut stream, &bytes).await?;
-  let line = read_line(&mut stream).await?;
-  let response: RegisterResponse =
-    serde_json::from_slice(&line).map_err(|source| arkham_session_protocol::Error::ControlMessage { source })?;
-  let cgroup = match response {
+  let request = ControlRequest::Register(RegisterRequest { cwd, profile, env });
+  write_line(&mut stream, &encode_request(&request)?).await?;
+  let cgroup = match decode_response(&read_line(&mut stream).await?)? {
     RegisterResponse::Join { cgroup } => cgroup,
     RegisterResponse::Rejected { error } => return Err(Error::DaemonRejected { detail: error }),
-    RegisterResponse::Ready { .. } => return Err(arkham_session_protocol::Error::NoDaemon.into()),
+    RegisterResponse::Ready { .. } | RegisterResponse::Reloaded { .. } => return Err(arkham_session_protocol::Error::NoDaemon.into()),
   };
   let restore = session_exit(&cgroup)?;
   join_session(&cgroup).await?;
   let mut placement = SelfPlacement(Some(restore));
   write_line(&mut stream, b"activate").await?;
-  let line = read_line(&mut stream).await?;
-  let response: RegisterResponse =
-    serde_json::from_slice(&line).map_err(|source| arkham_session_protocol::Error::ControlMessage { source })?;
-  let plan = match response {
+  let plan = match decode_response(&read_line(&mut stream).await?)? {
     RegisterResponse::Ready { plan } => plan,
     RegisterResponse::Rejected { error } => return Err(Error::DaemonRejected { detail: error }),
-    RegisterResponse::Join { .. } => return Err(arkham_session_protocol::Error::NoDaemon.into()),
+    RegisterResponse::Join { .. } | RegisterResponse::Reloaded { .. } => return Err(arkham_session_protocol::Error::NoDaemon.into()),
   };
   let executable = std::env::current_exe()?;
   let mut child = arkham_sandbox::spawn(&plan, command, &executable).await?;

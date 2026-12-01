@@ -20,8 +20,10 @@
 
 #![cfg(test)]
 
-use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -127,8 +129,23 @@ impl Drop for TestCgroup {
   }
 }
 
-/// A `ProxyState` with the given grants.
+/// The names the tests' grants state resolve to the loopback stubs.
+fn loopback_names() -> BTreeMap<String, Vec<IpAddr>> {
+  ["testebpf.invalid", "testcgroup.invalid"]
+    .into_iter()
+    .map(|name| (name.to_string(), vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]))
+    .collect()
+}
+
+/// A `ProxyState` with the given grants. It registers no project, so its
+/// state directory is only read.
 fn state_with(grants: Vec<Grant>, ca: &arkham_pki::CertAuthority) -> Arc<ProxyState> {
+  let state_dir = tempfile::tempdir().unwrap();
+  state_in(grants, ca, state_dir.path())
+}
+
+/// [`state_with`] keeping its sandbox store in `state_dir`.
+fn state_in(grants: Vec<Grant>, ca: &arkham_pki::CertAuthority, state_dir: &Path) -> Arc<ProxyState> {
   Arc::new(
     ProxyState::new(
       ResolvedConfig {
@@ -137,10 +154,12 @@ fn state_with(grants: Vec<Grant>, ca: &arkham_pki::CertAuthority) -> Arc<ProxySt
           handoff_socket: None,
           handoff_uid: None,
           ca_file: None,
+          state_dir: Some(state_dir.to_path_buf()),
           ssh_host_key: None,
           ssh_known_hosts: None,
           root_certs: Vec::new(),
           handshake_timeout_secs: 10,
+          resolve: loopback_names(),
         },
         grants,
         connections: Vec::new(),
@@ -275,7 +294,7 @@ async fn tcp_mitm(dst: std::net::IpAddr) {
         port: stub_port,
         client_cert: None,
         client_key: None,
-        root_cert: Some(bundle),
+        root_cert: Some(bundle.into()),
         guest_tls: arkham_config::GuestTlsMode::Tls,
       }],
       pattern: None,
@@ -317,7 +336,11 @@ async fn tcp_mitm(dst: std::net::IpAddr) {
   let mut roots = rustls::RootCertStore::empty();
   roots.add(ca_der).unwrap();
   let connector = tokio_rustls::TlsConnector::from(Arc::new(
-    rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth(),
+    rustls::ClientConfig::builder_with_provider(arkham_pki::crypto_provider())
+      .with_safe_default_protocol_versions()
+      .expect("tls versions")
+      .with_root_certificates(roots)
+      .with_no_client_auth(),
   ));
 
   let tcp = match tokio::time::timeout(
@@ -380,7 +403,7 @@ fn cgroup_grant(port: u16, bundle: PathBuf) -> Grant {
       port,
       client_cert: None,
       client_key: None,
-      root_cert: Some(bundle),
+      root_cert: Some(bundle.into()),
       guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
@@ -395,10 +418,12 @@ fn resolved_with(grants: Vec<Grant>) -> ResolvedConfig {
       handoff_socket: None,
       handoff_uid: None,
       ca_file: None,
+      state_dir: None,
       ssh_host_key: None,
       ssh_known_hosts: None,
       root_certs: Vec::new(),
       handshake_timeout_secs: 10,
+      resolve: loopback_names(),
     },
     grants,
     connections: Vec::new(),
@@ -482,21 +507,27 @@ async fn ebpf_live_cgroup_selects_the_project() {
   let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&stub_cert.server_config));
   let stub = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await.unwrap();
   let stub_port = stub.local_addr().unwrap().port();
-  let state = state_with(Vec::new(), &ca);
+  let state = state_in(Vec::new(), &ca, dir.path());
   let home = std::fs::read_to_string("/proc/self/cgroup").unwrap();
   let home = home.lines().find_map(|line| line.strip_prefix("0::")).unwrap();
   let home = std::path::Path::new("/sys/fs/cgroup").join(home.trim_start_matches('/'));
   let parent = TestCgroup::create("cgroup-select");
-  let registered = parent.path().join("registered");
-  let other = parent.path().join("other");
+  // Projects sit one level below their sandbox, as a sandbox's project
+  // cgroups do under the capture attach point.
+  let sandbox = parent.path().join("sandbox");
+  let registered = sandbox.join("registered");
+  let other = sandbox.join("other");
+  std::fs::create_dir(&sandbox).unwrap();
   std::fs::create_dir(&registered).unwrap();
   std::fs::create_dir(&other).unwrap();
-  let registered_id = {
-    use std::os::unix::fs::MetadataExt as _;
-    std::fs::metadata(&registered).unwrap().ino()
-  };
+  let sandbox_id = std::fs::metadata(&sandbox).unwrap().ino();
+  let registered_id = std::fs::metadata(&registered).unwrap().ino();
+  let stored = state.store().sandbox(sandbox_id);
+  stored.create().unwrap();
+  let project = stored.project(registered_id);
+  project.create().unwrap();
   state
-    .register_project(registered_id, resolved_with(vec![cgroup_grant(stub_port, bundle)]), &ca)
+    .register_project(&project, resolved_with(vec![cgroup_grant(stub_port, bundle)]), None, &ca)
     .unwrap();
 
   let capture = attach_capture(
@@ -510,7 +541,11 @@ async fn ebpf_live_cgroup_selects_the_project() {
   let mut roots = rustls::RootCertStore::empty();
   roots.add(ca_der).unwrap();
   let connector = tokio_rustls::TlsConnector::from(Arc::new(
-    rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth(),
+    rustls::ClientConfig::builder_with_provider(arkham_pki::crypto_provider())
+      .with_safe_default_protocol_versions()
+      .expect("tls versions")
+      .with_root_certificates(roots)
+      .with_no_client_auth(),
   ));
   let dst = SocketAddr::from((DST, stub_port));
 
@@ -525,6 +560,7 @@ async fn ebpf_live_cgroup_selects_the_project() {
   std::fs::write(home.join("cgroup.procs"), std::process::id().to_string()).unwrap();
   std::fs::remove_dir(&registered).unwrap();
   std::fs::remove_dir(&other).unwrap();
+  std::fs::remove_dir(&sandbox).unwrap();
   stop_capture(capture).await;
 }
 

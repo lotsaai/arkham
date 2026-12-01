@@ -75,9 +75,8 @@ impl AmqpRoute {
   ///
   /// # Errors
   ///
-  /// Returns an error when a leg cannot be settled, read, or written, or
-  /// when the real password cannot fit the minimum frame. Malformed guest
-  /// traffic closes quietly instead.
+  /// Returns an error when a leg cannot be settled, read, or written.
+  /// Malformed guest traffic closes quietly instead.
   pub(crate) async fn serve_stream(&self, guest: Box<dyn GuestStream>, conn: Conn<'_>) -> Result<(), TransportError> {
     let Some(opened) = open_flagged(guest, &conn, &self.scope).await? else {
       return Ok(());
@@ -93,13 +92,7 @@ where
   G: AsyncRead + AsyncWrite + Unpin,
   S: AsyncRead + AsyncWrite + Unpin,
 {
-  let wire = |dir, swap| {
-    AmqpWire::new(&route.scope, &route.label, dir, swap).map_err(|source| TransportError::Protocol {
-      protocol: "amqp",
-      source: Box::new(source),
-    })
-  };
-  let mut downstream = wire(Direction::Downstream, true)?;
-  let mut upstream = wire(Direction::Upstream, false)?;
+  let mut downstream = AmqpWire::new(&route.scope, &route.label, Direction::Downstream, true);
+  let mut upstream = AmqpWire::new(&route.scope, &route.label, Direction::Upstream, false);
   relay_guarded(guest, server, &mut downstream, &mut upstream, &[], &[]).await
 }

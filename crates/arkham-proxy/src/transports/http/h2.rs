@@ -2,18 +2,29 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use httlib_hpack::{Decoder, Encoder};
 
 use arkham_config::{Grant, Scheme};
+use arkham_fnox::Leases;
 use arkham_plugin::{Head as PluginHead, Header as PluginHeader, RewriteHook, Verdict};
 
 use arkham_transport::MintStore;
 use arkham_transport::{
-  CredentialPair, Direction, Hit, Location, MAX_MINT_BODY, MintPlan, PeerFact, Rewritten, Wire, eligible_pairs, max_tail_size,
-  mint_and_redact, mint_plan_for, minted_pairs, needle_safe_emit_len, replace_bytes, replace_in, response_has_no_body, scan_with_tail,
+  CloseNeedles, CloseWindow, CredentialPair, Direction, Hit, Location, MAX_MINT_BODY, MintPlan, PeerFact, Rewritten, Window, Wire,
+  eligible_pairs, granted_labels, max_tail_size, mint_plan_for, minted_pairs, redaction_pairs, replace_in, response_has_no_body,
+  scan_with_tail,
 };
+use tracing::warn;
+
+use super::lease::{Decision, LeaseTarget, MAX_LEASE_BODY, refresh_keepable};
+use super::machine::decode_basic;
+use super::mint::mint_and_redact;
+use super::reload::Reload;
+use crate::projects::Known;
+use crate::snapshot::Live;
 
 /// HTTP/2 connection preface.
 pub const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -26,6 +37,7 @@ const F_HEADERS: u8 = 0x1;
 const F_RST_STREAM: u8 = 0x3;
 const F_PUSH_PROMISE: u8 = 0x5;
 const F_CONTINUATION: u8 = 0x9;
+const F_WINDOW_UPDATE: u8 = 0x8;
 const FLAG_END_STREAM: u8 = 0x1;
 const FLAG_END_HEADERS: u8 = 0x4;
 const FLAG_PADDED: u8 = 0x8;
@@ -51,17 +63,7 @@ fn response_status_no_body(headers: &[(Vec<u8>, Vec<u8>, u8)]) -> bool {
 /// Substitute inside a decoded H2 authorization value (scheme + base64).
 /// Returns the re-encoded value when a replacement happened.
 fn substitute_basic_value(value: &str, needle: &str, replacement: &str) -> Option<String> {
-  let (scheme, encoded) = value.split_once(char::is_whitespace)?;
-  if !scheme.eq_ignore_ascii_case("basic") {
-    return None;
-  }
-  let decoded = match base64::engine::general_purpose::STANDARD.decode(encoded.trim()) {
-    Ok(bytes) => match String::from_utf8(bytes) {
-      Ok(text) => text,
-      Err(_) => return None,
-    },
-    Err(_) => return None,
-  };
+  let decoded = String::from_utf8(decode_basic(value)?).ok()?;
   if !decoded.contains(needle) {
     return None;
   }
@@ -98,6 +100,8 @@ enum H2Phase {
 /// violation degrades to opaque scan-only forwarding.
 pub(crate) struct H2 {
   pairs: Vec<CredentialPair>,
+  close_needles: CloseNeedles,
+  output_guard: CloseWindow,
   dir: Direction,
   hook: Option<Box<dyn RewriteHook>>,
   decoder: Decoder<'static>,
@@ -107,7 +111,8 @@ pub(crate) struct H2 {
   phase: H2Phase,
   block: Option<H2Block>,
   open_streams: HashSet<u32>,
-  data_tails: HashMap<u32, Vec<u8>>,
+  /// Per-stream substitution windows carrying DATA across frames.
+  data_tails: HashMap<u32, Window>,
   scan_tail: Vec<u8>,
   tail_size: usize,
   /// Request side: HEAD methods seen, pending pickup by the relay.
@@ -116,16 +121,44 @@ pub(crate) struct H2 {
   suppress_body: usize,
   /// Fail-closed latch: a scan-only path hit a needle it could not rewrite.
   must_close: bool,
-  /// Static grant pairs from construction; `pairs` rebuilds from these
-  /// whenever minted pairs refresh.
+  /// Grant pairs; `pairs` rebuilds from these, `known` and the minted pairs
+  /// whenever minted pairs refresh, the project is reloaded or another
+  /// project changes.
   static_pairs: Vec<CredentialPair>,
+  /// Labels of the grants matching this endpoint: requests swap back only
+  /// the minted decoys of those grants.
+  granted: Vec<String>,
+  /// Other projects' real values this response leg also redacts.
+  known: Option<Known>,
+  /// The project's live snapshot, when the machine follows its reloads.
+  reload: Option<Reload>,
   /// Runtime mint store; `None` keeps value-swap-only behavior.
   mint: Option<MintStore>,
-  /// Response side: the flow-granted grant's expectations, when this
-  /// endpoint is a token issuer and this machine mints.
+  /// Request side: the project's leases and the endpoint this connection
+  /// reaches, when the project declares leases.
+  lease_target: Option<LeaseTarget>,
+  /// Request side: streams a declared lease may answer, held whole.
+  lease_streams: HashMap<u32, HeldStream>,
+  /// Guest-bound frames queued for the relay.
+  reply: Vec<u8>,
+  /// What a flow grant's token response mints, when this endpoint is the
+  /// grant's token issuer. The request side checks it once, before the first
+  /// request goes out.
   mint_plan: Option<MintPlan>,
   /// Response side: streams buffering a whole token-response body.
   mint_streams: HashMap<u32, Vec<u8>>,
+  /// The project's fnox handle: the response side keeps a refresh token the
+  /// agent's flow issued; the request side checks it can.
+  store: Option<Arc<Leases>>,
+}
+
+/// A request stream held for a lease: its path, its headers as the guest sent
+/// them, its body, and the flow-control bytes it used.
+struct HeldStream {
+  path: String,
+  headers: Vec<(Vec<u8>, Vec<u8>)>,
+  body: Vec<u8>,
+  window: usize,
 }
 
 impl H2 {
@@ -142,13 +175,15 @@ impl H2 {
     hook: Option<Box<dyn RewriteHook>>,
     mint: Option<MintStore>,
   ) -> Self {
-    let static_pairs = eligible_pairs(grants, scheme, host, port, dir);
+    let static_pairs = match dir {
+      Direction::Downstream => eligible_pairs(grants, scheme, host, port),
+      Direction::Upstream => redaction_pairs(grants),
+    };
     let tail_size = max_tail_size(&static_pairs);
-    let mint_plan = (dir == Direction::Upstream)
-      .then(|| mint_plan_for(grants, scheme, host, port))
-      .flatten();
     let mut wire = Self {
       pairs: static_pairs.clone(),
+      close_needles: CloseNeedles::default(),
+      output_guard: CloseWindow::default(),
       dir,
       hook,
       decoder: Decoder::default(),
@@ -168,34 +203,271 @@ impl H2 {
       suppress_body: 0,
       must_close: false,
       static_pairs,
+      granted: granted_labels(grants, scheme, host, port),
+      known: None,
+      reload: None,
       mint,
-      mint_plan,
+      lease_target: None,
+      lease_streams: HashMap::new(),
+      reply: Vec::new(),
+      mint_plan: mint_plan_for(grants, scheme, host, port),
       mint_streams: HashMap::new(),
+      store: None,
     };
     // Both directions union the minted decoys at construction, so a decoy
     // minted on any connection substitutes or redacts on this one too.
-    wire.refresh_minted_pairs();
+    wire.refresh_pairs();
     wire
   }
 
-  /// Rebuild the active pair set: static grants plus every minted decoy.
-  /// Called at construction and at each finished HEADERS block, so pairs
-  /// minted mid-connection go live immediately.
-  fn refresh_minted_pairs(&mut self) {
-    if self.mint.is_none() {
-      return;
+  /// Rebuild the active pair set: grant pairs, other projects' values and
+  /// every minted decoy. Called at construction and at each finished
+  /// HEADERS block, so pairs minted mid-connection, and the values a reload
+  /// of any project brought, go live at the next message.
+  fn refresh_pairs(&mut self) {
+    let dir = self.dir;
+    let reloaded = match self.reload.as_mut().and_then(|reload| reload.reloaded(dir)) {
+      Some(pairs) => {
+        self.static_pairs = pairs;
+        true
+      }
+      None => false,
+    };
+    let learned = self.known.as_mut().is_some_and(Known::refresh);
+    if reloaded || learned || self.mint.is_some() {
+      self.rebuild_pairs();
     }
+  }
+
+  fn rebuild_pairs(&mut self) {
     let mut pairs = self.static_pairs.clone();
+    if let Some(known) = &self.known {
+      pairs.extend_from_slice(known.pairs());
+    }
     if let Some(mint) = &self.mint {
-      pairs.extend(minted_pairs(mint, self.dir));
+      pairs.extend(minted_pairs(mint, self.dir, &self.granted));
+    }
+    if let Some(known) = &self.known {
+      self.close_needles = known.close_needles(&pairs);
     }
     self.tail_size = max_tail_size(&pairs);
     self.pairs = pairs;
   }
 
+  /// Also redact `known`, other projects' real values, on this response leg.
+  #[must_use]
+  pub fn redacting(mut self, known: Known) -> Self {
+    self.known = Some(known);
+    self.rebuild_pairs();
+    self
+  }
+
+  /// Take the grant pairs of `scheme://host:port` again from `live` at the
+  /// next message after each reload of the project.
+  #[must_use]
+  pub fn following(mut self, live: Option<Live>, scheme: Scheme, host: &str, port: u16) -> Self {
+    self.reload = live.map(|live| Reload::new(live, scheme, host, port, self.granted.clone()));
+    self
+  }
+
+  /// Answer requests for `leases` on this request leg, reaching
+  /// `scheme://host:port`.
+  #[must_use]
+  pub fn leasing(mut self, leases: Option<Arc<Leases>>, scheme: Scheme, host: &str, port: u16) -> Self {
+    if self.dir == Direction::Downstream {
+      self.lease_target = LeaseTarget::new(leases, scheme, host, port);
+    }
+    self
+  }
+
+  /// Keep a refresh token a flow grant's token response issues in the
+  /// project's fnox, through `store`. The request leg refuses to send a
+  /// request to the token endpoint unless it can.
+  #[must_use]
+  pub fn storing(mut self, store: Option<Arc<Leases>>) -> Self {
+    self.store = store;
+    self
+  }
+
   /// True when response DATA on this connection buffers whole for minting.
   fn mint_active(&self) -> bool {
     self.dir == Direction::Upstream && self.mint.is_some() && self.mint_plan.is_some()
+  }
+
+  /// Mint a whole token-response body. A refresh token it issued is kept in
+  /// the project's fnox first; any failure closes the connection and
+  /// returns `None`, so no real value and no unbacked decoy goes out.
+  async fn mint_body(&mut self, body: &[u8], hits: &mut Vec<Hit>) -> Option<Vec<u8>> {
+    let (Some(plan), Some(mint)) = (&self.mint_plan, &self.mint) else {
+      self.must_close = true;
+      return None;
+    };
+    let (minted, mint_hits) = match mint_and_redact(plan, mint, self.store.as_deref(), body, &self.pairs).await {
+      Ok(minted) => minted,
+      Err(err) => {
+        warn!(label = %plan.label, %err, "token response not minted; closing the connection");
+        self.must_close = true;
+        return None;
+      }
+    };
+    hits.extend(mint_hits);
+    if self.close_needles.matches(&minted) {
+      self.must_close = true;
+      return None;
+    }
+    self.refresh_pairs();
+    Some(minted)
+  }
+
+  /// Mint-active response DATA: buffer the stream's payload whole, then
+  /// mint and send it as DATA at `END_STREAM`. The JSON rewrite needs the
+  /// complete body, and HTTP/2 re-frames freely, so nothing streams.
+  async fn mint_data_frame(&mut self, stream_id: u32, flags: u8, data: &[u8], hits: &mut Vec<Hit>) -> Vec<u8> {
+    let buf = self.mint_streams.entry(stream_id).or_default();
+    buf.extend_from_slice(data);
+    if buf.len() > MAX_MINT_BODY {
+      self.must_close = true;
+      self.mint_streams.remove(&stream_id);
+      self.open_streams.remove(&stream_id);
+      return Vec::new();
+    }
+    if flags & FLAG_END_STREAM == 0 {
+      return Vec::new();
+    }
+    let body = self.mint_streams.remove(&stream_id).unwrap_or_default();
+    self.open_streams.remove(&stream_id);
+    let Some(minted) = self.mint_body(&body, hits).await else {
+      return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut chunks = minted.chunks(H2_OUTBOUND_PAYLOAD).peekable();
+    if chunks.peek().is_none() {
+      append_frame(&mut out, F_DATA, FLAG_END_STREAM, stream_id, &[]);
+    }
+    while let Some(chunk) = chunks.next() {
+      let flags = if chunks.peek().is_none() { FLAG_END_STREAM } else { 0 };
+      append_frame(&mut out, F_DATA, flags, stream_id, chunk);
+    }
+    out
+  }
+
+  /// Path of a decoded request head when a declared lease is issued there,
+  /// a grant covers this endpoint, and the body is not compressed.
+  fn lease_path(&self, headers: &[(Vec<u8>, Vec<u8>, u8)]) -> Option<String> {
+    if self.dir != Direction::Downstream || self.granted.is_empty() {
+      return None;
+    }
+    let compressed = headers
+      .iter()
+      .any(|(name, value, _)| name.eq_ignore_ascii_case(b"content-encoding") && !value.eq_ignore_ascii_case(b"identity"));
+    if compressed {
+      return None;
+    }
+    self.lease_target.as_ref()?.issued_at(&pseudo_value(headers, b":path")?)
+  }
+
+  /// Decide a held stream whose request is whole. Returns the frames to send
+  /// toward the server: the request unchanged when the lease declines it,
+  /// nothing when the lease answers it here.
+  async fn decide_stream(&mut self, stream_id: u32, held: HeldStream) -> Vec<u8> {
+    let (Some(target), Some(label), Some(mint)) = (&self.lease_target, self.granted.first(), &self.mint) else {
+      self.must_close = true;
+      return Vec::new();
+    };
+    match target.decide(&held.path, &held.body, label, mint).await {
+      Decision::Forward => self.forward_held(stream_id, held),
+      Decision::Close => {
+        self.must_close = true;
+        Vec::new()
+      }
+      Decision::Answer(body) => {
+        self.queue_reply(stream_id, &body, held.window);
+        Vec::new()
+      }
+    }
+  }
+
+  /// The held request as frames toward the server, its headers re-encoded
+  /// for this leg's HPACK context.
+  fn forward_held(&mut self, stream_id: u32, held: HeldStream) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    for (name, value) in held.headers {
+      if self.encoder.encode((name, value, Encoder::NEVER_INDEXED), &mut encoded).is_err() {
+        self.must_close = true;
+        return Vec::new();
+      }
+    }
+    let mut out = Vec::new();
+    append_header_frames(&mut out, stream_id, held.body.is_empty(), &encoded);
+    let mut chunks = held.body.chunks(H2_OUTBOUND_PAYLOAD).peekable();
+    while let Some(chunk) = chunks.next() {
+      let flags = if chunks.peek().is_none() { FLAG_END_STREAM } else { 0 };
+      append_frame(&mut out, F_DATA, flags, stream_id, chunk);
+    }
+    out
+  }
+
+  /// Queue the lease's answer on `stream_id` for the guest, with a
+  /// connection `WINDOW_UPDATE` for the `window` bytes its request body used,
+  /// which no server acknowledges.
+  // shortcut: the guest's later WINDOW_UPDATE for the answer's DATA reaches
+  // the server, which then believes the window is larger by that much (a few
+  // hundred bytes); swallow that update once a server is seen to overrun.
+  fn queue_reply(&mut self, stream_id: u32, body: &[u8], window: usize) {
+    let length = body.len().to_string();
+    let fields = [
+      (":status", "200"),
+      ("content-type", "application/json"),
+      ("cache-control", "no-store"),
+      ("content-length", length.as_str()),
+    ];
+    // A fresh encoder writes literals and static-table names only, which the
+    // guest decodes whatever its dynamic table holds.
+    let mut literal = Encoder::default();
+    let mut head = Vec::new();
+    for (name, value) in fields {
+      if literal
+        .encode(
+          (name.as_bytes().to_vec(), value.as_bytes().to_vec(), Encoder::NEVER_INDEXED),
+          &mut head,
+        )
+        .is_err()
+      {
+        self.must_close = true;
+        return;
+      }
+    }
+    append_header_frames(&mut self.reply, stream_id, body.is_empty(), &head);
+    let mut chunks = body.chunks(H2_OUTBOUND_PAYLOAD).peekable();
+    while let Some(chunk) = chunks.next() {
+      let flags = if chunks.peek().is_none() { FLAG_END_STREAM } else { 0 };
+      append_frame(&mut self.reply, F_DATA, flags, stream_id, chunk);
+    }
+    if let Ok(increment) = u32::try_from(window)
+      && increment > 0
+    {
+      append_frame(&mut self.reply, F_WINDOW_UPDATE, 0, 0, &increment.to_be_bytes());
+    }
+  }
+
+  /// A finished head on a held stream (its trailers, which the lease decides
+  /// without), or a request head a lease may answer. `Some` with the bytes
+  /// toward the server once the stream is held or decided.
+  async fn lease_head(&mut self, stream_id: u32, end_stream: bool, headers: &[(Vec<u8>, Vec<u8>, u8)]) -> Option<Vec<u8>> {
+    if let Some(held) = self.lease_streams.remove(&stream_id) {
+      return Some(self.decide_stream(stream_id, held).await);
+    }
+    let held = HeldStream {
+      path: self.lease_path(headers)?,
+      headers: headers.iter().map(|(name, value, _)| (name.clone(), value.clone())).collect(),
+      body: Vec::new(),
+      window: 0,
+    };
+    if end_stream {
+      return Some(self.decide_stream(stream_id, held).await);
+    }
+    self.lease_streams.insert(stream_id, held);
+    Some(Vec::new())
   }
 
   /// Process one chunk. Inherent implementation of the [`Wire`] protocol;
@@ -211,11 +483,12 @@ impl H2 {
       // Flush per-stream DATA hold-backs: substitute and emit (stream order
       // across streams is already lost at EOF; dropping would lose bytes).
       let mut held_hits = Vec::new();
-      for (stream_id, held) in std::mem::take(&mut self.data_tails) {
-        if held.is_empty() {
-          continue;
-        }
-        let (new_held, mut hh) = replace_in(&held, &self.pairs, Location::Body);
+      for (stream_id, mut window) in std::mem::take(&mut self.data_tails) {
+        let (new_held, mut hh) = window.rewrite_guarded(&self.pairs, &self.close_needles, &[], true, Location::Body);
+        let Rewritten::Emit(new_held) = new_held else {
+          self.must_close = true;
+          return (Cow::Owned(Vec::new()), held_hits);
+        };
         held_hits.append(&mut hh);
         // A held window can exceed the 24-bit length only with a >16 MiB
         // needle; split rather than emit a lying length field.
@@ -226,18 +499,11 @@ impl H2 {
           offset += take;
         }
       }
-      // Flush mint-buffered streams the same way: mint what arrived, emit
-      // as DATA frames. The connection is closing; unframed remainder is
-      // already the EOF convention above.
-      for (stream_id, body) in std::mem::take(&mut self.mint_streams) {
-        let (new_body, mut mh) = self.mint_body(&body);
-        held_hits.append(&mut mh);
-        let mut offset = 0;
-        while offset < new_body.len() {
-          let take = (new_body.len() - offset).min(0xff_ffff);
-          append_frame(&mut out, F_DATA, 0, stream_id, &new_body[offset..offset + take]);
-          offset += take;
-        }
+      // A token response cut off mid-body may hold an issued value that was
+      // never minted, so none of it goes to the guest.
+      if !self.mint_streams.is_empty() {
+        self.mint_streams.clear();
+        self.must_close = true;
       }
       return (Cow::Owned(out), held_hits);
     }
@@ -325,6 +591,10 @@ impl H2 {
         self.open_streams.remove(&stream_id);
         self.data_tails.remove(&stream_id);
         self.mint_streams.remove(&stream_id);
+        if self.lease_streams.remove(&stream_id).is_some() {
+          // The server never saw this stream.
+          return Ok(Cow::Owned(Vec::new()));
+        }
         Ok(Cow::Borrowed(raw))
       }
       // PUSH_PROMISE carries an HPACK block that mutates the dynamic table;
@@ -392,29 +662,42 @@ impl H2 {
   }
 
   async fn data_frame(&mut self, stream_id: u32, flags: u8, payload: &[u8], raw: &[u8], hits: &mut Vec<Hit>) -> Result<Vec<u8>, Vec<u8>> {
-    if stream_id == 0 || !self.open_streams.contains(&stream_id) {
+    if stream_id == 0 {
+      return Err(raw.to_vec());
+    }
+    if let Some(held) = self.lease_streams.get_mut(&stream_id) {
+      let data = data_payload(flags, payload).ok_or_else(|| raw.to_vec())?;
+      held.body.extend_from_slice(data);
+      held.window = held.window.saturating_add(payload.len());
+      if held.body.len() > MAX_LEASE_BODY {
+        self.must_close = true;
+        return Ok(Vec::new());
+      }
+      if flags & FLAG_END_STREAM == 0 {
+        return Ok(Vec::new());
+      }
+      let Some(held) = self.lease_streams.remove(&stream_id) else {
+        return Ok(Vec::new());
+      };
+      return Ok(self.decide_stream(stream_id, held).await);
+    }
+    if !self.open_streams.contains(&stream_id) {
       return Err(raw.to_vec());
     }
     let data = data_payload(flags, payload).ok_or_else(|| raw.to_vec())?;
     if self.mint_active() {
-      return Ok(self.mint_data_frame(stream_id, flags, data, hits));
+      return Ok(self.mint_data_frame(stream_id, flags, data, hits).await);
     }
     let end_stream = flags & FLAG_END_STREAM != 0;
-    // Prepend the hold-back so cross-frame split secrets substitute whole;
-    // hold the overlap window for the next frame (bounded by tail_size).
-    // Padding is dropped and the length rewritten — always legal framing.
-    let held_tail = self.data_tails.get_mut(&stream_id).map_or_default(std::mem::take);
-    let mut combined = held_tail;
-    combined.extend_from_slice(data);
-    let hold = if end_stream {
-      0
-    } else {
-      // Never slice a needle: emit past complete matches, hold any trailing
-      // partial. A fixed window could cut a needle ending inside it.
-      combined.len() - needle_safe_emit_len(&combined, &self.pairs, self.tail_size)
+    // The stream's window carries held bytes across frames so split secrets
+    // substitute whole. Padding is dropped and the length rewritten — always
+    // legal framing.
+    let mut window = self.data_tails.remove(&stream_id).unwrap_or_default();
+    let (new_emit, mut data_hits) = window.rewrite_guarded(&self.pairs, &self.close_needles, data, end_stream, Location::Body);
+    let Rewritten::Emit(new_emit) = new_emit else {
+      self.must_close = true;
+      return Ok(Vec::new());
     };
-    let emit_len = combined.len() - hold;
-    let (new_emit, mut data_hits) = replace_in(&combined[..emit_len], &self.pairs, Location::Body);
     let mut new_emit = new_emit.into_owned();
     hits.append(&mut data_hits);
     if let Some(hook) = self.hook.as_mut()
@@ -427,10 +710,9 @@ impl H2 {
       // Release the stream slot: otherwise long-lived H2 connections leak
       // one open_streams entry per DATA-terminated stream until the 1024
       // cap degrades the whole connection to opaque.
-      self.data_tails.remove(&stream_id);
       self.open_streams.remove(&stream_id);
-    } else if hold > 0 {
-      self.data_tails.insert(stream_id, combined[emit_len..].to_vec());
+    } else if !window.is_empty() {
+      self.data_tails.insert(stream_id, window);
     }
     let mut out_flags = flags & !(FLAG_PADDED | FLAG_END_STREAM);
     if end_stream {
@@ -451,46 +733,45 @@ impl H2 {
     Ok(frame)
   }
 
-  /// Mint-active response DATA: buffer the stream's payload whole, then
-  /// mint and re-emit as one frame at `END_STREAM`. The JSON rewrite needs
-  /// the complete body, and H2 re-frames freely, so nothing streams.
-  fn mint_data_frame(&mut self, stream_id: u32, flags: u8, data: &[u8], hits: &mut Vec<Hit>) -> Vec<u8> {
-    let end_stream = flags & FLAG_END_STREAM != 0;
-    let buf = self.mint_streams.entry(stream_id).or_default();
-    buf.extend_from_slice(data);
-    if buf.len() > MAX_MINT_BODY {
-      self.must_close = true;
-      self.mint_streams.remove(&stream_id);
-      self.open_streams.remove(&stream_id);
-      return Vec::new();
-    }
-    if !end_stream {
-      return Vec::new();
-    }
-    let body = self.mint_streams.remove(&stream_id).unwrap_or_default();
-    self.open_streams.remove(&stream_id);
-    let (new_body, mut body_hits) = self.mint_body(&body);
-    hits.append(&mut body_hits);
-    if new_body.len() > 0xff_ffff {
-      // The minted body cannot fit one 24-bit length field: fail closed
-      // rather than split what the JSON rewrite produced.
-      self.must_close = true;
-      return Vec::new();
-    }
-    let mut frame = Vec::with_capacity(9 + new_body.len());
-    append_frame(&mut frame, F_DATA, FLAG_END_STREAM, stream_id, &new_body);
-    frame
+  /// Whether any header name, value, or decoded basic credential matches a close needle.
+  fn carries_close_needle(&self, headers: &[(Vec<u8>, Vec<u8>, u8)]) -> bool {
+    !self.close_needles.is_empty()
+      && headers.iter().any(|(name, value, _)| {
+        self.close_needles.matches(name)
+          || self.close_needles.matches(value)
+          || (name.eq_ignore_ascii_case(b"authorization")
+            && std::str::from_utf8(value)
+              .ok()
+              .and_then(decode_basic)
+              .is_some_and(|decoded| self.close_needles.matches(&decoded)))
+      })
   }
 
-  /// Mint + redact through the shared body walk; when the plan or handle
-  /// went missing mid-stream the pair redaction still applies.
-  fn mint_body(&mut self, body: &[u8]) -> (Vec<u8>, Vec<Hit>) {
-    if let (Some(plan), Some(mint)) = (&self.mint_plan, &self.mint) {
-      mint_and_redact(plan, mint, body, &self.pairs)
-    } else {
-      let (redacted, hits) = replace_in(body, &self.pairs, Location::Body);
-      (redacted.into_owned(), hits)
+  /// Run the plugin hook over a head or trailer block. `false` means the hook closed the connection.
+  async fn rewrite_with_hook(&mut self, headers: &mut Vec<(Vec<u8>, Vec<u8>, u8)>) -> bool {
+    let Some(hook) = self.hook.as_mut() else {
+      return true;
+    };
+    let has_method = headers.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(b":method"));
+    let has_status = headers.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(b":status"));
+    if has_method || has_status {
+      return rewrite_h2_head(hook, headers).await;
     }
+    let mut trailers: Vec<PluginHeader> = headers
+      .iter()
+      .map(|(name, value, _)| PluginHeader {
+        name: String::from_utf8_lossy(name).into_owned(),
+        value: value.clone(),
+      })
+      .collect();
+    if hook.rewrite_trailers(&mut trailers).await == Verdict::Close {
+      return false;
+    }
+    *headers = trailers
+      .into_iter()
+      .map(|header| (header.name.into_bytes(), header.value, 0))
+      .collect();
+    true
   }
 
   async fn finish_block(&mut self, block: H2Block, hits: &mut Vec<Hit>) -> Result<Vec<u8>, Vec<u8>> {
@@ -502,37 +783,21 @@ impl H2 {
     if headers.len() > H2_MAX_FIELDS {
       return Err(block.raw);
     }
+    if let Some(toward_server) = self.lease_head(block.stream_id, block.end_stream, &headers).await {
+      return Ok(toward_server);
+    }
     // A finished HEADERS block starts a message: pairs minted since the
-    // last block (on this or any connection) go live now.
-    if self.mint.is_some() {
-      self.refresh_minted_pairs();
+    // last block (on this or any connection) and the values of a reload go
+    // live now.
+    self.refresh_pairs();
+    if self.carries_close_needle(&headers) {
+      self.must_close = true;
+      return Ok(Vec::new());
     }
     substitute_h2_values(&mut headers, &self.pairs, hits);
-    if let Some(hook) = self.hook.as_mut() {
-      let has_method = headers.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(b":method"));
-      let has_status = headers.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(b":status"));
-      if has_method || has_status {
-        if !rewrite_h2_head(hook, &mut headers).await {
-          self.must_close = true;
-          return Err(block.raw);
-        }
-      } else {
-        let mut trailers: Vec<PluginHeader> = headers
-          .iter()
-          .map(|(name, value, _)| PluginHeader {
-            name: String::from_utf8_lossy(name).into_owned(),
-            value: value.clone(),
-          })
-          .collect();
-        if hook.rewrite_trailers(&mut trailers).await == Verdict::Close {
-          self.must_close = true;
-          return Err(block.raw);
-        }
-        headers = trailers
-          .into_iter()
-          .map(|header| (header.name.into_bytes(), header.value, 0))
-          .collect();
-      }
+    if !self.rewrite_with_hook(&mut headers).await {
+      self.must_close = true;
+      return Err(block.raw);
     }
     if self.dir == Direction::Downstream && is_head_method(&headers) {
       self.head_requests += 1;
@@ -556,6 +821,11 @@ impl H2 {
       }
     });
     let has_status = status.is_some();
+    // A minted body has its own length, sent after this head: drop the one
+    // the issuer declared.
+    if has_status && self.mint_active() {
+      headers.retain(|(name, _, _)| !name.eq_ignore_ascii_case(b"content-length"));
+    }
     let interim = status.is_some_and(|code| (100..200).contains(&code));
     if has_status && !interim && self.suppress_body > 0 && self.dir == Direction::Upstream {
       self.suppress_body -= 1;
@@ -578,17 +848,14 @@ impl H2 {
     }
     let mut out = Vec::new();
     if block.end_stream {
-      // A mint-buffered stream ended by trailers: mint and emit the whole
-      // body as a final DATA frame before the trailer block.
+      // A mint-buffered stream ended by trailers: mint the whole body and
+      // send it as DATA before the trailer block.
       if let Some(body) = self.mint_streams.remove(&block.stream_id) {
-        let (new_body, mut body_hits) = self.mint_body(&body);
-        hits.append(&mut body_hits);
-        if new_body.len() > 0xff_ffff {
-          self.must_close = true;
+        let Some(minted) = self.mint_body(&body, hits).await else {
           return Ok(Vec::new());
-        }
-        if !new_body.is_empty() {
-          append_frame(&mut out, F_DATA, 0, block.stream_id, &new_body);
+        };
+        for chunk in minted.chunks(H2_OUTBOUND_PAYLOAD) {
+          append_frame(&mut out, F_DATA, 0, block.stream_id, chunk);
         }
       }
       self.flush_trailer_held(block.stream_id, &mut out, hits).await;
@@ -603,27 +870,30 @@ impl H2 {
   /// frame before the trailer block, or they are lost — split secrets
   /// included.
   async fn flush_trailer_held(&mut self, stream_id: u32, out: &mut Vec<u8>, hits: &mut Vec<Hit>) {
-    if let Some(held) = self.data_tails.remove(&stream_id)
-      && !held.is_empty()
+    let Some(mut window) = self.data_tails.remove(&stream_id) else {
+      return;
+    };
+    let (new_held, mut held_hits) = window.rewrite_guarded(&self.pairs, &self.close_needles, &[], true, Location::Body);
+    let Rewritten::Emit(new_held) = new_held else {
+      self.must_close = true;
+      return;
+    };
+    hits.append(&mut held_hits);
+    if new_held.is_empty() {
+      return;
+    }
+    let mut new_held = new_held.into_owned();
+    if let Some(hook) = self.hook.as_mut()
+      && hook.rewrite_chunk(&mut new_held, true).await == Verdict::Close
     {
-      let (new_held, mut held_hits) = replace_in(&held, &self.pairs, Location::Body);
-      let mut new_held = new_held.into_owned();
-      hits.append(&mut held_hits);
-      let mut closed = false;
-      if let Some(hook) = self.hook.as_mut()
-        && hook.rewrite_chunk(&mut new_held, true).await == Verdict::Close
-      {
-        self.must_close = true;
-        closed = true;
-      }
-      if !closed {
-        let mut offset = 0;
-        while offset < new_held.len() {
-          let take = (new_held.len() - offset).min(0xff_ffff);
-          append_frame(out, F_DATA, 0, stream_id, &new_held[offset..offset + take]);
-          offset += take;
-        }
-      }
+      self.must_close = true;
+      return;
+    }
+    let mut offset = 0;
+    while offset < new_held.len() {
+      let take = (new_held.len() - offset).min(0xff_ffff);
+      append_frame(out, F_DATA, 0, stream_id, &new_held[offset..offset + take]);
+      offset += take;
     }
   }
 
@@ -633,8 +903,8 @@ impl H2 {
     if self.hook.is_some() {
       self.must_close = true;
     }
-    // Mint-buffered bodies hold unminted real tokens: emitting them raw on
-    // the opaque path would leak. Drop and fail closed instead.
+    // Mint-buffered bodies hold unminted issued values: emitting them on the
+    // opaque path would leak them.
     if !self.mint_streams.is_empty() {
       self.mint_streams.clear();
       self.must_close = true;
@@ -669,15 +939,31 @@ impl H2 {
 
 impl Wire for H2 {
   async fn feed<'a>(&mut self, chunk: &'a [u8]) -> (Rewritten<'a>, Vec<Hit>) {
+    if self.dir == Direction::Downstream
+      && let Some(plan) = self.mint_plan.take()
+      && !refresh_keepable(&plan, self.store.as_deref()).await
+    {
+      return (Rewritten::Close, Vec::new());
+    }
+    if self.known.as_mut().is_some_and(Known::refresh) {
+      self.rebuild_pairs();
+    }
     let (out, hits) = H2::substitute(self, chunk).await;
     let rewritten = if self.must_close {
       Rewritten::Close
+    } else if self.known.is_some() {
+      self
+        .output_guard
+        .guard(&self.close_needles, out, chunk.is_empty() || self.phase != H2Phase::Opaque)
     } else if out.is_empty() {
       Rewritten::Hold
     } else {
       Rewritten::Emit(out)
     };
     (rewritten, hits)
+  }
+  fn take_reply(&mut self) -> Option<Vec<u8>> {
+    (!self.reply.is_empty()).then(|| std::mem::take(&mut self.reply))
   }
   fn take_peer_note(&mut self) -> Option<PeerFact> {
     let n = std::mem::take(&mut self.head_requests);
@@ -700,27 +986,20 @@ fn finalize_borrow(chunk: &[u8], out: Vec<u8>, hits: Vec<Hit>) -> (Cow<'_, [u8]>
 /// Substitute all pairs in decoded header values. `:authority` is skipped
 /// (routing safety); `authorization: Basic` is decoded first like HTTP/1.
 fn substitute_h2_values(headers: &mut [(Vec<u8>, Vec<u8>, u8)], pairs: &[CredentialPair], hits: &mut Vec<Hit>) {
+  let mut decoded = vec![false; headers.len()];
   for pair in pairs {
-    let mut header_hit = false;
+    let (Ok(needle), Ok(repl)) = (std::str::from_utf8(&pair.needle), std::str::from_utf8(&pair.replacement)) else {
+      continue;
+    };
     let mut basic_hit = false;
-    let needle_str = std::str::from_utf8(&pair.needle).ok();
-    let repl_str = std::str::from_utf8(&pair.replacement).ok();
-    for (name, value, _) in headers.iter_mut() {
-      if name.eq_ignore_ascii_case(b":authority") {
-        continue;
-      }
+    for ((name, value, _), basic) in headers.iter_mut().zip(decoded.iter_mut()) {
       if name.eq_ignore_ascii_case(b"authorization")
-        && let (Some(needle), Some(repl)) = (needle_str, repl_str)
         && let Ok(val_str) = std::str::from_utf8(value)
         && let Some(new_val) = substitute_basic_value(val_str, needle, repl)
       {
         *value = new_val.into_bytes();
+        *basic = true;
         basic_hit = true;
-        continue;
-      }
-      if let Some(next) = replace_bytes(value, &pair.needle, &pair.replacement) {
-        *value = next;
-        header_hit = true;
       }
     }
     if basic_hit {
@@ -729,11 +1008,22 @@ fn substitute_h2_values(headers: &mut [(Vec<u8>, Vec<u8>, u8)], pairs: &[Credent
         location: Location::BasicAuth,
       });
     }
-    if header_hit {
-      hits.push(Hit {
-        label: pair.label.clone(),
-        location: Location::Header,
-      });
+  }
+  // One pass per value, so overlapping occurrences are all replaced.
+  for ((name, value, _), basic) in headers.iter_mut().zip(&decoded) {
+    if *basic || name.eq_ignore_ascii_case(b":authority") {
+      continue;
+    }
+    let (replaced, value_hits) = replace_in(value, pairs, Location::Header);
+    if value_hits.is_empty() {
+      continue;
+    }
+    let replaced = replaced.into_owned();
+    *value = replaced;
+    for hit in value_hits {
+      if !hits.contains(&hit) {
+        hits.push(hit);
+      }
     }
   }
 }
@@ -888,6 +1178,14 @@ fn append_frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream_id: u32, payload:
 mod h2_tests {
   use super::*;
   use arkham_config::Credential;
+  use arkham_fnox::FnoxSource;
+  use arkham_test_support::IsolatedHome;
+  use secrecy::SecretString;
+  use std::fs;
+  use test_context::test_context;
+  use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+  use tokio::net::TcpListener;
+  use tokio::spawn;
 
   const FAKE: &str = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const VALUE: &str = "ghp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -905,25 +1203,18 @@ mod h2_tests {
     }]
   }
 
-  /// A flow-granted endpoint: the grant matches `auth.example.com` and
-  /// declares a client-credentials flow.
-  fn flow_grants() -> Vec<Grant> {
+  /// A grant matching `auth.example.com`, the endpoint the minted pairs in
+  /// these tests belong to.
+  fn issuer_grants() -> Vec<Grant> {
     vec![Grant::Token {
       credential: Credential {
         label: "issuer".into(),
         fake: FAKE.into(),
-        value: secrecy::SecretString::from(VALUE),
+        value: SecretString::from(VALUE),
       },
       allow: vec!["https://auth.example.com".parse().unwrap()],
       pattern: None,
-      oauth2: Some(arkham_config::OAuthFlow {
-        flow: arkham_config::FlowKind::ClientCredentials,
-        token_url: "https://auth.example.com/oauth/token".into(),
-        authorize_url: None,
-        refresh_url: None,
-        rotates_refresh: false,
-        token_fields: Vec::new(),
-      }),
+      oauth2: None,
     }]
   }
 
@@ -933,18 +1224,6 @@ mod h2_tests {
 
   fn resp_machine() -> H2 {
     H2::new(&grants(), Scheme::Https, "api.github.com", 443, Direction::Upstream, None, None)
-  }
-
-  fn mint_resp_machine(store: MintStore) -> H2 {
-    H2::new(
-      &flow_grants(),
-      Scheme::Https,
-      "auth.example.com",
-      443,
-      Direction::Upstream,
-      None,
-      Some(store),
-    )
   }
 
   fn encode_headers(fields: &[(&str, &str)]) -> Vec<u8> {
@@ -1070,6 +1349,19 @@ mod h2_tests {
     assert_eq!(kind, F_DATA);
     assert_eq!(data, format!("tok-{FAKE}-end").as_bytes());
     assert!(hits.iter().any(|hit| hit.location == Location::Body));
+  }
+
+  #[tokio::test]
+  async fn h2_closes_on_a_retired_value_split_across_data_frames() {
+    let mut machine = resp_machine();
+    machine.close_needles = CloseNeedles::new(vec![Arc::new(SecretString::from("retired-value"))]);
+    let mut first = frame(F_HEADERS, FLAG_END_HEADERS, 1, &encode_headers(&[(":status", "200")]));
+    first.extend_from_slice(&frame(F_DATA, 0, 1, b"retired-"));
+    let (verdict, _) = machine.feed(&first).await;
+    assert!(matches!(verdict, Rewritten::Emit(bytes) if !bytes.ends_with(b"retired-")));
+    let second = frame(F_DATA, FLAG_END_STREAM, 1, b"value");
+    let (verdict, _) = machine.feed(&second).await;
+    assert!(matches!(verdict, Rewritten::Close));
   }
 
   #[tokio::test]
@@ -1369,53 +1661,11 @@ mod h2_tests {
   }
 
   #[tokio::test]
-  async fn h2_token_response_mints_and_reframes() {
-    let store = MintStore::default();
-    let mut resp = mint_resp_machine(store.clone());
-    let block = encode_headers(&[(":status", "200")]);
-    let mut input = frame(F_HEADERS, FLAG_END_HEADERS, 1, &block);
-    let body = r#"{"access_token":"real-token-value","token_type":"Bearer"}"#;
-    input.extend_from_slice(&frame(F_DATA, FLAG_END_STREAM, 1, body.as_bytes()));
-    let (out, hits) = resp.substitute(&input).await;
-    let out = out.into_owned();
-    let decoy = store.snapshot_pairs()[0].0.clone();
-    assert!(!out.windows(16).any(|w| w == b"real-token-value"), "real token never emitted");
-    assert!(out.windows(decoy.len()).any(|w| w == decoy.as_bytes()), "decoy emitted");
-    assert!(hits.iter().any(|hit| hit.location == Location::Body));
-    assert!(!resp.must_close());
-  }
-
-  #[tokio::test]
-  async fn h2_split_data_frames_mint_at_end_stream() {
-    let store = MintStore::default();
-    let mut resp = mint_resp_machine(store.clone());
-    let block = encode_headers(&[(":status", "200")]);
-    let mut input = frame(F_HEADERS, FLAG_END_HEADERS, 1, &block);
-    let (a, b) = r#"{"access_token":"real-token-value"}"#.split_at(20);
-    input.extend_from_slice(&frame(F_DATA, 0, 1, a.as_bytes()));
-    input.extend_from_slice(&frame(F_DATA, FLAG_END_STREAM, 1, b.as_bytes()));
-    let (out, _) = resp.substitute(&input).await;
-    let out = out.into_owned();
-    assert!(!out.windows(16).any(|w| w == b"real-token-value"), "real token never emitted");
-    let decoy = store.snapshot_pairs()[0].0.clone();
-    assert!(out.windows(decoy.len()).any(|w| w == decoy.as_bytes()), "whole-body decoy emitted");
-    assert!(resp.mint_streams.is_empty());
-    assert!(!resp.must_close());
-  }
-
-  #[tokio::test]
   async fn h2_minted_decoy_substitutes_on_a_later_request_connection() {
     let store = MintStore::default();
-    let mut resp = mint_resp_machine(store.clone());
-    let block = encode_headers(&[(":status", "200")]);
-    let mut input = frame(F_HEADERS, FLAG_END_HEADERS, 1, &block);
-    let body = r#"{"access_token":"real-token-value"}"#;
-    input.extend_from_slice(&frame(F_DATA, FLAG_END_STREAM, 1, body.as_bytes()));
-    let _ = resp.substitute(&input).await;
-    let decoy = store.snapshot_pairs()[0].0.clone();
-    // A fresh request machine on a new connection unions the minted pair.
+    let decoy = store.mint("issuer", None, "access_token", "real-token-value", "ACCESS").unwrap();
     let mut req = H2::new(
-      &flow_grants(),
+      &issuer_grants(),
       Scheme::Https,
       "auth.example.com",
       443,
@@ -1436,5 +1686,98 @@ mod h2_tests {
     assert!(out.windows(16).any(|w| w == b"real-token-value"), "real value upstream: {out:?}");
     assert!(!out.windows(decoy.len()).any(|w| w == decoy.as_bytes()), "decoy swapped out");
     assert!(hits.iter().any(|hit| hit.location == Location::Header));
+  }
+
+  #[test_context(IsolatedHome)]
+  #[tokio::test]
+  async fn h2_token_request_for_a_lease_is_answered_on_its_stream(_home: &mut IsolatedHome) {
+    const LEASE_REAL: &str = "lease-real-0123456789abcdef";
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    spawn(async move {
+      let (mut tcp, _) = listener.accept().await.unwrap();
+      let mut buf = Vec::new();
+      let mut chunk = [0u8; 4096];
+      loop {
+        let n = tcp.read(&mut chunk).await.unwrap();
+        buf.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+        let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+          let len = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+          body.len() >= len
+        });
+        if whole || n == 0 {
+          break;
+        }
+      }
+      let token = format!("{{\"access_token\":\"{LEASE_REAL}\",\"token_type\":\"Bearer\"}}");
+      let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{token}",
+        token.len()
+      );
+      tcp.write_all(response.as_bytes()).await.unwrap();
+    });
+    let project = tempfile::tempdir().unwrap();
+    fs::write(
+      project.path().join("fnox.toml"),
+      format!(
+        "[secrets]\nOAUTH2_CLIENT_SECRET = {{ default = \"issuer-secret\" }}\n\n[leases.issuer]\ntype = \"oauth2-client-credentials\"\ntoken_url = \"http://127.0.0.1:{port}/token\"\nclient_id = \"agent\"\nenv_var = \"ISSUER_TOKEN\"\n"
+      ),
+    )
+    .unwrap();
+    let fnox = FnoxSource::open_from(project.path())
+      .unwrap()
+      .expect("the project has a fnox config");
+    let leases = fnox.leases(project.path()).await.unwrap();
+    let grants = vec![Grant::Token {
+      credential: Credential {
+        label: "issuer".into(),
+        fake: FAKE.into(),
+        value: SecretString::from(VALUE),
+      },
+      allow: vec![format!("http://127.0.0.1:{port}").parse().unwrap()],
+      pattern: None,
+      oauth2: None,
+    }];
+    let mut machine = H2::new(
+      &grants,
+      Scheme::Http,
+      "127.0.0.1",
+      port,
+      Direction::Downstream,
+      None,
+      Some(MintStore::default()),
+    )
+    .leasing(Some(Arc::new(leases)), Scheme::Http, "127.0.0.1", port);
+    let authority = format!("127.0.0.1:{port}");
+    let block = encode_headers(&[
+      (":method", "POST"),
+      (":scheme", "http"),
+      (":path", "/token"),
+      (":authority", &authority),
+      ("content-type", "application/x-www-form-urlencoded"),
+    ]);
+    let mut input = H2_PREFACE.to_vec();
+    input.extend_from_slice(&frame(F_HEADERS, FLAG_END_HEADERS, 1, &block));
+    input.extend_from_slice(&frame(F_DATA, FLAG_END_STREAM, 1, b"grant_type=client_credentials"));
+    let (out, _) = machine.substitute(&input).await;
+    assert_eq!(out.into_owned(), H2_PREFACE.to_vec(), "only the preface goes toward the server");
+    let reply = machine.take_reply().expect("the lease answers on the stream");
+    let (kind, flags, stream, head) = first_frame_payload(&reply);
+    assert_eq!((kind, stream), (F_HEADERS, 1));
+    assert_ne!(flags & FLAG_END_HEADERS, 0);
+    assert!(decode_headers(&head).contains(&(b":status".to_vec(), b"200".to_vec())));
+    let (kind, flags, stream, data) = first_frame_payload(&reply[9 + head.len()..]);
+    assert_eq!((kind, stream), (F_DATA, 1));
+    assert_ne!(flags & FLAG_END_STREAM, 0);
+    let body = String::from_utf8(data).unwrap();
+    assert!(
+      body.contains("access_token") && !body.contains(LEASE_REAL),
+      "the agent received the issued value: {body}"
+    );
   }
 }

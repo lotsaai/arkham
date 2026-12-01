@@ -1,9 +1,8 @@
-//! Explicit proxy core: CONNECT splice, TLS intercept relay.
+//! Explicit proxy core: CONNECT, forward-form HTTP, and the TLS intercept relay.
 
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,10 +23,12 @@ use rama::tls::client::ServerVerifyMode;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use crate::identity::{CandidateParams, Expect, expect};
+use crate::identity::{CandidateParams, expect};
+use crate::snapshot::Live;
 use crate::transports::PairCtx;
 use crate::transports::{MAX_HEAD, http_pair};
-use arkham_config::{Grant, ResolvedConfig, Scheme};
+use arkham_config::{Grant, Material, ResolvedConfig, SandboxStore};
+use arkham_fnox::Leases;
 use arkham_pki::CertAuthority;
 use arkham_plugin::Registry;
 use arkham_transport::{MintBucket, MintStore, Protocol, TlsCache, dial_marked, relay_guarded};
@@ -40,12 +41,13 @@ mod e2e;
 mod error;
 mod handoff;
 mod identity;
+mod minted;
 mod projects;
 mod snapshot;
 mod transports;
 
-use transports::TcpTransport;
 use transports::{HttpTransport, HttpsTransport};
+use transports::{TcpTransport, UnscopedTransport};
 /// One HTTPS MITM relay shape: cached in-memory leaf issuer.
 type HttpsRelay = TlsMitmRelay<CachedBoringMitmCertIssuer<InMemoryBoringMitmCertIssuer>>;
 
@@ -65,14 +67,19 @@ pub use snapshot::Snapshot;
 pub struct ProxyState {
   config: Arc<Snapshot>,
   relay: HttpsRelay,
-  extra_relays: HashMap<PathBuf, HttpsRelay>,
+  extra_relays: HashMap<Material, HttpsRelay>,
+  /// Relay for identities no scope covers: no real value goes upstream.
+  unscoped_relay: HttpsRelay,
   mtls_trust: X509Store,
   http: HttpTransport,
   https: HttpsTransport,
   tcp: TcpTransport,
+  unscoped: UnscopedTransport,
   mint: MintBucket,
   /// Runtime token-mint store. Clones share the pair map.
   mint_store: MintStore,
+  /// Leases the process config's fnox source declares.
+  leases: Option<Arc<Leases>>,
   fwmark: Option<u32>,
   /// Guest leaves and upstream trust anchors, shared with protocol crates.
   tls: TlsCache,
@@ -80,7 +87,9 @@ pub struct ProxyState {
   protocols: &'static [&'static dyn Protocol],
   plugins: Arc<arkham_plugin::Registry>,
   /// Host-backend projects, keyed by cgroup id. Empty for a compose proxy.
-  projects: projects::Projects,
+  projects: Arc<projects::Projects>,
+  /// Where every registered sandbox is kept across restarts.
+  store: SandboxStore,
 }
 
 impl std::fmt::Debug for ProxyState {
@@ -110,16 +119,24 @@ fn https_relay(ca: &CertAuthority, extra: &[CertificateDer<'static>]) -> Result<
   Ok(TlsMitmRelay::new_cached_in_memory(crt, key).with_egress_server_auth(egress))
 }
 
+/// The relay for destinations no scope covers. No real value goes upstream
+/// there, so the upstream certificate is not checked, as the guest's own
+/// verification would have decided without arkham.
+fn unscoped_relay(ca: &CertAuthority) -> Result<HttpsRelay, Error> {
+  let (crt, key) = ca.boring_pair()?;
+  Ok(TlsMitmRelay::new_cached_in_memory(crt, key))
+}
+
 /// Distinct `root_cert` bundles named by endpoint rules, first-seen order.
-fn entry_anchors(resolved: &ResolvedConfig) -> Vec<PathBuf> {
+fn entry_anchors(resolved: &ResolvedConfig) -> Vec<Material> {
   let mut seen = Vec::new();
   for grant in &resolved.grants {
     let Grant::Token { allow, .. } = grant else { continue };
     for scope in allow {
-      if let Some(path) = &scope.root_cert
-        && !seen.contains(path)
+      if let Some(bundle) = &scope.root_cert
+        && !seen.contains(bundle)
       {
-        seen.push(path.clone());
+        seen.push(bundle.clone());
       }
     }
   }
@@ -135,14 +152,20 @@ impl ProxyState {
   /// swaps real secrets upstream, so a network attacker with an untrusted
   /// cert must fail closed.
   ///
+  /// The sandboxes the store holds come back as pending projects: the
+  /// process snapshot, no leases, each with its own liveness, until the
+  /// daemon registers or drops them.
+  ///
   /// # Errors
   ///
   /// Returns an error when a protocol crate rejects a rule or none claims its
   /// scheme, when the CA pair fails to convert to boring types, when the
   /// egress trust policy rejects its anchors, when a trust bundle cannot be
-  /// read, when the CA cannot be read back for leaf minting, or when a
-  /// configured plugin cannot be loaded.
+  /// read, when the CA cannot be read back for leaf minting, when a
+  /// configured plugin cannot be loaded, or when the state directory does
+  /// not resolve or the sandbox store cannot be listed.
   pub fn new(resolved: ResolvedConfig, ca: &CertAuthority, protocols: &'static [&'static dyn Protocol]) -> Result<Self, Error> {
+    let store = SandboxStore::open(&resolved.proxy).map_err(|source| Error::StateDir(Box::new(source)))?;
     let snapshot = Snapshot::new(resolved, protocols)?;
     let plugins = Arc::new(Registry::load(&snapshot.config.plugins)?);
     let (relay, extra_relays) = projects::build_relays(&snapshot.config, ca)?;
@@ -155,21 +178,27 @@ impl ProxyState {
       .map_err(|source| Error::MtlsTrustAnchor { source: source.into() })?;
     let mtls_trust = trust.build();
     let tls = TlsCache::new(ca)?;
+    let config = Arc::new(snapshot);
+    let projects = Arc::new(projects::Projects::pending(&store, &config, &plugins, &relay, &extra_relays)?);
     Ok(Self {
-      config: Arc::new(snapshot),
+      config,
       relay,
       extra_relays,
+      unscoped_relay: unscoped_relay(ca)?,
       mtls_trust,
       http: HttpTransport,
       https: HttpsTransport,
       tcp: TcpTransport,
+      unscoped: UnscopedTransport,
       mint: MintBucket::new(),
       mint_store: MintStore::default(),
+      leases: None,
       fwmark: None,
       tls,
       protocols,
       plugins,
-      projects: projects::Projects::new(),
+      projects,
+      store,
     })
   }
 
@@ -180,6 +209,18 @@ impl ProxyState {
   pub fn with_fwmark(mut self, mark: u32) -> Self {
     self.fwmark = Some(mark);
     self
+  }
+
+  /// Restore the process project's issued decoys and serve its declared leases.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the process project's minted state cannot be read or written.
+  pub async fn with_leases(mut self, leases: Option<Leases>) -> Result<Self, Error> {
+    let entry = self.store.process_project().map_err(|source| Error::Store(Box::new(source)))?;
+    self.mint_store = minted::restore(&entry, leases.as_ref()).await?;
+    self.leases = leases.map(Arc::new);
+    Ok(self)
   }
 
   /// Load the current config snapshot.
@@ -265,17 +306,6 @@ async fn dispatch(mut client: TcpStream, state: &ProxyState) -> Result<(), Error
       return Ok(());
     };
     let tail = head_tail(&head).to_vec();
-    if expect(&snapshot.config.grants, &snapshot.routes, Some(&host), port) == Expect::Splice {
-      let mut upstream = dial_marked(&host, port, state.fwmark).await?;
-      client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
-      // Client bytes already read past the head (pipelined payloads) must not
-      // be dropped: replay them upstream before splicing.
-      if !tail.is_empty() {
-        upstream.write_all(&tail).await?;
-      }
-      tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
-      return Ok(());
-    }
     client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
     serve_connect_stream(client, state, &snapshot, &host, port, &tail).await
   } else {
@@ -319,6 +349,7 @@ where
         raw_host: host,
         initial,
         cgroup_id: 0,
+        live: None,
       },
     )
     .await
@@ -356,6 +387,7 @@ where
         raw_host,
         initial: &[],
         cgroup_id: 0,
+        live: None,
       },
     )
     .await
@@ -365,7 +397,8 @@ where
 ///
 /// The project's secret set is selected before the arm is chosen. An unknown
 /// id uses the process snapshot, which a host daemon leaves empty so the
-/// flow splices.
+/// flow splices. The connection follows its project's reloads and ends when
+/// the project is unregistered.
 ///
 /// # Errors
 ///
@@ -382,25 +415,38 @@ pub async fn serve_captured_stream<G>(
 where
   G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-  let snapshot = state.snapshot_for(cgroup_id);
-  expect(&snapshot.config.grants, &snapshot.routes, None, port)
-    .serve(
-      guest,
-      CandidateParams {
-        state,
-        snapshot: &snapshot.config,
-        dial_host,
-        port,
-        host: None,
-        raw_host,
-        initial: &[],
-        cgroup_id,
-      },
-    )
-    .await
+  let (snapshot, live) = state.attributed(cgroup_id);
+  let served = expect(&snapshot.config.grants, &snapshot.routes, None, port).serve(
+    guest,
+    CandidateParams {
+      state,
+      snapshot: &snapshot.config,
+      dial_host,
+      port,
+      host: None,
+      raw_host,
+      initial: &[],
+      cgroup_id,
+      live: live.as_ref(),
+    },
+  );
+  let Some(mut ended) = live.clone() else {
+    return served.await;
+  };
+  // Unregistering the project drops its pairs and ends its connections.
+  tokio::select! {
+    result = served => result,
+    () = unregistered(&mut ended) => Ok(()),
+  }
 }
 
-async fn forward_arm(mut client: TcpStream, head: &[u8], target: &str, state: &ProxyState, snapshot: &ResolvedConfig) -> Result<(), Error> {
+/// Resolves once the project behind `live` is unregistered; a reload only
+/// replaces its value.
+async fn unregistered(live: &mut Live) {
+  while live.changed().await.is_ok() {}
+}
+
+async fn forward_arm(client: TcpStream, head: &[u8], target: &str, state: &ProxyState, snapshot: &ResolvedConfig) -> Result<(), Error> {
   let remainder = target.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &target[7..]);
   let Some(remainder) = remainder else {
     return Ok(()); // origin-form / unknown scheme: close
@@ -409,20 +455,16 @@ async fn forward_arm(mut client: TcpStream, head: &[u8], target: &str, state: &P
   let Some((host, port)) = parse_authority(authority, Some(80)) else {
     return Ok(());
   };
-  let upstream = dial_marked(&host, port, state.fwmark).await?;
-  if !snapshot.grants.iter().any(|grant| grant.matches(Scheme::Http, &host, port)) {
-    // No http grant: splice byte-identical, streaming, no machine buffering.
-    let mut upstream = upstream;
-    upstream.write_all(head).await?;
-    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
-    return Ok(());
-  }
+  let upstream = dial_marked(&host, port, state.fwmark, &snapshot.proxy.resolve).await?;
   let ctx = PairCtx {
     grants: &snapshot.grants,
     host: &host,
     port,
     plugins: state.plugins_for(0),
     mint: Some(state.mint_for(0)),
+    known: state.known(0),
+    leases: state.leases_for(0),
+    live: None,
   };
   let (mut downstream_machine, mut upstream_machine) = http_pair(&ctx);
   relay_guarded(client, upstream, &mut downstream_machine, &mut upstream_machine, head, &[]).await?;

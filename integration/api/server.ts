@@ -1,10 +1,9 @@
 // Demo API server. Validates the REAL token only; the client container
 // holds just the deterministic fake. Listeners:
 //   8443  HTTPS (HTTP semantics)          - MITM path, https:// grant
-//   8000  cleartext HTTP                  - MITM path, http:// grant
 //         + token issuer: discovery and client_credentials exchange
+//   8000  cleartext HTTP                  - MITM path, http:// grant
 //   9000  cleartext TCP line protocol     - raw substitution, tcp:// grant
-//   9443  TLS line protocol               - MITM + raw substitution, https:// grant
 //   9444  TLS line protocol, no grant     - spliced untouched by arkham
 const REAL = process.env.ARKHAM_REAL ?? "";
 const CLIENT_SECRET = process.env.OIDC_CLIENT_SECRET ?? "";
@@ -33,24 +32,15 @@ const fetch = (req: Request) => {
   return new Response(`unauthorized:${auth}\n`, { status: 401 });
 };
 
-Bun.serve({
-  hostname: "0.0.0.0",
-  port: 8443,
-  tls,
-  fetch,
-});
-
-// Token issuer on the cleartext HTTP leg: discovery plus a
-// client_credentials exchange gated on the real client secret (Basic auth).
-// arkham swaps the client's fake secret to the real one here, mints a decoy
-// for the returned access token, and swaps that decoy back on later
-// requests.
+// Token issuer: discovery plus a client_credentials exchange gated on the
+// real client secret (Basic auth). fnox obtains the token here for arkham;
+// the client's own request never reaches this server.
 const issuerFetch = (req: Request) => {
   const url = new URL(req.url);
   if (req.method === "GET" && url.pathname === "/.well-known/openid-configuration") {
     return Response.json({
-      issuer: "http://api:8000",
-      token_endpoint: "http://api:8000/token",
+      issuer: "https://api:8443",
+      token_endpoint: "https://api:8443/token",
       grant_types_supported: ["client_credentials", "authorization_code"],
     });
   }
@@ -73,11 +63,14 @@ const issuerFetch = (req: Request) => {
   return new Response("not found\n", { status: 404 });
 };
 
-// Plain HTTP twin for the http:// grant scenario (transparent capture).
-// Issuer paths first, then the bearer-checked API.
+// Issuer paths first, then the bearer-checked API. `http2` makes the
+// listener negotiate ALPN, so a client that offers `http/1.1` gets HTTP
+// framing through arkham.
 Bun.serve({
   hostname: "0.0.0.0",
-  port: 8000,
+  port: 8443,
+  tls,
+  http2: true,
   fetch: (req: Request) => {
     const pathname = new URL(req.url).pathname;
     if (pathname === "/.well-known/openid-configuration" || pathname === "/token") {
@@ -85,6 +78,13 @@ Bun.serve({
     }
     return fetch(req);
   },
+});
+
+// Plain HTTP twin for the http:// grant scenario (transparent capture).
+Bun.serve({
+  hostname: "0.0.0.0",
+  port: 8000,
+  fetch,
 });
 
 type LineState = { buf: string };
@@ -98,12 +98,11 @@ const lineHandlers = {
       const m = /^AUTH (.*)$/.exec(line);
       const token = m?.[1] ?? "";
       console.log(`auth token=${token.slice(0, 14)}…`);
-      socket.write(token === REAL ? `OK ${REAL}\n` : `ERR ${token}\n`);
+      socket.write(token === REAL ? "OK\n" : `ERR ${token}\n`);
       nl = socket.data.buf.indexOf("\n");
     }
   },
 };
 Bun.listen<LineState>({ hostname: "0.0.0.0", port: 9000, socket: lineHandlers, data: { buf: "" } });
-Bun.listen<LineState>({ hostname: "0.0.0.0", port: 9443, tls, socket: lineHandlers, data: { buf: "" } });
 Bun.listen<LineState>({ hostname: "0.0.0.0", port: 9444, tls, socket: lineHandlers, data: { buf: "" } });
-console.log("api listening: 8443 https, 8000 http+issuer, 9000 tcp, 9443 tls-mitm, 9444 tls-splice");
+console.log("api listening: 8443 https+issuer, 8000 http, 9000 tcp, 9444 tls-splice");

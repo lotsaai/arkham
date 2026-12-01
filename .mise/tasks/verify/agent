@@ -24,8 +24,9 @@ CLEANUPS+=("sudo -n setcap -r '$ARKHAM'")
 
 # Agent env holds decoys only for fnox-declared names the registry knows, so
 # the workspace declares GITHUB_TOKEN to fnox and allows the upstream on top.
-DECOY="$("$ARKHAM" fake GITHUB_TOKEN)"
-REAL="$(equal_length_real "$DECOY")"
+# The daemon session keeps its own decoy table; the agent's decoy is read
+# back from what the agent prints.
+REAL="real-secret-xxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
 # Loopback is never captured: the agent dials the container's bridge address.
 start_upstream captured
@@ -54,10 +55,13 @@ expect "daemon names the port it bound" test "$(bound_port "$ARTIFACTS/daemon.lo
 ) >"$ARTIFACTS/agent-stdout.txt" 2>"$ARTIFACTS/agent-stderr.txt"
 upstream_seen "$UPSTREAM" >"$ARTIFACTS/upstream-seen.txt"
 
+DECOY="$(sed -n 's/^env://p' "$ARTIFACTS/agent-stdout.txt")"
 expect "runner: bwrap" grep -q "runner: bwrap" "$ARTIFACTS/agent-stderr.txt"
 expect "enforcement: full" grep -q "enforcement: full" "$ARTIFACTS/agent-stderr.txt"
-expect "agent env holds the decoy" grep -qx "env:${DECOY}" "$ARTIFACTS/agent-stdout.txt"
-expect "agent got the decoy back" grep -qx "upstream saw: Bearer ${DECOY}" "$ARTIFACTS/agent-stdout.txt"
+expect "agent env holds a decoy" test -n "$DECOY"
+expect "decoy is not the real value" test "$DECOY" != "$REAL"
+expect "decoy has the real value's length" test "${#DECOY}" = "${#REAL}"
+expect "agent got the decoy back" grep -qxF "upstream saw: Bearer ${DECOY}" "$ARTIFACTS/agent-stdout.txt"
 expect "upstream got the real value" test "$(cat "$ARTIFACTS/upstream-seen.txt")" = "Bearer ${REAL}"
 expect "real value never reached the agent" fails grep -Fq -e "$REAL" "$ARTIFACTS/agent-stdout.txt" "$ARTIFACTS/agent-stderr.txt"
 verify_pass agent

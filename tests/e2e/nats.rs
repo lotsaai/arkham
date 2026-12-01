@@ -136,7 +136,11 @@ where
 fn guest_tls_config(ca: &CertAuthority) -> ClientConfig {
   let mut roots = RootCertStore::empty();
   roots.add(ca.cert_der().clone()).unwrap();
-  ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
+  ClientConfig::builder_with_provider(arkham_pki::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth()
 }
 
 fn guest_url(addr: SocketAddr) -> String {
@@ -171,7 +175,7 @@ async fn nats_cleartext_server_leg_receives_the_real_password() {
 /// INFO arrives in two writes and the stub's TLS starts right after it. The
 /// guest stays cleartext until async-nats upgrades; CONNECT reaches the stub
 /// only inside TLS, with the real password, and a server error naming it
-/// comes back as the decoy.
+/// reaches the guest unchanged.
 #[tokio::test]
 async fn nats_tls_server_leg_swaps_connect_after_the_upgrade() {
   let stub = nats_stub().await;
@@ -236,18 +240,16 @@ async fn nats_tls_server_leg_swaps_connect_after_the_upgrade() {
   assert_eq!(message.payload.as_ref(), b"hello");
   client.publish("orders", "hello".into()).await.unwrap();
   client.flush().await.unwrap();
-  let event = timeout(Duration::from_secs(5), async {
+  timeout(Duration::from_secs(5), async {
     loop {
       let event = rx.recv().await.expect("event channel");
-      if event.contains(FAKE) || event.contains(VALUE) {
+      if event.contains(VALUE) {
         return event;
       }
     }
   })
   .await
-  .expect("redacted server error");
-  assert!(event.contains(FAKE), "{event}");
-  assert!(!event.contains(VALUE), "{event}");
+  .expect("server error unchanged");
   timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   drop(client);
   proxy.abort();

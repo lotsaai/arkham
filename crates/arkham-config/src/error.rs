@@ -7,8 +7,11 @@ use confique::Error as ConfiqueError;
 use serde_json::Error as JsonError;
 use toml::de::Error as TomlError;
 use toml::ser::Error as TomlSerializeError;
+use toml_edit::TomlError as TomlEditError;
 use url::ParseError as UrlError;
 use validator::ValidationErrors;
+
+use crate::escalation::{PENDING_CAP, RequestFault};
 
 /// Every way config loading, validation, and grant resolution can fail.
 #[derive(Debug, thiserror::Error)]
@@ -164,6 +167,106 @@ pub enum Error {
   /// An `OpenAPI` document has no `components.securitySchemes`.
   #[error("openapi document: no `components.securitySchemes`")]
   OpenapiNoSchemes,
+  /// An imported rule's label already names a rule in the target config.
+  #[error("{}: rule `{label}` already exists", path.display())]
+  RuleExists {
+    /// Config file that already declares the rule.
+    path: PathBuf,
+    /// Rule label.
+    label: String,
+  },
+  /// A config file cannot be written.
+  #[error("write {}: {source}", path.display())]
+  WriteFile {
+    /// File that could not be written.
+    path: PathBuf,
+    /// Underlying I/O failure.
+    #[source]
+    source: IoError,
+  },
+  /// The decoy table does not render as TOML.
+  #[error("render the decoy table: {source}")]
+  RenderDecoys {
+    /// Underlying serialization failure.
+    #[source]
+    source: TomlSerializeError,
+  },
+  /// A sandbox or project record does not render as TOML.
+  #[error("render {}: {source}", path.display())]
+  RenderRecord {
+    /// Record that could not be rendered.
+    path: PathBuf,
+    /// Underlying serialization failure.
+    #[source]
+    source: Box<TomlSerializeError>,
+  },
+  /// The sandbox store cannot be listed.
+  #[error("list sandboxes in {}: {source}", path.display())]
+  ListSandboxes {
+    /// Store directory.
+    path: PathBuf,
+    /// Underlying I/O failure.
+    #[source]
+    source: IoError,
+  },
+  /// A store entry is not named after a cgroup id.
+  #[error("{}: a sandbox entry is named after its decimal cgroup id", path.display())]
+  SandboxName {
+    /// The misnamed entry.
+    path: PathBuf,
+  },
+  /// A sandbox's projects cannot be listed.
+  #[error("list projects in {}: {source}", path.display())]
+  ListProjects {
+    /// Projects directory.
+    path: PathBuf,
+    /// Underlying I/O failure.
+    #[source]
+    source: IoError,
+  },
+  /// A project entry is not named after a cgroup id.
+  #[error("{}: a project entry is named after its decimal cgroup id", path.display())]
+  ProjectName {
+    /// The misnamed entry.
+    path: PathBuf,
+  },
+  /// No sandbox contains a project with this cgroup id.
+  #[error("project cgroup {id} does not belong to a sandbox in the store")]
+  ProjectNotFound {
+    /// The project cgroup id.
+    id: u64,
+  },
+  /// A project directory cannot be created or removed.
+  #[error("project {}: {source}", path.display())]
+  ProjectDir {
+    /// The project directory.
+    path: PathBuf,
+    /// Underlying I/O failure.
+    #[source]
+    source: IoError,
+  },
+  /// A sandbox's directory cannot be created or removed.
+  #[error("sandbox {}: {source}", path.display())]
+  SandboxDir {
+    /// The sandbox's directory.
+    path: PathBuf,
+    /// Underlying I/O failure.
+    #[source]
+    source: IoError,
+  },
+  /// No state directory is configured and the per-user state root does not
+  /// resolve.
+  #[error("no state directory: set `state_dir` or ARKHAM_STATE_DIR")]
+  NoStateDir,
+  /// A rule does not render as TOML.
+  #[error("render rule `{label}`: {source}")]
+  RenderRule {
+    /// Rule label.
+    label: String,
+    /// Underlying serialization failure.
+    #[source]
+    source: TomlSerializeError,
+  },
   /// One file claims one env name for two providers.
   #[error("{}: providers `{previous}` and `{provider}` both claim `{env}`", file.display())]
   ClaimConflict {
@@ -425,5 +528,78 @@ pub enum Error {
   HostListen {
     /// The refused address.
     listen: String,
+  },
+  /// An escalation request fails the request checks.
+  #[error("request {fault}")]
+  BadRequest {
+    /// The check it fails.
+    fault: RequestFault,
+  },
+  /// A sandbox's requests directory cannot be listed.
+  #[error("list requests in {}: {source}; `arkham request` runs inside an arkham sandbox", path.display())]
+  ListRequests {
+    /// The requests directory.
+    path: PathBuf,
+    /// Underlying I/O failure.
+    #[source]
+    source: IoError,
+  },
+  /// The sandbox already holds the most pending requests it may.
+  #[error("{} already holds {PENDING_CAP} pending requests; wait for the operator", dir.display())]
+  TooManyRequests {
+    /// The requests directory.
+    dir: PathBuf,
+  },
+  /// A request does not render as TOML.
+  #[error("render the request: {source}")]
+  RenderRequest {
+    /// Underlying serialization failure.
+    #[source]
+    source: TomlSerializeError,
+  },
+  /// A config file does not parse for editing.
+  #[error("parse {}: {source}", path.display())]
+  EditConfig {
+    /// File that did not parse.
+    path: PathBuf,
+    /// Underlying parse failure.
+    #[source]
+    source: Box<TomlEditError>,
+  },
+  /// A config key that must hold a table holds something else.
+  #[error("{}: `{key}` is not a table", path.display())]
+  NotATable {
+    /// File holding the key.
+    path: PathBuf,
+    /// The key.
+    key: &'static str,
+  },
+  /// A rule's origin was never assigned, so its scope is unknown.
+  #[error("a rule's declaring file was never recorded, so its scope is unknown")]
+  OriginUnassigned,
+  /// The declaring file belongs to a different project in this sandbox.
+  #[error("{} belongs to project {}, not {}", file.display(), owner.display(), project.display())]
+  DecoyProjectMismatch {
+    /// The declaring file.
+    file: PathBuf,
+    /// The project that owns the secret.
+    owner: PathBuf,
+    /// The project being prepared.
+    project: PathBuf,
+  },
+  /// No configuration directory is recorded as loading a declaring file.
+  #[error("{}: no configuration directory is recorded as loading it", file.display())]
+  OriginWithoutLoader {
+    /// The declaring file.
+    file: PathBuf,
+  },
+  /// The directory that loads a declaring file does not resolve.
+  #[error("resolve {}: {source}", dir.display())]
+  OriginDir {
+    /// The loading directory.
+    dir: PathBuf,
+    /// Underlying I/O failure.
+    #[source]
+    source: IoError,
   },
 }

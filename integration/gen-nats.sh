@@ -109,7 +109,10 @@ out=target/integration
 nats=$out/nats
 # Every compose bind source, created as this user: docker would create a
 # missing one as root.
-mkdir -p "$nats" "$out/results" "$out/nats-discovery/grants" "$out/nats-discovery/guest"
+mkdir -p "$nats" "$out/results" "$out/nats-discovery/home" "$out/nats-discovery/guest"
+# Arkham mounts the discovery home at this same path: the contexts it holds
+# name their files by absolute path.
+discovery_home=$(cd "$out/nats-discovery/home" && pwd)
 
 template=integration/arkham.toml
 rendered=$(mktemp)
@@ -180,6 +183,7 @@ NATS_JWT_FOREIGN_SEED='${jwt_foreign_seed}'
 NATS_JWT_FOREIGN_JWT='${jwt_foreign}'
 NATS_NKEY_REAL_SEED='${nkey_real_seed}'
 NATS_JWT_REAL_ASSERT='${jwt_real}'
+NATS_DISCOVERY_HOME='${discovery_home}'
 EOF
 chmod 600 "$fragment"
 

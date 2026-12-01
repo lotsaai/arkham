@@ -250,7 +250,7 @@ mod tests {
   use std::path::PathBuf;
 
   use arkham_config::{AppConfig, HostTlsCfg};
-  use arkham_config::{GuestTlsMode, RootCert, resolve};
+  use arkham_config::{GuestTlsMode, RootCert, SandboxDecoys, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use secrecy::SecretString;
 
@@ -277,7 +277,7 @@ mod tests {
 
   /// The one rule, claimed by config the way serve resolves it, then parsed here.
   fn route(cfg: &AppConfig) -> crate::Result<RedisRoute> {
-    let resolved = resolve(cfg, Redis.schemes()).unwrap();
+    let resolved = resolve(cfg, Redis.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap();
     let [rule] = resolved.connections.as_slice() else {
       panic!("one claimed rule, got {:?}", resolved.connections);
     };
@@ -372,7 +372,7 @@ mod tests {
       "redis://app:real@db.internal:6379/0", // betterleaks:allow
     );
     cfg.rules.get_mut("t").unwrap().allow = vec!["https://api.github.com".to_string()];
-    resolve(&cfg, Redis.schemes()).unwrap_err();
+    resolve(&cfg, Redis.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap_err();
   }
 
   #[test]
@@ -382,7 +382,9 @@ mod tests {
     rule.value = Some(SecretString::from("token"));
     rule.real = None;
     rule.allow = vec!["rediss://db.internal:6380".to_string()];
-    let err = resolve(&cfg, Redis.schemes()).unwrap_err().to_string();
+    let err = resolve(&cfg, Redis.schemes(), &mut SandboxDecoys::new("/fixture".into()))
+      .unwrap_err()
+      .to_string();
     assert!(err.contains("database rules state no allow entries"), "{err}");
   }
 
@@ -455,8 +457,8 @@ mod tests {
     // the connection string already owns those.
     let mut tls = BTreeMap::new();
     let mut e = entry();
-    e.client_cert = Some(PathBuf::from("/c.pem"));
-    e.client_key = Some(PathBuf::from("/c.key"));
+    e.client_cert = Some(PathBuf::from("/c.pem").into());
+    e.client_key = Some(PathBuf::from("/c.key").into());
     tls.insert("DATABASE_URL".to_string(), e);
     cfg.rules.get_mut("t").unwrap().tls = tls;
     let err = route(&cfg).unwrap_err().to_string();

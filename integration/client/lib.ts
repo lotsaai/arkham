@@ -5,18 +5,42 @@ import { readFile, writeFile } from "node:fs/promises";
 import { Socket } from "node:net";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 
-export const FAKE = process.env.ARKHAM_FAKE ?? "";
-export const OIDC_FAKE_SECRET = process.env.OIDC_FAKE_SECRET ?? "";
 export const CERT_DIR = process.env.CERT_DIR ?? "/certs";
 export const ATTEMPT_TIMEOUT_MS = 5000;
 export const SCENARIO_BUDGET_MS = 20000;
 const TOTAL_BUDGET_MS = 90000;
 export const DEADLINE = Date.now() + TOTAL_BUDGET_MS;
 
-if (!FAKE || !OIDC_FAKE_SECRET) {
-  console.error("ARKHAM_FAKE or OIDC_FAKE_SECRET not set");
+// Serve keeps a secret's decoy in its sandbox's global table or in its project's
+// table, both of which the client sees read-only. arkham writes them before it
+// serves, so the client waits for its entries.
+const STATE_DIR = process.env.ARKHAM_STATE ?? "/arkham-state";
+const DECOY_TABLES = [`${STATE_DIR}/sandboxes/0/decoys.toml`, `${STATE_DIR}/sandboxes/0/projects/0/decoys.toml`];
+
+async function decoysFromArkham(names: string[]): Promise<Record<string, string>> {
+  const deadline = Date.now() + SCENARIO_BUDGET_MS;
+  let last = "not read yet";
+  while (Date.now() < deadline) {
+    try {
+      const tables = await Promise.all(DECOY_TABLES.map(async (path) => Bun.TOML.parse(await readFile(path, "utf8"))));
+      const table = Object.assign({}, ...tables) as Record<string, unknown>;
+      const found = names.map((name) => table[name]);
+      if (found.every((value) => typeof value === "string" && value.length > 0)) {
+        return Object.fromEntries(names.map((name, at) => [name, found[at] as string]));
+      }
+      last = `${DECOY_TABLES.join(" and ")} hold no decoy for ${names.filter((_, at) => typeof found[at] !== "string").join(", ")}`;
+    } catch (err) {
+      last = String(err);
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  console.error(`arkham gave no decoys: ${last}`);
   process.exit(1);
 }
+
+const decoys = await decoysFromArkham(["GH_TOKEN", "OIDC_CLIENT_SECRET"]);
+export const FAKE = decoys.GH_TOKEN ?? "";
+export const OIDC_FAKE_SECRET = decoys.OIDC_CLIENT_SECRET ?? "";
 
 function outOfTime() {
   return Date.now() > DEADLINE;

@@ -15,7 +15,6 @@ rama = { workspace = true, features = ["boring", "tcp"] }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 secrecy = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -23,6 +22,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

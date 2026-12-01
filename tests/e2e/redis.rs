@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use arkham_config::resolve;
+use arkham_config::{SandboxDecoys, resolve};
 use arkham_pki::{CertAuthority, install_crypto_provider};
 use arkham_proxy::{ProxyState, serve_connect_stream, serve_transparent_stream};
 use arkham_redis::Redis;
@@ -222,6 +222,7 @@ fn a_malformed_rule_fails_the_proxy_naming_its_label() {
   let resolved = resolve(
     &cfg_with_db("redis://app@localhost:6379/0", &format!("redis://app:{VALUE}@localhost:6379/0")),
     Redis.schemes(),
+    &mut SandboxDecoys::new("/fixture".into()),
   )
   .unwrap();
   let err = ProxyState::new(resolved, &ca, PROTOCOLS).unwrap_err().to_string();

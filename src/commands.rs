@@ -4,6 +4,7 @@
 //! The `agent` command lives in `arkham-agent`; [`serve`](crate::serve)
 //! keeps its backend machinery in the crate root.
 
+use std::env::current_dir;
 #[cfg(target_os = "linux")]
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -12,9 +13,11 @@ use crate::{ca_path, claimed_schemes, generation_registry, serve};
 use arkham_config::ExposeSecret;
 use arkham_config::{AppConfig, ProxyCfg, cwd_project_rules_dir, load, reference_samples, validate_pattern};
 use arkham_config::{Cli, CliCommand, ProxyBackend};
-use arkham_config::{EndpointScope, Scheme, decoy_for_rule};
-use arkham_config::{flow_from_oidc, flows_from_openapi, to_toml_fragment};
-use arkham_fnox::{FnoxSource, resolve};
+use arkham_config::{
+  Imported, flow_from_oidc, flows_from_openapi, project_config_file, project_config_write_path, workspace_root, write_flow_rule,
+};
+use arkham_config::{Origin, SandboxStore, Scheme, random_decoy};
+use arkham_fnox::{FnoxSource, declare_client_credentials, resolve};
 use arkham_pki::load_or_generate;
 use arkham_workspace::rules_command;
 use clap::{Args, Subcommand};
@@ -76,7 +79,7 @@ impl CliCommand for ServeArgs {
 /// Arguments for [`Command::Fake`](crate::Command::Fake).
 #[derive(Args, Debug, Clone)]
 pub struct FakeArgs {
-  /// Env var name the fake is derived from.
+  /// Env var name the fake is shaped for.
   pub env: String,
   /// Explicit fake pattern overriding the prefix default.
   #[arg(long)]
@@ -85,47 +88,65 @@ pub struct FakeArgs {
 
 impl CliCommand for FakeArgs {
   type Error = Report;
-  /// Prints the deterministic fake for the env var.
+  /// Prints the decoy `serve` uses for the env var, storing one in the
+  /// rule's scoped table or the global table for a name without a rule. With `--pattern`, prints a
+  /// random decoy of that shape and stores nothing.
   ///
   /// # Errors
   ///
   /// Returns an error when the pattern is invalid, the registry or config
-  /// does not load, or an allow entry does not parse.
+  /// does not load, or the decoy table cannot be read or written.
   async fn run(self, cli: &Cli, _arkham_version: &str) -> Result<(), Self::Error> {
     if let Some(pattern) = self.pattern.as_deref() {
       validate_pattern(pattern).map_err(|err| eyre!("bad --pattern: {err}"))?;
     }
     let registry = generation_registry()?;
-    let (mut config, _) = load(cli, None)?;
-    // Resolve the way `serve` does, so a `tcp://` rule previews the
-    // length-matched decoy the proxy will actually use; fnox also supplies
-    // the names derivation turns into rules, so it opens unconditionally.
-    let fnox = FnoxSource::open()?;
-    resolve(&mut config, &registry, fnox, &claimed_schemes()).await?;
-    let rule = config.rules.values().find(|rule| rule.env == self.env);
-    let Some(rule) = rule else {
-      println!("{}", registry.decoy(&self.env, self.pattern.as_deref()));
-      return Ok(());
+    let (mut config, workspace) = load(cli, None)?;
+    let root = match workspace {
+      Some(workspace) => workspace.root().to_path_buf(),
+      None => current_dir()?,
     };
-    let Some(value) = rule.value.as_ref() else {
-      println!("{}", registry.decoy(&self.env, self.pattern.as_deref()));
-      return Ok(());
-    };
-    let allow: Vec<EndpointScope> = rule
-      .allow
+    // Resolve the way `serve` does, so a rule with a value gets the decoy
+    // fitted to that value's length the proxy uses; fnox also supplies the
+    // names derivation turns into rules, so it opens unconditionally.
+    let fnox = FnoxSource::open_from(&root)?;
+    let claimed = claimed_schemes();
+    let stated_connection = config
+      .rules
       .iter()
-      .map(|entry| entry.parse())
-      .collect::<Result<_, _>>()
-      .map_err(|err| eyre!("bad allow entry: {err}"))?;
-    let (decoy, length_matched) = decoy_for_rule(
-      &rule.env,
-      rule.pattern.as_deref().or(self.pattern.as_deref()),
-      &allow,
-      ExposeSecret::expose_secret(value).len(),
-    );
-    if length_matched {
-      eprintln!("# length-matched for a tcp:// allow entry; the registry shape rendered another length");
+      .find(|(_, rule)| rule.env == self.env && rule.is_connection_string(&claimed))
+      .map(|(label, _)| label.clone());
+    resolve(&mut config, &registry, fnox, &claimed).await?;
+    let rule = config.rules.iter().find(|(_, rule)| rule.env == self.env);
+    if let Some(pattern) = self.pattern.as_deref() {
+      let len = rule.and_then(|(_, rule)| rule.value.as_ref().map(|value| value.expose_secret().len()));
+      println!("{}", random_decoy(pattern, len));
+      return Ok(());
     }
+    let project = SandboxStore::open(&config.proxy)?.process_project()?;
+    let mut decoys = project.decoys(&root)?;
+    let decoy = if let Some((label, rule)) = rule {
+      let table = decoys.table(&rule.origin)?;
+      let pattern = rule.pattern.as_deref();
+      match rule.value.as_ref() {
+        Some(value) if stated_connection.as_ref() == Some(label) => {
+          println!("{}", value.expose_secret());
+          return Ok(());
+        }
+        Some(value) => table.decoy(&self.env, pattern.unwrap_or_default(), Some(value.expose_secret().len())),
+        None => registry.decoy(&self.env, pattern, table),
+      }
+    } else {
+      // A name with no rule yet is the one this project's config is about to
+      // grant, so it takes the decoy a rule declared here would draw.
+      let root = root.canonicalize()?;
+      let here = Origin::Declared {
+        file: root.clone(),
+        loaded_by: vec![root],
+      };
+      registry.decoy(&self.env, None, decoys.table(&here)?)
+    };
+    project.write_decoys(&decoys)?;
     println!("{decoy}");
     Ok(())
   }
@@ -203,22 +224,25 @@ impl CliCommand for RulesArgs {
 pub struct ImportArgs {
   /// Path to the saved discovery or `OpenAPI` JSON document.
   pub file: PathBuf,
-  /// Provider slug for the generated `[providers.<slug>]` entry.
+  /// Name of the fnox lease or arkham rule the issuer becomes.
   pub slug: String,
-  /// Environment name the generated entry claims.
+  /// Environment name the agent holds the credential in.
   pub env: String,
+  /// `OAuth2` client id the issuer knows this client by.
+  #[arg(long)]
+  pub client_id: String,
 }
 
 /// [`Command::Registry`](crate::Command::Registry) subcommands.
 #[derive(Subcommand, Debug, Clone)]
 pub enum RegistryCommand {
-  /// Map an OIDC discovery document (`<issuer>/.well-known/openid-configuration`)
-  /// onto one `[providers.<slug>.oauth2]` fragment. The flow comes from
-  /// `grant_types_supported`.
+  /// Import an OIDC discovery document (`<issuer>/.well-known/openid-configuration`).
+  /// A `client_credentials` issuer becomes a fnox lease; an
+  /// `authorization_code` issuer becomes an arkham rule.
   FromOidc(ImportArgs),
-  /// Map an `OpenAPI` document's `components.securitySchemes` (`type: oauth2`)
-  /// onto fragments, one per scheme. `openIdConnect` schemes are reported
-  /// and skipped.
+  /// Import an `OpenAPI` document's `components.securitySchemes`
+  /// (`type: oauth2`), one lease or rule per scheme, named by the scheme.
+  /// `openIdConnect` schemes are reported and skipped.
   FromOpenapi(ImportArgs),
 }
 
@@ -231,11 +255,14 @@ pub struct RegistryArgs {
 
 impl CliCommand for RegistryArgs {
   type Error = Report;
-  /// Prints registry fragments curated from the document.
+  /// Writes what the document's issuers become: client-credentials leases to
+  /// the project's fnox config, other flows as rules to the project's arkham
+  /// config.
   ///
   /// # Errors
   ///
-  /// Returns an error when the document cannot be read or parsed.
+  /// Returns an error when the document cannot be read or parsed, or when a
+  /// lease or rule cannot be written.
   async fn run(self, _cli: &Cli, _arkham_version: &str) -> Result<(), Self::Error> {
     let import = match &self.command {
       RegistryCommand::FromOidc(import) | RegistryCommand::FromOpenapi(import) => import,
@@ -243,16 +270,27 @@ impl CliCommand for RegistryArgs {
     let doc = tokio::fs::read_to_string(&import.file)
       .await
       .map_err(|err| eyre!("read {}: {err}", import.file.display()))?;
-    let flows = match &self.command {
+    let entries = match &self.command {
       RegistryCommand::FromOidc(_) => {
         vec![(import.slug.clone(), flow_from_oidc(&doc).map_err(|err| err.to_string()))]
       }
       RegistryCommand::FromOpenapi(_) => flows_from_openapi(&doc)?,
     };
-    for (slug, flow) in flows {
-      match flow {
-        Ok(flow) => print!("{}", to_toml_fragment(&slug, &import.env, &flow)?),
-        Err(reason) => warn!(scheme = %slug, reason, "skipped security scheme"),
+    let cwd = current_dir()?;
+    let root = workspace_root(&cwd).ok_or_else(|| eyre!("no workspace encloses {}", cwd.display()))?;
+    for (name, imported) in entries {
+      match imported {
+        Ok(Imported::Lease { token_url }) => {
+          let path = declare_client_credentials(&root, &name, &token_url, &import.client_id, &import.env)?;
+          println!("lease `{name}` written to {}", path.display());
+        }
+        Ok(Imported::Flow(mut flow)) => {
+          flow.client_id = Some(import.client_id.clone());
+          let path = project_config_file(&root).unwrap_or_else(|| project_config_write_path(&root));
+          write_flow_rule(&path, &name, &import.env, &flow)?;
+          println!("rule `{name}` written to {}", path.display());
+        }
+        Err(reason) => warn!(scheme = %name, reason, "skipped security scheme"),
       }
     }
     Ok(())

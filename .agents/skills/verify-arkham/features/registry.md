@@ -1,16 +1,16 @@
-# Curate OAuth registry entries
+# Import OAuth issuers
 
-`arkham registry from-oidc` and `from-openapi` turn a saved discovery or OpenAPI document into a `[providers.<slug>]` TOML fragment with an `oauth2` block, printed for review. They never fetch and never write files.
+`arkham registry from-oidc` and `from-openapi` turn a saved discovery or OpenAPI document into config: a `client_credentials` issuer becomes a fnox `[leases.<name>]` entry, an `authorization_code` issuer becomes an arkham `[rules.<name>]` with an `oauth2` block. They never fetch.
 
 ## Sub-features
 
-- `registry-oidc` maps `token_endpoint` and `grant_types_supported`.
-- `registry-openapi` maps every `type: oauth2` scheme and reports `openIdConnect` schemes as skipped.
-- `registry-no-writes` the workspace holds only the input documents afterwards.
+- `registry-oidc` maps `token_endpoint` and `grant_types_supported` onto a lease in `fnox.toml`.
+- `registry-openapi` imports every `type: oauth2` scheme by name (lease or rule) and reports `openIdConnect` schemes as skipped.
+- `registry-no-overwrite` importing a name that already exists fails and names it.
 
 ## How to get to it (user POV)
 
-- `arkham registry from-oidc <FILE> <SLUG> <ENV>` and `arkham registry from-openapi <FILE> <SLUG> <ENV>` (registry reference).
+- `arkham registry from-oidc <FILE> <SLUG> <ENV> --client-id <ID>` and `arkham registry from-openapi <FILE> <SLUG> <ENV> --client-id <ID>` (CLI reference), run inside a workspace.
 
 ## Driving it with mise tasks
 
@@ -19,4 +19,4 @@
 
 ## Gotchas
 
-- Product gap: the "skipped security scheme" WARN lands on stdout inside the TOML (logs go to stdout), so stdout is not pasteable TOML. Report it; do not filter it out of the proof.
+- The workspace needs a root marker (`.git`); the task creates one in its temp dir.

@@ -10,7 +10,7 @@ Every subcommand, flag, and environment variable, as the binary accepts them. `s
 
 ## `arkham serve`
 
-Serve the proxy.
+Serve the proxy. At startup it prepares the project the way the daemon prepares a sandbox: besides your rules, it grants the credentials in your git, ssh, NATS, kubectl and talosctl configs. Real key material it reads stays in memory; only decoys are kept in its state directory.
 
 | Flag | Environment | Meaning |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ With `--proxy-backend ebpf`, the `serving` log appears only after capture is act
 
 ## `arkham fake <ENV> [--pattern <PATTERN>]`
 
-Print the deterministic decoy for an env var name. `--pattern` overrides the registry-supplied shape for this invocation only. See [decoy patterns](decoy-patterns.md).
+Print the decoy `serve` uses for an env var name, from the decoys kept in its state directory; a name with none yet gets one. `--pattern` prints a random decoy in that shape for this invocation only and keeps nothing. See [decoy patterns](decoy-patterns.md).
 
 ## `arkham schemes`
 
@@ -47,9 +47,9 @@ Print `[rules.*]` blocks for the secrets this workspace can get: the intersectio
 
 Print a reference config. Each setting appears with its default and its doc comment. Load errors surface first. Secrets never appear.
 
-## `arkham registry from-oidc <FILE> <SLUG> <ENV>` / `arkham registry from-openapi <FILE> <SLUG> <ENV>`
+## `arkham registry from-oidc <FILE> <SLUG> <ENV> --client-id <ID>` / `arkham registry from-openapi <FILE> <SLUG> <ENV> --client-id <ID>`
 
-Curate an `oauth2` registry fragment from a saved discovery or OpenAPI document. `from-oidc` maps `token_endpoint` and `grant_types_supported`; `from-openapi` maps every `type: oauth2` security scheme and reports `openIdConnect` schemes as skipped. Both print a complete `[providers.<slug>]` TOML fragment to stdout for review and placement in `rules.d`; they never fetch, never write files, and never touch the bundled table. See [the registry reference](registry.md).
+Import an OAuth2 issuer from a saved discovery or OpenAPI document. A `client_credentials` issuer becomes an `oauth2-client-credentials` lease `<SLUG>` in the project's fnox config, producing `<ENV>`; store the client secret as the fnox secret `OAUTH2_CLIENT_SECRET`. An `authorization_code` issuer becomes a rule `<SLUG>` with an `oauth2` block in the project's arkham config. `from-openapi` imports every `type: oauth2` security scheme, each named by its scheme, and reports `openIdConnect` schemes as skipped. An existing lease or rule of the same name is an error. Neither command fetches anything.
 
 ## `arkham daemon`
 
@@ -69,9 +69,11 @@ runs in the foreground. The Linux service commands use
 | `enable`, `disable` | Control startup with the user manager, without starting or stopping it |
 | `logs` | Follow the service's user journal |
 
-Stopping or restarting the service terminates its active agent sessions.
-`start` confirms process execution, not capture readiness; check the journal for
-`daemon: ready`.
+The installed service pauses active sandboxes when it stops, including after a crash. After a restart, it resumes sandboxes once their configuration loads and capture is active. A sandbox whose configuration fails to load stays paused until it reloads successfully.
+
+When you run the daemon in the foreground, `SIGTERM` and `SIGINT` pause its sandboxes. An abrupt exit of a foreground daemon does not guarantee a pause.
+
+`start` confirms process execution, not capture readiness. Check the journal for `daemon: ready`.
 
 The user unit delegates its cgroup subtree. It does not grant privileges:
 the installed executable still needs the Linux capabilities required for eBPF
@@ -88,7 +90,23 @@ a login requires an administrator to enable lingering for the account.
 
 Linux only. Requires a running `arkham daemon` under the same user. Runs the configured shell or `COMMAND` under bubblewrap with a decoy environment and forged secret files. `--write-profile` is `workspace-write` (the default), `read-only`, or `danger-full-access`. Stderr reports `runner: bwrap` and `enforcement: full`. With no daemon, when bubblewrap cannot run the profile, or when Landlock does not fully enforce it, the command starts nothing. `danger-full-access` does not apply Landlock.
 
+`WORKSPACE` defaults to the current directory. A new sandbox includes workspace roots at its scope and up to four directory levels below it. An agent joining an open sandbox uses the deepest included project containing its starting directory, or global credentials only when outside every included project. The last agent to exit closes the sandbox.
+
 See [how to secure your workspace](../how-to/confine-a-workspace.md).
+
+## `arkham request resolve <NAME> <ADDR>... [--reason <TEXT>]`
+
+Runs inside an `arkham agent` sandbox as `/arkham/bin/arkham`. Asks the operator to make `NAME` resolve to the given addresses for arkham's own upstream dials. Prints the request id; nothing changes until the operator approves it. `NAME` must be a DNS hostname, at least one address is required, and `--reason` is at most 500 characters on one line. Each project can hold at most 16 pending requests.
+
+## `arkham approve [<ID>] [--scope <SCOPE>] [--reject]`
+
+Linux only, on the host. With no `ID`, lists every pending request: its id (`<sandbox>/<request>`), the requesting project and sandbox profile, the name, the addresses and the reason. Files that are not valid requests are listed as invalid and can only be rejected.
+
+With an `ID`, writes `[proxy.resolve]."<name>" = [<addresses>]` into the config `--scope` names, keeping the file's comments and formatting, and reports the value it replaced. `--scope project` (the default) writes the requesting project's config, creating `.config/arkham/config.toml` when needed; `--scope global` writes the global config. The request is removed and the running daemon reloads affected sandboxes. If reload fails, the command says which file it already wrote.
+
+`--reject` removes the request without changing any config.
+
+See [how to let an agent ask for a resolve override](../how-to/approve-a-resolve-override.md).
 
 ## Exit behaviour
 

@@ -10,11 +10,11 @@ holds a fake token, and does not configure a proxy.
 | # | Client (under bwrap) | Grant | Passes when |
 |---|----------------------|-------|-------------|
 | 1 | HTTPS GET `api:8443` with the fake bearer | `https://api:8443` | response body is `token:<fake>`; api log saw the real bearer only |
-| 2 | Cleartext line protocol to `10.99.0.20:9000` | `tcp://10.99.0.20:9000` | `AUTH <fake>` became `AUTH real` upstream, reply is `OK <fake>` |
+| 2 | Cleartext line protocol to `10.99.0.20:9000` | `tcp://10.99.0.20:9000` | `AUTH <fake>` became `AUTH real` upstream, so the server answered `OK` |
 
 The API server is the docker demo's `integration/api/server.ts`. The CA and
-API leaf come from `integration/gen-certs.sh`. The fake is the deterministic
-`arkham fake GH_TOKEN`. The host has a masquerade table for the veth, which
+API leaf come from `integration/gen-certs.sh`. The fake is the decoy
+`arkham fake GH_TOKEN` prints from the table serve uses. The host has a masquerade table for the veth, which
 the script removes on exit.
 
 ## Run

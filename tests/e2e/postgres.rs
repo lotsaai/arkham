@@ -154,7 +154,11 @@ async fn postgres_real_client_and_server_round_trip() {
     let _ = connection.await;
   });
   let rows = client.simple_query(&format!("SELECT '{FAKE}'")).await.unwrap();
-  assert_eq!(token_of(rows).as_deref(), Some(FAKE), "response row must carry the fake");
+  assert_eq!(
+    token_of(rows).as_deref(),
+    Some(VALUE),
+    "the server's row must reach the guest unchanged"
+  );
   assert_eq!(
     seen.lock().unwrap().as_deref(),
     Some(format!("SELECT '{VALUE}'").as_str()),
@@ -203,7 +207,11 @@ async fn postgres_scram_decoy_substitutes_and_non_decoy_is_refused() {
     .await
     .expect("fake password must authenticate through SCRAM to a server that only accepts the real password");
   let rows = client.simple_query(&format!("SELECT '{FAKE}'")).await.expect("query");
-  assert_eq!(token_of(rows).as_deref(), Some(FAKE), "response row must carry the fake");
+  assert_eq!(
+    token_of(rows).as_deref(),
+    Some(VALUE),
+    "the server's row must reach the guest unchanged"
+  );
   assert_eq!(
     seen.lock().unwrap().as_deref(),
     Some(format!("SELECT '{VALUE}'").as_str()),
@@ -364,8 +372,12 @@ mod pg_tls {
         let (chain, key) = generate_domain_pair(ca, "localhost").unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(ca.cert_der().clone()).unwrap();
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build().unwrap();
-        let config = ServerConfig::builder()
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), arkham_pki::crypto_provider())
+          .build()
+          .unwrap();
+        let config = ServerConfig::builder_with_provider(arkham_pki::crypto_provider())
+          .with_safe_default_protocol_versions()
+          .expect("tls versions")
           .with_client_cert_verifier(verifier)
           .with_single_cert(chain, key)
           .unwrap();
@@ -462,11 +474,11 @@ mod pg_tls {
     Ok((token, seen))
   }
 
-  /// Assert one happy round trip: fake in, real upstream, fake back.
+  /// Assert one happy round trip: fake in, real upstream, server row back unchanged.
   async fn assert_round_trip(stack: &PgStack, connect: &str) {
     let stub_task = serve_stub(stack);
     let (token, seen) = round_trip(stack, connect).await.unwrap();
-    assert_eq!(token, FAKE, "the row must carry the fake");
+    assert_eq!(token, VALUE, "the server's row must reach the guest unchanged");
     assert_eq!(
       seen.as_deref(),
       Some(format!("SELECT '{VALUE}'").as_str()),
@@ -562,7 +574,9 @@ mod pg_tls {
     let (chain, key) = generate_client_pair(&ca, "guest").unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(ca.cert_der().clone()).unwrap();
-    let client_config = ClientConfig::builder()
+    let client_config = ClientConfig::builder_with_provider(arkham_pki::crypto_provider())
+      .with_safe_default_protocol_versions()
+      .expect("tls versions")
       .with_root_certificates(roots)
       .with_client_auth_cert(chain, key)
       .unwrap();
@@ -570,7 +584,7 @@ mod pg_tls {
       connector: TlsConnector::from(Arc::new(client_config)),
     };
     let (token, seen) = round_trip_with(&stack, "sslmode=require", connector).await.unwrap();
-    assert_eq!(token, FAKE, "the row must carry the fake");
+    assert_eq!(token, VALUE, "the server's row must reach the guest unchanged");
     assert_eq!(seen.as_deref(), Some(format!("SELECT '{VALUE}'").as_str()));
     let _ = timeout(Duration::from_secs(10), stub_task).await;
 

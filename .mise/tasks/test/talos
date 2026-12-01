@@ -170,23 +170,15 @@ env -u ARKHAM_CONFIG \
   GIT_CONFIG_GLOBAL=/dev/null \
   GIT_CONFIG_SYSTEM=/dev/null \
   FNOX_CONFIG_DIR="$scratch/fnox" \
-  target/debug/examples/prepare-session "$scratch/workspace" "$scratch/session" "$scratch/xdg-config/arkham/ca.crt"
+  target/debug/examples/prepare-session "$scratch/workspace" "$scratch/session" "$scratch/xdg-config/arkham/ca.pem"
 
 state_root=$scratch/session
-grant_toml=$(find "$state_root" -path '*/grants/arkham.toml' -type f -print -quit)
 decoy=$(find "$state_root" -path '*/files/talos-config' -type f -print -quit)
 ca=$scratch/xdg-config/arkham/ca.pem
-if [ -z "$grant_toml" ] || [ -z "$decoy" ] || [ ! -f "$ca" ]; then
+if [ ! -f "$state_root/sandboxes/0/projects/0/decoys.toml" ] || [ -z "$decoy" ] || [ ! -f "$ca" ]; then
   echo "init did not write a talos grant, decoy, and CA" >&2
   exit 1
 fi
-grants_dir=$(dirname "$grant_toml")
-for needle in "$prod_ip" "$staging_ip" 'guest_tls_mode = "mtls"'; do
-  if ! grep -F -q -- "$needle" "$grant_toml"; then
-    echo "grant layer is missing ${needle}" >&2
-    exit 1
-  fi
-done
 for needle in "$prod_ip" "$staging_ip" "$prod_context" "$staging_context"; do
   if ! grep -F -q -- "$needle" "$decoy"; then
     echo "guest talosconfig is missing ${needle}" >&2
@@ -249,17 +241,28 @@ wait_serving() {
 }
 
 prove_backend() {
-  local backend=ebpf
+  local backend=ebpf ids
   echo "=== ${backend}: decoy through the proxy ==="
-  docker rm -f "$proxy" >/dev/null 2>&1 || true
+  ids=$(docker ps -aq --filter "name=^${proxy}$")
+  if [ -n "$ids" ]; then
+    docker rm -f "$proxy"
+  fi
   docker run -d --name "$proxy" \
     --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON --cap-add SYS_PTRACE \
     --pid host --cgroupns host --cgroup-parent arkham-talos.slice \
     --network "$prod_net" \
-    -v "${grants_dir}:/arkham/grants:ro" \
-    -v "${grant_toml}:/root/.config/arkham/config.toml:ro" \
-    -v "${ca}:/certs/ca.pem:ro" \
-    -e ARKHAM_CA_FILE=/certs/ca.pem \
+    -v "${scratch}:${scratch}" \
+    -w "$scratch/workspace" \
+    -e HOME="$scratch/home" \
+    -e TALOSCONFIG= \
+    -e XDG_CONFIG_HOME="$scratch/xdg-config" \
+    -e XDG_STATE_HOME="$scratch/xdg-state" \
+    -e XDG_DATA_HOME="$scratch/xdg-data" \
+    -e GIT_CONFIG_GLOBAL=/dev/null \
+    -e GIT_CONFIG_SYSTEM=/dev/null \
+    -e FNOX_CONFIG_DIR="$scratch/fnox" \
+    -e ARKHAM_STATE_DIR="$state_root" \
+    -e ARKHAM_CA_FILE="$ca" \
     -e RUST_LOG=info,arkham_proxy=debug,arkham_transport=debug,arkham_ebpf=debug \
     "$arkham_image" \
     serve --proxy-backend ebpf --ebpf-cgroup enclosing

@@ -10,28 +10,28 @@ use serde::Deserialize;
 use serde::de::Deserializer;
 use url::{Host, Url};
 
-use crate::config::{RuleCfg, validate_pattern};
+use crate::config::{DEFAULT_PATTERN, RuleCfg, validate_pattern};
+use crate::decoys::Decoys;
 use crate::error::Error;
 use crate::grants::{EndpointScope, HostPat, Scheme, uri_match};
 
 /// Bundled registry: environment names, API hosts, and token shapes.
 const BUNDLED: &str = include_str!("../../../rules/registry.toml");
 
-/// Which `OAuth2` flow a token issuer runs, per RFC 6749 and `OpenAPI`'s
-/// `securitySchemes` vocabulary. The flow decides which response bodies
-/// mint decoys and which fields are expected.
+/// Which `OAuth2` flow arkham runs itself for a token issuer fnox has no
+/// lease for. A `client_credentials` issuer is a fnox
+/// `oauth2-client-credentials` lease instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FlowKind {
-  /// Machine-to-machine: `client_credentials` grant, `access_token` only.
-  ClientCredentials,
   /// Browser-driven: `authorization_code` grant with an authorize endpoint.
   AuthorizationCode,
   /// Refresh-grant exchanges against a previously issued refresh token.
   Refresh,
 }
 
-/// One token issuer's `OAuth2` flow endpoints and expectations.
+/// One token issuer's `OAuth2` flow: its endpoints, the client arkham
+/// refreshes as, and what the responses carry.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OAuthFlow {
@@ -51,16 +51,38 @@ pub struct OAuthFlow {
   /// Response body fields to mint, overriding the RFC 6749 defaults.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub token_fields: Vec<String>,
+  /// Client id arkham refreshes as; a rule states it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub client_id: Option<String>,
+  /// Name of the fnox secret holding the client secret, when the client has
+  /// one.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub client_secret: Option<String>,
+  /// The fnox key the real access token is written to.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub access_key: Option<String>,
+  /// The fnox key the real refresh token is written to: the rule's own
+  /// secret, set when the rule resolves.
+  #[serde(skip)]
+  pub refresh_key: Option<String>,
+  /// The rule's env name, set when its grant resolves. It seeds the refresh
+  /// token's decoy as it seeds the rule's own, so the decoy an agent holds
+  /// still matches after a restart.
+  #[serde(skip)]
+  pub env: Option<String>,
 }
 
 impl OAuthFlow {
-  /// Field names minted from token responses for this flow shape.
+  /// Field names a token response carries credentials in.
   ///
   /// `access_token` and `refresh_token` are the credentials an agent can
   /// hold; `token_type` (`"Bearer"`) and `expires_in` (a number) are not
   /// secrets, so they pass through untouched.
   #[must_use]
   pub fn fields(&self) -> Vec<&str> {
+    if !self.token_fields.is_empty() {
+      return self.token_fields.iter().map(String::as_str).collect();
+    }
     let mut fields = vec!["access_token"];
     if matches!(self.flow, FlowKind::AuthorizationCode) || self.rotates_refresh {
       fields.push("refresh_token");
@@ -435,13 +457,12 @@ impl Registry {
     if let Some(rule) = self.contains.iter().find(|rule| lower.contains(rule.needle.as_str())) {
       return Cow::Borrowed(&rule.pattern);
     }
-    Cow::Borrowed(crate::config::DEFAULT_PATTERN)
+    Cow::Borrowed(DEFAULT_PATTERN)
   }
 
-  /// Deterministic decoy for one environment name.
-  #[must_use]
-  pub fn decoy(&self, env: &str, explicit: Option<&str>) -> String {
-    crate::config::fake_for(env, Some(&self.template(env, explicit)))
+  /// Draw one environment name's decoy from its already selected table.
+  pub fn decoy(&self, env: &str, explicit: Option<&str>, table: &mut Decoys) -> String {
+    table.decoy(env, &self.template(env, explicit), None)
   }
 
   /// Registry hosts for one rule, honoring `registry = false`.
@@ -757,8 +778,6 @@ mod tests {
 
   use pretty_assertions::assert_eq;
 
-  use crate::config::DEFAULT_PATTERN;
-
   fn write_rules(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     fs::write(&path, body).unwrap();
@@ -1050,10 +1069,11 @@ hosts = ["https://api.example/path"]
   }
 
   #[test]
-  fn decoy_is_deterministic_and_registry_shaped() {
+  fn decoy_is_registry_shaped_and_kept_by_its_table() {
     let registry = Registry::load(None).unwrap();
-    let decoy = registry.decoy("GITHUB_TOKEN", None);
-    assert_eq!(decoy, registry.decoy("GITHUB_TOKEN", None));
+    let mut decoys = Decoys::default();
+    let decoy = registry.decoy("GITHUB_TOKEN", None, &mut decoys);
+    assert_eq!(decoy, registry.decoy("GITHUB_TOKEN", None, &mut decoys));
     assert!(decoy.starts_with("ghp_"), "{decoy}");
     assert_eq!(decoy.len(), 44);
   }
@@ -1094,30 +1114,39 @@ hosts = ["https://api.example/path"]
   hosts = ["https://api.example.com"]
 
   [providers.issuer.oauth2]
-  flow = "client_credentials"
+  flow = "refresh"
   token_url = "https://auth.example.com/oauth/token"
   "#,
     );
     let registry = Registry::load(Some(dir.path())).unwrap();
     let known = registry.lookup("ISSUER_TOKEN").expect("ISSUER_TOKEN in the loaded registry");
     let flow = known.oauth2.as_ref().expect("flow present");
-    assert_eq!(flow.flow, FlowKind::ClientCredentials);
+    assert_eq!(flow.flow, FlowKind::Refresh);
     assert_eq!(flow.token_url, "https://auth.example.com/oauth/token");
     assert_eq!(flow.fields(), vec!["access_token"]);
   }
 
-  #[test]
-  fn oauth2_fields_follow_flow_shape_and_rotation() {
-    let mut flow = OAuthFlow {
-      flow: FlowKind::AuthorizationCode,
+  fn flow(kind: FlowKind) -> OAuthFlow {
+    OAuthFlow {
+      flow: kind,
       token_url: "https://auth.example.com/oauth/token".into(),
       authorize_url: Some("https://auth.example.com/authorize".into()),
       refresh_url: None,
       rotates_refresh: false,
       token_fields: Vec::new(),
-    };
+      client_id: None,
+      client_secret: None,
+      access_key: None,
+      refresh_key: None,
+      env: None,
+    }
+  }
+
+  #[test]
+  fn oauth2_fields_follow_flow_shape_and_rotation() {
+    let mut flow = flow(FlowKind::AuthorizationCode);
     assert_eq!(flow.fields(), vec!["access_token", "refresh_token"]);
-    flow.flow = FlowKind::ClientCredentials;
+    flow.flow = FlowKind::Refresh;
     flow.rotates_refresh = true;
     assert_eq!(flow.fields(), vec!["access_token", "refresh_token"]);
     flow.rotates_refresh = false;
@@ -1126,16 +1155,9 @@ hosts = ["https://api.example/path"]
 
   #[test]
   fn token_fields_override_the_defaults() {
-    let flow = OAuthFlow {
-      flow: FlowKind::Refresh,
-      token_url: "https://auth.example.com/oauth/token".into(),
-      authorize_url: None,
-      refresh_url: None,
-      rotates_refresh: false,
-      token_fields: vec!["wrapped_token".into()],
-    };
-    assert_eq!(flow.fields(), vec!["access_token"]);
-    assert_eq!(flow.token_fields, vec!["wrapped_token"]);
+    let mut flow = flow(FlowKind::Refresh);
+    flow.token_fields = vec!["wrapped_token".into()];
+    assert_eq!(flow.fields(), vec!["wrapped_token"]);
   }
 
   #[test]
@@ -1174,7 +1196,7 @@ hosts = ["https://api.example/path"]
   hosts = ["https://api.example.com"]
 
   [providers.issuer.oauth2]
-  flow = "client_credentials"
+  flow = "refresh"
   token_url = "https://auth.example.com/oauth/token"
   "#,
     );
@@ -1225,7 +1247,7 @@ hosts = ["https://api.example/path"]
   hosts = ["https://api.example.com"]
 
   [providers.bad.oauth2]
-  flow = "client_credentials"
+  flow = "refresh"
   token_url = "not a url"
 "#,
     );
@@ -1245,7 +1267,7 @@ hosts = ["https://api.example/path"]
   hosts = ["https://api.example.com"]
 
   [providers.bad.oauth2]
-  flow = "client_credentials"
+  flow = "refresh"
   token_url = "https://auth.example.com/oauth/token"
   token_fields = ["access_token", "access_token"]
   "#,

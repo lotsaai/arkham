@@ -4,10 +4,11 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::str::from_utf8;
 use std::sync::Arc;
 
-use arkham_config::{AppConfig, GuestTlsMode, HostTlsCfg, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg, resolve};
+use arkham_config::{AppConfig, GuestTlsMode, HostTlsCfg, IfMissing, Origin, ProxyCfg, RuleCfg, SandboxDecoys, WorkspaceCfg, resolve};
 use arkham_pki::{CertAuthority, install_crypto_provider};
 use arkham_proxy::{ProxyState, bind_explicit, serve};
 use base64::Engine as _;
@@ -39,6 +40,10 @@ pub(crate) fn cfg_with_db(fake: &str, real: &str) -> AppConfig {
       tls: BTreeMap::new(),
       ssh: BTreeMap::new(),
       if_missing: IfMissing::default(),
+      origin: Origin::Declared {
+        file: PathBuf::from("/fixture/arkham.toml"),
+        loaded_by: vec![PathBuf::from("/fixture")],
+      },
     },
   );
   AppConfig {
@@ -47,8 +52,10 @@ pub(crate) fn cfg_with_db(fake: &str, real: &str) -> AppConfig {
       handoff_socket: None,
       handoff_uid: None,
       ca_file: None,
+      state_dir: None,
       root_certs: Vec::new(),
       handshake_timeout_secs: 10,
+      resolve: BTreeMap::new(),
       ssh_host_key: None,
       ssh_known_hosts: None,
     },
@@ -75,11 +82,14 @@ pub(crate) fn with_guest_mtls(mut cfg: AppConfig) -> AppConfig {
   cfg
 }
 
-/// Proxy state for `cfg`, resolved and parsed exactly as serve does.
+/// Proxy state for `cfg`, resolved and parsed exactly as serve does. It
+/// registers no project, so its state directory is only read.
 pub(crate) fn state_with(cfg: &AppConfig, ca: &CertAuthority) -> Arc<ProxyState> {
   install_crypto_provider();
   let claimed: Vec<&str> = PROTOCOLS.iter().flat_map(|protocol| protocol.schemes().iter().copied()).collect();
-  let resolved = resolve(cfg, &claimed).unwrap();
+  let mut resolved = resolve(cfg, &claimed, &mut SandboxDecoys::new("/fixture".into())).unwrap();
+  let state_dir = tempfile::tempdir().unwrap();
+  resolved.proxy.state_dir = Some(state_dir.path().to_path_buf());
   Arc::new(ProxyState::new(resolved, ca, PROTOCOLS).unwrap())
 }
 
@@ -108,7 +118,11 @@ pub(crate) async fn connect_through_proxy(proxy_addr: SocketAddr, stub_port: u16
 pub(crate) fn trusting(ca: &CertAuthority) -> ClientConfig {
   let mut roots = RootCertStore::empty();
   roots.add(ca.cert_der().clone()).unwrap();
-  ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
+  ClientConfig::builder_with_provider(arkham_pki::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth()
 }
 
 /// PEM-armor one DER blob.

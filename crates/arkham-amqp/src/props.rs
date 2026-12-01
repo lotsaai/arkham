@@ -1,7 +1,7 @@
 //! Property tests for the AMQP machines: adversarial splits of accepted
 //! 0-9-1 and 1.0 streams at 256 cases. One shot, random cuts, and one byte
-//! at a time must match, the real password must stay off the guest-bound
-//! leg, and arbitrary bytes must not panic.
+//! at a time must match, server bytes reach the guest unchanged, and
+//! arbitrary bytes must not panic.
 
 use arkham_test_support::run_split_parts;
 use arkham_transport::Direction;
@@ -39,7 +39,6 @@ fn amqp_leg(leg: AmqpLeg) -> AmqpWire {
     AmqpLeg::DownClear => AmqpWire::new(&scope, "amqp", Direction::Downstream, false),
     AmqpLeg::Up => AmqpWire::new(&scope, "amqp", Direction::Upstream, false),
   }
-  .expect("secret fits")
 }
 
 fn run_amqp(leg: AmqpLeg, data: &[u8], cuts: &[usize]) -> (Vec<u8>, bool) {
@@ -57,61 +56,6 @@ fn amqp_splits_match(leg: AmqpLeg, data: &[u8], cuts: &[usize]) -> Result<(Vec<u
   prop_assert_eq!(&once, &split);
   prop_assert_eq!(&once, &byte);
   Ok(once)
-}
-
-fn sasl_frame(data: &[u8]) -> Option<(&[u8], &[u8])> {
-  let size_bytes = <[u8; 4]>::try_from(data.get(..4)?).ok()?;
-  let total = usize::try_from(u32::from_be_bytes(size_bytes)).ok()?;
-  if total < 8 || data.len() < total || data.get(5) != Some(&1) {
-    return None;
-  }
-  Some((data.get(..total)?, data.get(total..)?))
-}
-
-fn sasl_plain_awaits_response(frame: &[u8]) -> bool {
-  let Some(body) = frame.get(8..) else {
-    return false;
-  };
-  let Ok(init) = serde_amqp::from_slice::<fe2o3_amqp_types::sasl::SaslInit>(body) else {
-    return false;
-  };
-  init.mechanism.as_str() == "PLAIN" && init.initial_response.is_none()
-}
-
-/// Bytes the downstream leg still has to read as the guest Open. A bad header
-/// or a frame that cannot be lowered closes. A short tail does not.
-fn amqp_open_refused(data: &[u8]) -> bool {
-  let Some(mut rest) = data.strip_prefix(AMQP_HEADER_SASL) else {
-    return false;
-  };
-  let Some((frame, next)) = sasl_frame(rest) else {
-    return false;
-  };
-  rest = next;
-  if sasl_plain_awaits_response(frame) {
-    let Some((_, next)) = sasl_frame(rest) else {
-      return false;
-    };
-    rest = next;
-  }
-  if rest.len() < AMQP_HEADER_10.len() {
-    return false;
-  }
-  if !rest.starts_with(AMQP_HEADER_10) {
-    return true;
-  }
-  let frame = &rest[AMQP_HEADER_10.len()..];
-  let Some(size_bytes) = frame.get(..4) else {
-    return false;
-  };
-  let Ok(size_bytes) = <[u8; 4]>::try_from(size_bytes) else {
-    return false;
-  };
-  let total = usize::try_from(u32::from_be_bytes(size_bytes)).unwrap_or(usize::MAX);
-  if !(8..=MAX_CREDENTIAL_FRAME).contains(&total) {
-    return true;
-  }
-  frame.len() >= total
 }
 
 fn amqp_091(frame: &amq_protocol::frame::AMQPFrame) -> Vec<u8> {
@@ -338,18 +282,6 @@ fn amqp_symbolic_descriptors_rewrite_under_every_split() {
     assert!(contains(&out, &swapped), "wide={wide} sasl-response kept the decoy");
     assert!(!contains(&out, AMQP_FAKE.as_bytes()), "wide={wide} sasl-response leaked the decoy");
 
-    for (frame, name) in [
-      (AmqpErrorFrame::Close, "amqp:close:list"),
-      (AmqpErrorFrame::End, "amqp:end:list"),
-      (AmqpErrorFrame::Detach, "amqp:detach:list"),
-    ] {
-      let data = symbolic_open(AMQP_HEADER_10, &amqp_error_10(frame, &format!("bad {AMQP_REAL}")), name, wide);
-      let (out, closed) = amqp_splits_match(AmqpLeg::Up, &data, &[5, 13]).expect("close splits");
-      assert!(!closed, "{name} wide={wide} closed");
-      assert!(contains(&out, AMQP_FAKE.as_bytes()), "{name} wide={wide} left the real password");
-      assert!(!contains(&out, AMQP_REAL.as_bytes()), "{name} wide={wide} leaked the real password");
-    }
-
     let unknown = symbolic_open(
       AMQP_HEADER_SASL,
       &amqp_sasl_init("PLAIN", Some(amqp_plain(AMQP_FAKE))),
@@ -443,30 +375,6 @@ fn amqp_guest_bound() -> impl Strategy<Value = Vec<u8>> {
   ]
 }
 
-#[derive(Clone, Debug)]
-enum AmqpSecret {
-  Close091 { on_channel: bool, pad: String },
-  Body091 { pre: Vec<u8>, post: Vec<u8> },
-  Error10 { frame: AmqpErrorFrame, pad: String },
-  Transfer10 { pre: Vec<u8>, post: Vec<u8> },
-}
-
-impl AmqpSecret {
-  fn bytes(&self) -> Vec<u8> {
-    let around = |pre: &[u8], post: &[u8]| [pre, AMQP_REAL.as_bytes(), post].concat();
-    match self {
-      Self::Close091 { on_channel, pad } => amqp_close_091(*on_channel, &format!("{pad}{AMQP_REAL}")),
-      Self::Body091 { pre, post } => amqp_091(&amq_protocol::frame::AMQPFrame::Body(1, around(pre, post))),
-      Self::Error10 { frame, pad } => [AMQP_HEADER_10, amqp_error_10(*frame, &format!("{pad}{AMQP_REAL}")).as_slice()].concat(),
-      Self::Transfer10 { pre, post } => [AMQP_HEADER_10, amqp_transfer_10(&around(pre, post)).as_slice()].concat(),
-    }
-  }
-
-  fn is_redacted(&self) -> bool {
-    matches!(self, Self::Close091 { .. } | Self::Error10 { .. })
-  }
-}
-
 proptest! {
   #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -483,68 +391,20 @@ proptest! {
     let split = run_amqp(leg, &data, &scaled);
     let byte_cuts: Vec<usize> = (1..data.len()).collect();
     let byte = run_amqp(leg, &data, &byte_cuts);
-    prop_assert_eq!(once.1, split.1);
-    prop_assert_eq!(once.1, byte.1);
-    prop_assert_eq!(once.1, matches!(leg, AmqpLeg::DownSwap) && amqp_open_refused(&data));
-    if once.1 {
-      return Ok(());
-    }
-    prop_assert_eq!(&once.0, &split.0);
-    prop_assert_eq!(&once.0, &byte.0);
+    prop_assert_eq!(&once, &split);
+    prop_assert_eq!(&once, &byte);
     let (out, closed) = once;
     prop_assert!(!closed);
     let plain_fake = amqp_plain(AMQP_FAKE);
     let plain_real = [b"\0svc\0".as_slice(), AMQP_REAL.as_bytes()].concat();
     match leg {
-      AmqpLeg::Up => prop_assert!(!contains(&out, AMQP_REAL.as_bytes())),
-      AmqpLeg::DownClear => prop_assert_eq!(&out, &data),
+      AmqpLeg::Up | AmqpLeg::DownClear => prop_assert_eq!(&out, &data),
       AmqpLeg::DownSwap if contains(&data, &plain_fake) && contains(&data, b"\x05PLAIN") => {
         prop_assert!(contains(&out, &plain_real));
         prop_assert!(!contains(&out, AMQP_FAKE.as_bytes()));
       }
       AmqpLeg::DownSwap => prop_assert_eq!(&out, &data),
     }
-  }
-
-  #[test]
-  fn prop_amqp_guest_output_hides_the_real_password(
-    place in prop_oneof![
-      (any::<bool>(), amqp_text()).prop_map(|(on_channel, pad)| AmqpSecret::Close091 { on_channel, pad }),
-      (proptest::collection::vec(any::<u8>(), 0..8), proptest::collection::vec(any::<u8>(), 0..8))
-        .prop_map(|(pre, post)| AmqpSecret::Body091 { pre, post }),
-      (amqp_error_frame(), amqp_text()).prop_map(|(frame, pad)| AmqpSecret::Error10 { frame, pad }),
-      (proptest::collection::vec(any::<u8>(), 0..8), proptest::collection::vec(any::<u8>(), 0..8))
-        .prop_map(|(pre, post)| AmqpSecret::Transfer10 { pre, post }),
-    ],
-    cuts in proptest::collection::vec(any::<usize>(), 0..6),
-  ) {
-    let data = place.bytes();
-    let scaled: Vec<usize> = cuts.into_iter().map(|cut| cut % data.len().max(1)).collect();
-    let byte_cuts: Vec<usize> = (1..data.len()).collect();
-    for run in [&[][..], &scaled, &byte_cuts] {
-      let (out, closed) = run_amqp(AmqpLeg::Up, &data, run);
-      prop_assert!(!contains(&out, AMQP_REAL.as_bytes()));
-      prop_assert_eq!(closed, !place.is_redacted());
-    }
-    if place.is_redacted() {
-      let (out, _) = amqp_splits_match(AmqpLeg::Up, &data, &scaled)?;
-      prop_assert!(contains(&out, AMQP_FAKE.as_bytes()));
-    }
-  }
-
-  #[test]
-  fn prop_amqp_truncated_close_reply_closes_alike(
-    on_channel in any::<bool>(),
-    pad in amqp_text(),
-    keep in any::<usize>(),
-    cuts in proptest::collection::vec(any::<usize>(), 0..6),
-  ) {
-    let frame = amqp_close_091(on_channel, &format!("{pad}{AMQP_REAL}"));
-    let prefix = &frame[..=(keep % (frame.len() - 1))];
-    let scaled: Vec<usize> = cuts.into_iter().map(|cut| cut % prefix.len()).collect();
-    let (out, closed) = amqp_splits_match(AmqpLeg::Up, prefix, &scaled)?;
-    prop_assert!(closed);
-    prop_assert!(!contains(&out, AMQP_REAL.as_bytes()));
   }
 
   #[test]

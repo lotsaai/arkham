@@ -12,7 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use arkham_config::{ConnectionRule, GuestTlsMode, RootCert, TlsRow, apply_guest_tls, fake_for};
+use arkham_config::{ConnectionRule, Decoys, GuestTlsMode, RootCert, TlsRow, apply_guest_tls};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
@@ -214,15 +214,22 @@ impl NatsPlain {
     rendered
   }
 
-  /// Mint the decoy and the guest file for this credential.
+  /// Mint the decoy and the guest file for this credential. A password or
+  /// token decoy is the one `decoys` holds for `env`, and so is the decoy
+  /// user seed of an nkey or creds credential: preparing the sandbox again
+  /// hands it the same decoy.
   ///
   /// # Errors
   ///
   /// [`Error::Decoy`] when the decoy user seed cannot be minted.
-  pub fn prepare(&self, env: &str) -> Result<NatsPrepared> {
+  pub fn prepare(&self, env: &str, decoys: &mut Decoys) -> Result<NatsPrepared> {
     match self {
       Self::UserPass { user, pass } => {
-        let decoy_pass = if pass.is_empty() { String::new() } else { fake_for(env, None) };
+        let decoy_pass = if pass.is_empty() {
+          String::new()
+        } else {
+          decoys.decoy(env, "", Some(pass.len()))
+        };
         Ok(NatsPrepared {
           decoy: Self::UserPass {
             user: user.clone(),
@@ -232,13 +239,13 @@ impl NatsPlain {
           signs: false,
         })
       }
-      Self::Token(_) => Ok(NatsPrepared {
-        decoy: Self::Token(fake_for(env, None)),
+      Self::Token(token) => Ok(NatsPrepared {
+        decoy: Self::Token(decoys.decoy(env, "", Some(token.len()))),
         file: None,
         signs: false,
       }),
       Self::Nkey(_) => {
-        let seed = nkeys::KeyPair::new_user().seed().map_err(|_source| Error::Decoy)?;
+        let seed = decoy_seed(env, decoys)?;
         Ok(NatsPrepared {
           decoy: Self::Nkey(seed.clone()),
           file: Some(NatsGuestFile {
@@ -249,8 +256,8 @@ impl NatsPlain {
         })
       }
       Self::Creds { .. } => {
-        let seed = nkeys::KeyPair::new_user().seed().map_err(|_source| Error::Decoy)?;
-        let public = NatsSeed::from_seed(SecretString::from(seed.clone()))?.public.clone();
+        let seed = decoy_seed(env, decoys)?;
+        let public = NatsSeed::from_seed(&SecretString::from(seed.clone()))?.public.clone();
         let jwt = decoy_user_jwt(&public);
         Ok(NatsPrepared {
           decoy: Self::Creds {
@@ -321,15 +328,14 @@ impl NatsPlain {
         real: SecretString::from(real),
       })),
       (Self::Nkey(fake), Self::Nkey(real)) => {
-        let fake_seed = NatsSeed::from_seed(SecretString::from(fake.clone())).map_err(|err| err.on(Leg::Fake))?;
-        let real = NatsSeed::from_seed(SecretString::from(real)).map_err(|err| err.on(Leg::Real))?;
+        let fake_seed = NatsSeed::from_seed(&SecretString::from(fake)).map_err(|err| err.on(Leg::Fake))?;
+        let real = NatsSeed::from_seed(&SecretString::from(real)).map_err(|err| err.on(Leg::Real))?;
         Ok(NatsAuth::Nkey {
           public_key: NatsPair {
             fake: fake_seed.public.clone(),
             real: SecretString::from(real.public.clone()),
           },
           seed: real,
-          decoy_seed: SecretString::from(fake),
         })
       }
       (
@@ -342,9 +348,9 @@ impl NatsPlain {
           jwt: real_jwt,
         },
       ) => {
-        let fake = NatsSeed::from_seed(SecretString::from(fake_seed.clone())).map_err(|err| err.on(Leg::Fake))?;
+        let fake = NatsSeed::from_seed(&SecretString::from(fake_seed)).map_err(|err| err.on(Leg::Fake))?;
         check_user_jwt(&fake_jwt, &fake.public).map_err(|err| err.on(Leg::Fake))?;
-        let real = NatsSeed::from_seed(SecretString::from(real_seed)).map_err(|err| err.on(Leg::Real))?;
+        let real = NatsSeed::from_seed(&SecretString::from(real_seed)).map_err(|err| err.on(Leg::Real))?;
         check_user_jwt(&real_jwt, &real.public).map_err(|err| err.on(Leg::Real))?;
         Ok(NatsAuth::UserJwt {
           jwt: NatsPair {
@@ -356,12 +362,20 @@ impl NatsPlain {
             real: SecretString::from(real.public.clone()),
           },
           seed: real,
-          decoy_seed: SecretString::from(fake_seed),
         })
       }
       _ => Err(Error::AuthKindMismatch),
     }
   }
+}
+
+/// The decoy user seed the sandbox's decoy table holds for `env`, or a
+/// fresh one kept there. It is kept under its own name, apart from the
+/// password or token decoy of the same env.
+fn decoy_seed(env: &str, decoys: &mut Decoys) -> Result<String> {
+  decoys.material(&format!("{env}.seed"), || {
+    nkeys::KeyPair::new_user().seed().map_err(|_source| Error::Decoy)
+  })
 }
 
 fn decoy_user_jwt(public: &str) -> String {
@@ -387,13 +401,10 @@ const USERINFO_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_A
 
 /// User nkey seed. The raw seed is not a CONNECT field.
 ///
-/// [`secrecy::SecretString`] redacts [`Self::raw`]. [`nkeys::KeyPair`]'s `Debug`
-/// prints the key type and not the seed.
+/// [`nkeys::KeyPair`]'s `Debug` prints the key type and not the seed.
 #[derive(Debug, Clone)]
 pub struct NatsSeed {
-  /// Seed text.
-  pub raw: SecretString,
-  /// Public key derived from [`Self::raw`].
+  /// Public key derived from the seed.
   pub public: String,
   /// Signing key for this seed.
   pub pair: nkeys::KeyPair,
@@ -406,7 +417,7 @@ impl NatsSeed {
   ///
   /// [`Error::Seed`] when the text is not an nkey seed.
   /// [`Error::UserSeed`] when the seed is not a user nkey.
-  pub fn from_seed(raw: SecretString) -> Result<Self, Error> {
+  pub fn from_seed(raw: &SecretString) -> Result<Self, Error> {
     // `nkeys` errors can echo the seed, so the failure stays a static variant.
     let pair = nkeys::KeyPair::from_seed(raw.expose_secret()).map_err(|_source| Error::Seed)?;
     if pair.key_pair_type() != nkeys::KeyPairType::User {
@@ -415,7 +426,6 @@ impl NatsSeed {
     Ok(Self {
       public: pair.public_key(),
       pair,
-      raw,
     })
   }
 
@@ -456,7 +466,7 @@ pub enum FieldPresence {
   Optional,
 }
 
-/// One CONNECT field this method rewrites and redacts.
+/// One CONNECT field this method rewrites.
 #[derive(Debug, Clone, Copy)]
 pub struct AuthField<'a> {
   /// JSON key.
@@ -497,8 +507,6 @@ pub enum NatsAuth {
     public_key: NatsPair,
     /// Real seed. It signs the upstream nonce and is not a CONNECT field.
     seed: NatsSeed,
-    /// Decoy seed. A server byte stream that carries the real seed is rewritten to this.
-    decoy_seed: SecretString,
   },
   /// Username `creds` and `seed:jwt`. CONNECT `jwt` swaps the user JWT.
   /// A present CONNECT `nkey` swaps the public key. nats.js
@@ -511,8 +519,6 @@ pub enum NatsAuth {
     public_key: NatsPair,
     /// Real seed. It signs the upstream nonce and is not a CONNECT field.
     seed: NatsSeed,
-    /// Decoy seed. A server byte stream that carries the real seed is rewritten to this.
-    decoy_seed: SecretString,
   },
 }
 
@@ -565,19 +571,6 @@ impl NatsAuth {
     match self {
       Self::Nkey { .. } => &[NatsField::Jwt],
       Self::UserPass { .. } | Self::Token(_) | Self::UserJwt { .. } => &[],
-    }
-  }
-
-  /// The signing seed and its decoy. Neither is a CONNECT field. Server
-  /// bytes that carry the real seed are rewritten to the decoy, and a
-  /// payload that carries it closes the leg.
-  #[must_use]
-  pub fn concealed(&self) -> Option<(&str, &str)> {
-    match self {
-      Self::Nkey { seed, decoy_seed, .. } | Self::UserJwt { seed, decoy_seed, .. } => {
-        Some((decoy_seed.expose_secret(), seed.raw.expose_secret()))
-      }
-      Self::UserPass { .. } | Self::Token(_) => None,
     }
   }
 
@@ -763,7 +756,7 @@ fn userinfo_parts(entry: &str) -> Result<(String, Option<String>), Error> {
 
 fn classify_userinfo(user: String, pass: String) -> Result<NatsPlain, Error> {
   if user == NatsPlain::NKEY_USER {
-    return match NatsSeed::from_seed(SecretString::from(pass.clone())) {
+    return match NatsSeed::from_seed(&SecretString::from(pass.clone())) {
       Ok(_) => Ok(NatsPlain::Nkey(pass)),
       Err(Error::Seed) => ordinary_userinfo(user, pass),
       Err(err) => Err(err),
@@ -795,7 +788,7 @@ fn nkey_material(text: &str) -> bool {
     return false;
   }
   matches!(
-    NatsSeed::from_seed(SecretString::from(text.to_string())),
+    NatsSeed::from_seed(&SecretString::from(text.to_string())),
     Ok(_) | Err(Error::UserSeed)
   )
 }
@@ -808,7 +801,7 @@ fn creds_parsed_seed(password: &str) -> Option<Error> {
   if seed.is_empty() {
     return None;
   }
-  match NatsSeed::from_seed(SecretString::from(seed.to_string())) {
+  match NatsSeed::from_seed(&SecretString::from(seed.to_string())) {
     Ok(_) => Some(Error::UserJwt),
     Err(Error::UserSeed) => Some(Error::UserSeed),
     Err(_) => None,
@@ -817,7 +810,7 @@ fn creds_parsed_seed(password: &str) -> Option<Error> {
 
 fn plain_creds(password: &str) -> Result<NatsPlain, Error> {
   let (seed, jwt) = split_creds(password)?;
-  let signer = NatsSeed::from_seed(SecretString::from(seed.clone()))?;
+  let signer = NatsSeed::from_seed(&SecretString::from(seed.clone()))?;
   check_user_jwt(&jwt, &signer.public)?;
   Ok(NatsPlain::Creds { seed, jwt })
 }
@@ -1112,7 +1105,7 @@ mod tests {
   use std::collections::BTreeMap;
   use std::path::PathBuf;
 
-  use arkham_config::{AppConfig, ConnectionRule, GuestTlsMode, HostTlsCfg, RootCert, resolve};
+  use arkham_config::{AppConfig, ConnectionRule, GuestTlsMode, HostTlsCfg, RootCert, SandboxDecoys, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use pretty_assertions::assert_eq;
   use secrecy::{ExposeSecret as _, SecretString};
@@ -1134,7 +1127,7 @@ mod tests {
 
   /// The one rule, claimed by config the way serve resolves it, then parsed here.
   fn route(cfg: &AppConfig) -> crate::Result<NatsRoute> {
-    let resolved = resolve(cfg, Nats.schemes()).unwrap();
+    let resolved = resolve(cfg, Nats.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap();
     let [rule] = resolved.connections.as_slice() else {
       panic!("one claimed rule, got {:?}", resolved.connections);
     };
@@ -1167,7 +1160,7 @@ mod tests {
       rule.real = Some(SecretString::from(real));
       cfg.rules.insert(label.into(), rule);
     }
-    let resolved = resolve(&cfg, Nats.schemes()).unwrap();
+    let resolved = resolve(&cfg, Nats.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap();
     let rules: Vec<&ConnectionRule> = resolved.connections.iter().collect();
     let routes = NatsRoute::parse_all(&rules).unwrap();
     let peers = |label: &str| -> Vec<String> {
@@ -1221,13 +1214,13 @@ mod tests {
       guest_key: None,
     };
     let mut trust = entry();
-    trust.root_cert = Some(PathBuf::from("/certs/ca.crt"));
+    trust.root_cert = Some(PathBuf::from("/certs/ca.crt").into());
     cfg.rules.get_mut("t").unwrap().tls = BTreeMap::from([("NATS_URL".to_string(), trust)]);
     let err = route(&cfg).unwrap_err().to_string();
     assert!(err.contains("nats states upstream trust"), "{err}");
     let mut identity = entry();
-    identity.client_cert = Some(PathBuf::from("/c.pem"));
-    identity.client_key = Some(PathBuf::from("/c.key"));
+    identity.client_cert = Some(PathBuf::from("/c.pem").into());
+    identity.client_key = Some(PathBuf::from("/c.key").into());
     cfg.rules.get_mut("t").unwrap().tls = BTreeMap::from([("NATS_URL".to_string(), identity)]);
     let err = route(&cfg).unwrap_err().to_string();
     assert!(err.contains("nats states the upstream identity"), "{err}");

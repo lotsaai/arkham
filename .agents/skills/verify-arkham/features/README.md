@@ -28,7 +28,7 @@ Each feature file: H1, one paragraph, then exactly `Sub-features`, `How to get t
 - [Mint a CA](./ca.md) — `arkham ca`.
 - [Preview rules](./rules.md) — `arkham rules`.
 - [Reference config](./config.md) — `arkham config`.
-- [Curate OAuth registry entries](./registry.md) — `arkham registry from-oidc` / `from-openapi`.
+- [Import OAuth issuers](./registry.md) — `arkham registry from-oidc` / `from-openapi`.
 - [HTTP credential swap](./credential-swap.md) — tutorial §1–5.
 - [Grant gate](./grant-gate.md) — tutorial §6.
 - [HTTPS swap with CA trust](./https-swap.md) — tutorial §7.

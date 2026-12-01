@@ -32,6 +32,8 @@ kubectl = "latest"
 microsandbox = "latest"
 mr-boxington = "latest"
 "npm:@informalsystems/quint" = "latest"
+# Quint's TLC backend runs on the JVM.
+java = "latest"
 
 [[tools.rust]]
 version = "stable"

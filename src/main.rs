@@ -7,21 +7,26 @@
 
 mod commands;
 mod daemon;
+mod escalation;
 #[cfg(target_os = "linux")]
 mod host;
 
-use std::io::{IsTerminal as _, stderr};
+use std::env::{current_dir, temp_dir};
+use std::fs::remove_dir_all;
+use std::io::{ErrorKind, IsTerminal as _, stderr};
 use std::path::{Path, PathBuf};
+use std::process;
 use std::sync::Arc;
 
 use arkham_amqp::Amqp;
-use arkham_config::{Cli, CliCommand, ProxyBackend};
+use arkham_config::{Cli, CliCommand, ProxyBackend, SandboxStore};
 use arkham_fnox::FnoxSource;
 use arkham_ldap::Ldap;
 use arkham_nats::Nats;
 use arkham_postgres::Postgres;
 use arkham_proxy::ProxyState;
 use arkham_redis::Redis;
+use arkham_session::{Registration, prepare_process};
 use arkham_smtp::Smtp;
 use arkham_ssh::Ssh;
 use arkham_transport::Protocol;
@@ -30,6 +35,7 @@ use clap::{Parser, Subcommand};
 use arkham_agent::AgentArgs;
 use commands::{CaArgs, ConfigArgs, FakeArgs, RegistryArgs, RulesArgs, SchemesArgs, ServeArgs};
 use daemon::DaemonArgs;
+use escalation::{ApproveArgs, RequestArgs};
 
 #[derive(Parser, Debug)]
 #[command(name = "arkham", about = "grant-scoped MITM proxy", version)]
@@ -46,7 +52,7 @@ struct ArkhamCli {
 enum Command {
   /// Serve the proxy: the explicit listener, plus transparent capture when
   /// `--proxy-backend` selects one.
-  Serve(ServeArgs),
+  Serve(Box<ServeArgs>),
   /// Print the deterministic fake for an env var name.
   Fake(FakeArgs),
   /// Print each supported URL scheme, one per line.
@@ -73,6 +79,11 @@ enum Command {
   Agent(AgentArgs),
   /// Run the host daemon: one proxy, the project registry, and the control socket.
   Daemon(DaemonArgs),
+  /// Inside a sandbox: ask the operator for a change only they can make,
+  /// such as where a granted hostname resolves.
+  Request(RequestArgs),
+  /// List the requests agents made, or approve or reject one.
+  Approve(ApproveArgs),
 }
 
 #[global_allocator]
@@ -147,7 +158,7 @@ async fn runtime_main() -> eyre::Result<()> {
     .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
     .init();
   let ArkhamCli { globals: cli, command } = ArkhamCli::parse();
-  let command = command.unwrap_or(Command::Serve(ServeArgs::default()));
+  let command = command.unwrap_or_else(|| Command::Serve(Box::default()));
   let arkham_version = env!("CARGO_PKG_VERSION");
   match command {
     Command::Serve(args) => args.run(&cli, arkham_version).await?,
@@ -159,6 +170,8 @@ async fn runtime_main() -> eyre::Result<()> {
     Command::Registry(args) => args.run(&cli, arkham_version).await?,
     Command::Agent(args) => args.run(&cli, arkham_version).await?,
     Command::Daemon(args) => args.run(&cli, arkham_version).await?,
+    Command::Request(args) => args.run(&cli, arkham_version).await?,
+    Command::Approve(args) => args.run(&cli, arkham_version).await?,
   }
   Ok(())
 }
@@ -185,22 +198,34 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
   if args.proxy_backend == ProxyBackend::Ebpf && args.ebpf_cgroup.is_none() {
     eyre::bail!("--ebpf-cgroup is required for --proxy-backend ebpf");
   }
-  let (mut config, workspace) = arkham_config::load(cli, Some(&args.proxy))?;
-  let registry = generation_registry()?;
-  // fnox always opens: it is the value source and the rule catalog —
-  // derivation needs the declared names even with no config rule — and
-  // `open()` is `None` when no fnox configuration exists. Every credential
-  // resolves from fnox, age-encrypted secrets included, never from the
+  let (config, workspace) = arkham_config::load(cli, Some(&args.proxy))?;
+  let root = match &workspace {
+    Some(ws) => ws.root().to_path_buf(),
+    None => current_dir()?,
+  };
+  // fnox is the value source and the rule catalog; every credential
+  // resolves from it, age-encrypted secrets included, never from the
   // environment that started this process.
-  let fnox = FnoxSource::open()?;
-  if let Some(source) = &fnox {
-    for name in arkham_fnox::export_provider_env(source).await {
+  if let Some(source) = FnoxSource::open_from(&root)? {
+    for name in arkham_fnox::export_provider_env(&source).await {
       tracing::debug!(name, "provider credential taken from fnox");
     }
   }
-  let claimed = claimed_schemes();
-  arkham_fnox::resolve(&mut config, &registry, fnox, &claimed).await?;
-  let resolved = arkham_config::resolve(&config, &claimed)?;
+  // Serve prepares its own sandbox the way the daemon prepares one, with
+  // the CA it signs with, so the decoys clients hold stay the same across
+  // restarts.
+  let ca = arkham_pki::load_or_generate(&ca_path(&config.proxy)?)?;
+  let project = SandboxStore::open(&config.proxy)?.process_project()?;
+  // Decoy twins only matter inside a sandbox; serve holds its grants in
+  // memory and drops the twins once preparation wrote them.
+  let scratch = temp_dir().join(format!("arkham-serve-{}", process::id()));
+  let prepared = Box::pin(prepare_process(&root, config, &scratch, &project, &ca, &claimed_schemes())).await;
+  if let Err(err) = remove_dir_all(&scratch)
+    && err.kind() != ErrorKind::NotFound
+  {
+    return Err(err.into());
+  }
+  let Registration { resolved, leases } = prepared?;
   if let Some(ws) = &workspace {
     tracing::info!(
       root = %ws.root().display(),
@@ -211,11 +236,10 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
   } else {
     tracing::debug!("no workspace root, global config only");
   }
-  let ca = arkham_pki::load_or_generate(&ca_path(&resolved.proxy)?)?;
   let listen_addr = resolved.proxy.listen;
   let (handoff_path, handoff_uid) = resolve_handoff_endpoint(&resolved.proxy)?;
   let grant_count = resolved.grants.len() + resolved.connections.len();
-  let state = Arc::new(ProxyState::new(resolved, &ca, PROTOCOLS)?);
+  let state = Arc::new(ProxyState::new(resolved, &ca, PROTOCOLS)?.with_leases(leases).await?);
   // Bind before capture side effects.
   let listener = arkham_proxy::bind_explicit(listen_addr).await?;
   let listen_addr = listener.local_addr()?;
@@ -258,6 +282,7 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
           .await
           .map_err(eyre::Report::from)
       },
+      async { tokio::signal::ctrl_c().await.map_err(Into::into) },
     )
     .await;
   }
@@ -305,10 +330,11 @@ async fn serve_explicit_and_handoff(
 /// lives here, at process level, never inside the capture task: aborting the
 /// task is what runs its teardown, and every backend has host state to unwind.
 #[cfg(target_os = "linux")]
-async fn with_capture<F, S>(service: S, name: &'static str, capture: F) -> eyre::Result<()>
+async fn with_capture<F, S, Q>(service: S, name: &'static str, capture: F, shutdown: Q) -> eyre::Result<()>
 where
   F: Future<Output = eyre::Result<()>> + Send + 'static,
   S: Future<Output = eyre::Result<()>>,
+  Q: Future<Output = eyre::Result<()>>,
 {
   let mut handle = tokio::spawn(capture);
   tokio::select! {
@@ -321,9 +347,9 @@ where
       handle.abort();
       result
     },
-    _ = tokio::signal::ctrl_c() => {
+    result = shutdown => {
       handle.abort();
-      Ok(())
+      result
     }
   }
 }
@@ -366,7 +392,13 @@ mod serve_handoff_tests {
   fn write_serve_config(work: &Path, listen: &str) -> PathBuf {
     let path = work.join("arkham.toml");
     let ca = work.join("ca.pem");
-    std::fs::write(&path, format!("[proxy]\nlisten = \"{listen}\"\nca_file = \"{}\"\n", ca.display())).unwrap();
+    let state = work.join("state");
+    let (ca, state) = (ca.display(), state.display());
+    std::fs::write(
+      &path,
+      format!("[proxy]\nlisten = \"{listen}\"\nca_file = \"{ca}\"\nstate_dir = \"{state}\"\n"),
+    )
+    .unwrap();
     path
   }
 
@@ -377,6 +409,7 @@ mod serve_handoff_tests {
     unsafe {
       std::env::remove_var("ARKHAM_LISTEN");
       std::env::remove_var("ARKHAM_CA_FILE");
+      std::env::remove_var("ARKHAM_STATE_DIR");
       std::env::set_var("ARKHAM_HANDOFF_SOCKET", handoff);
       std::env::remove_var("ARKHAM_HANDOFF_UID");
     }

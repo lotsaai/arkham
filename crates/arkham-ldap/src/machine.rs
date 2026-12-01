@@ -1,15 +1,12 @@
 //! LDAP wire format: simple-bind password rewrite over a streamed BER cursor.
 //!
-//! Bytes go through [`Raw`] (downstream) or the engine's needle hold-back
-//! (upstream). A message is not accumulated. The cursor peeks a bind only
-//! until the simple password, and an extended operation only until the
-//! `StartTLS` OID or the result code and diagnostic. Everything after that
-//! is forwarded as it arrives, including a body whose header announced a
-//! huge length. A message id outside the RFC 4511 range closes the
-//! downstream leg and is forwarded upstream; its body is not peeked. The
-//! upstream needle suffix is released when the message ends, because that
-//! frame cannot grow. A diagnostic
-//! that still carries the real password closes the leg.
+//! Bytes go through [`Raw`] with no pairs. A message is not accumulated. The
+//! cursor peeks a bind only until the simple password, an extended request
+//! only until the `StartTLS` OID, and a bind or extended response only until
+//! the result code. Everything after that is forwarded as it arrives,
+//! including a body whose header announced a huge length. A message id
+//! outside the RFC 4511 range closes the downstream leg and is forwarded
+//! upstream; its body is not peeked.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -24,10 +21,7 @@ use rasn_ldap::{
 };
 use secrecy::ExposeSecret as _;
 
-use arkham_transport::{
-  CredentialPair, Direction, Hit, LocalUpgrade, Location, NeedleFound, PeerFact, Raw, Rewritten, UpgradeNote, Wire, find_new_match,
-  replace_bytes, scan_close_hold,
-};
+use arkham_transport::{Direction, Hit, LocalUpgrade, Location, PeerFact, Raw, Rewritten, UpgradeNote, Wire};
 
 use crate::config::LdapScope;
 
@@ -57,8 +51,8 @@ pub(crate) struct LdapWire {
   down: Option<Down>,
   up: Option<Up>,
   phase: Phase,
-  /// Equal-length streamer. LDAP passwords differ in length, so this holds
-  /// no pairs; it is the same forward path the other transports use.
+  /// Pass-through streamer with no pairs, the same forward path the other
+  /// transports use. Response bytes reach the guest unchanged.
   forward: Raw,
   /// Message id of a `StartTLS` request just framed.
   starttls: Option<u32>,
@@ -68,8 +62,6 @@ pub(crate) struct LdapWire {
   starttls_ok: Option<bool>,
   /// Result already parsed, waiting until that message is back at [`Phase::Head`].
   pending_starttls: Option<bool>,
-  /// Upstream needle hold-back. Same window [`Raw`] keeps, not a frame buffer.
-  held: Vec<u8>,
   /// A `StartTLS` request is recognized and not emitted. The upstream writer
   /// is already TLS, so the request must not be forwarded.
   hold_starttls: bool,
@@ -94,10 +86,8 @@ struct Down {
   msg_id: Option<u32>,
 }
 
-/// Upstream redaction state.
+/// Upstream `StartTLS` and outstanding-operation state.
 struct Up {
-  /// Needle is the real password; the replacement is the decoy.
-  pair: CredentialPair,
   /// Message id whose extended response is the `StartTLS` result.
   expect_id: Option<u32>,
   /// Final response whose message is not finished yet.
@@ -141,7 +131,7 @@ enum Kind {
   Bind,
   /// Extended request, looking for `StartTLS`.
   ExtReq,
-  /// Bind or extended response. Diagnostic redaction and the `StartTLS` result.
+  /// Bind or extended response: the `StartTLS` result and SASL progress.
   Result,
 }
 
@@ -209,25 +199,18 @@ enum ClassAct {
   Forward,
 }
 
-/// Spans in a peeked bind or extended response, through the diagnostic.
+/// Spans in a peeked bind or extended response, through the result code.
 struct ResultCut {
   id: u32,
   /// `true` when this is an extended response.
   extended: bool,
-  msgid: Range<usize>,
-  response_tag: u8,
   /// Absolute start of the response content.
   response_at: usize,
-  before_diag: Range<usize>,
-  diagnostic: Range<usize>,
-  /// Bytes after the diagnostic that are still inside the response TLV.
-  after_inside: usize,
 }
 
 impl LdapWire {
   /// Fresh leg for one rule. `swap` is downstream only: a simple bind is
-  /// rewritten when it is set. Upstream always redacts a diagnostic that
-  /// carries the real password.
+  /// rewritten when it is set.
   pub(crate) fn new(scope: &LdapScope, label: &str, dir: Direction, swap: bool) -> Self {
     let down = (dir == Direction::Downstream).then(|| Down {
       fake: scope.downstream.password.expose_secret().to_string(),
@@ -240,11 +223,6 @@ impl LdapWire {
       msg_id: None,
     });
     let up = (dir == Direction::Upstream).then(|| Up {
-      pair: CredentialPair {
-        needle: scope.upstream.password.expose_secret().as_bytes().to_vec(),
-        replacement: scope.downstream.password.expose_secret().as_bytes().to_vec(),
-        label: label.to_string(),
-      },
       expect_id: None,
       clear_id: None,
       open: Vec::new(),
@@ -259,7 +237,6 @@ impl LdapWire {
       prefix: Vec::new(),
       starttls_ok: None,
       pending_starttls: None,
-      held: Vec::new(),
       hold_starttls: false,
       local_starttls: false,
       handoff: None,
@@ -413,7 +390,7 @@ impl Wire for LdapWire {
 
   fn release_handoff(&mut self, id: Option<u64>) -> Option<u64> {
     self.handoff = id.or(self.handoff.take());
-    let ready = self.held.is_empty() && matches!(&self.phase, Phase::Head(buf) if buf.is_empty());
+    let ready = matches!(&self.phase, Phase::Head(buf) if buf.is_empty());
     ready.then(|| self.handoff.take()).flatten()
   }
 
@@ -442,20 +419,14 @@ impl Wire for LdapWire {
 }
 
 impl LdapWire {
-  /// Empty input is end of stream. A partial message closes. A held needle
-  /// suffix is flushed; it is shorter than the secret, so it is not the secret.
+  /// Empty input is end of stream. A partial message closes.
   fn finish(&mut self) -> (Rewritten<'static>, Vec<Hit>) {
     let idle = matches!(&self.phase, Phase::Head(buf) if buf.is_empty());
     if !idle {
       self.closed = true;
       return (Rewritten::Close, Vec::new());
     }
-    let flushed = std::mem::take(&mut self.held);
-    if flushed.is_empty() {
-      (Rewritten::Hold, Vec::new())
-    } else {
-      (Rewritten::Emit(Cow::Owned(flushed)), Vec::new())
-    }
+    (Rewritten::Hold, Vec::new())
   }
 
   /// Advance one cursor step. Consumes from `input`, or leaves it alone when
@@ -667,7 +638,7 @@ impl LdapWire {
           *input = &[];
           self.starttls = Some(id);
           self.local_starttls = self.hold_starttls;
-          self.phase = self.finish_message(out);
+          self.phase = self.finish_message();
         } else {
           self.phase = Phase::Tail { left: peek.left, id };
         }
@@ -676,7 +647,7 @@ impl LdapWire {
     }
   }
 
-  /// Redact a diagnostic that carries the real password, and record `StartTLS`.
+  /// Record the `StartTLS` result and SASL progress, then forward unchanged.
   async fn result(&mut self, peek: &mut Peek, out: &mut Vec<u8>, hits: &mut Vec<Hit>) -> Result<Step, ()> {
     if self.up.is_none() {
       return Err(());
@@ -702,24 +673,7 @@ impl LdapWire {
         {
           up.clear_id = up.clear_id.filter(|open| *open != cut.id);
         }
-        let diagnostic = peek.buf.get(cut.diagnostic.clone()).ok_or(())?;
-        let secret = self.up.as_ref().map(|up| up.pair.needle.clone()).ok_or(())?;
-        if !contains_bytes(diagnostic, &secret) {
-          if contains_bytes(&peek.buf, &secret) {
-            return Err(());
-          }
-          self.phase = self.release(std::mem::take(&mut peek.buf), peek.left, out, hits).await?;
-          return Ok(Step::Done);
-        }
-        let fake = self.up.as_ref().map(|up| up.pair.replacement.clone()).ok_or(())?;
-        let label = self.up.as_ref().map(|up| up.pair.label.clone()).ok_or(())?;
-        let rewritten = rewrite_diagnostic(&peek.buf, &cut, &secret, &fake, peek.left)?;
-        hits.push(Hit {
-          label,
-          location: Location::Body,
-        });
-        self.pass(&rewritten, out, hits).await?;
-        self.phase = self.forward_rest(peek.left, &mut &[][..], out, hits).await?;
+        self.phase = self.release(std::mem::take(&mut peek.buf), peek.left, out, hits).await?;
         Ok(Step::Done)
       }
     }
@@ -741,15 +695,14 @@ impl LdapWire {
     *input = input.get(n..).unwrap_or_default();
     left = left.saturating_sub(n);
     if left == 0 {
-      Ok(self.finish_message(out))
+      Ok(self.finish_message())
     } else {
       Ok(Phase::Forward(left))
     }
   }
 
-  /// The current message is complete. Publish a pending `StartTLS` result and
-  /// release the needle suffix: LDAP framing says this frame cannot grow.
-  fn finish_message(&mut self, out: &mut Vec<u8>) -> Phase {
+  /// The current message is complete. Publish a pending `StartTLS` result.
+  fn finish_message(&mut self) -> Phase {
     if let Some(ok) = self.pending_starttls.take() {
       self.starttls_ok = Some(ok);
     }
@@ -758,7 +711,6 @@ impl LdapWire {
     {
       up.open.retain(|(open, _)| *open != id);
     }
-    out.extend(std::mem::take(&mut self.held));
     Phase::Head(Vec::new())
   }
 
@@ -779,22 +731,17 @@ impl LdapWire {
       *input = &[];
       self.starttls = Some(id);
       self.local_starttls = self.hold_starttls;
-      self.phase = self.finish_message(out);
+      self.phase = self.finish_message();
     } else {
       self.phase = Phase::Tail { left, id };
     }
     Ok(())
   }
 
-  /// Downstream copies through [`Raw`]. Upstream scans with the needle
-  /// hold-back and closes when the real password appears outside a diagnostic
-  /// we have already rewritten.
+  /// Copy through the pass-through [`Raw`].
   async fn pass(&mut self, data: &[u8], out: &mut Vec<u8>, hits: &mut Vec<Hit>) -> Result<(), ()> {
     if data.is_empty() {
       return Ok(());
-    }
-    if self.up.is_some() {
-      return self.scan_up(data, out);
     }
     let (rewritten, found) = self.forward.feed(data).await;
     hits.extend(found);
@@ -806,20 +753,6 @@ impl LdapWire {
       Rewritten::Hold => Ok(()),
       Rewritten::Close => Err(()),
     }
-  }
-
-  /// Emit every byte that cannot still grow into the real password.
-  /// A completed match closes the leg instead of forwarding the secret.
-  fn scan_up(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
-    let Some(up) = self.up.as_ref() else {
-      out.extend_from_slice(data);
-      return Ok(());
-    };
-    if up.pair.needle.is_empty() {
-      out.extend_from_slice(data);
-      return Ok(());
-    }
-    scan_close_hold(&mut self.held, data, out, std::slice::from_ref(&up.pair)).map_err(|NeedleFound| ())
   }
 }
 
@@ -1026,7 +959,8 @@ fn try_result(buf: &[u8], header: usize) -> Result<ResultParse, ()> {
   if resp.tag != BIND_RESPONSE_TAG && resp.tag != EXTENDED_RESPONSE_TAG {
     return Ok(ResultParse::Skip);
   }
-  let mut cur = resp_at.checked_add(resp.header).ok_or(())?;
+  let response_at = resp_at.checked_add(resp.header).ok_or(())?;
+  let mut cur = response_at;
   let code = match take_tl(buf, cur)? {
     TlWait::Need(need) => return Ok(ResultParse::Need(need)),
     TlWait::Ready(tl) => tl,
@@ -1038,43 +972,11 @@ fn try_result(buf: &[u8], header: usize) -> Result<ResultParse, ()> {
   if buf.len() < cur {
     return Ok(ResultParse::Need(cur));
   }
-  let dn = match take_tl(buf, cur)? {
-    TlWait::Need(need) => return Ok(ResultParse::Need(need)),
-    TlWait::Ready(tl) => tl,
-  };
-  if dn.tag != 0x04 {
-    return Ok(ResultParse::Skip);
-  }
-  cur = cur.checked_add(dn.total().ok_or(())?).ok_or(())?;
-  if buf.len() < cur {
-    return Ok(ResultParse::Need(cur));
-  }
-  let diag_at = cur;
-  let diag = match take_tl(buf, diag_at)? {
-    TlWait::Need(need) => return Ok(ResultParse::Need(need)),
-    TlWait::Ready(tl) => tl,
-  };
-  if diag.tag != 0x04 {
-    return Ok(ResultParse::Skip);
-  }
-  let diag_end = diag_at.checked_add(diag.total().ok_or(())?).ok_or(())?;
-  if buf.len() < diag_end {
-    return Ok(ResultParse::Need(diag_end));
-  }
-  let response_at = resp_at.checked_add(resp.header).ok_or(())?;
-  let diag_content = diag_at.checked_add(diag.header).ok_or(())?..diag_end;
-  let consumed = diag_end.checked_sub(response_at).ok_or(())?;
-  let after_inside = resp.content_len.checked_sub(consumed).ok_or(())?;
   let id_bytes = buf.get(header.checked_add(id.header).ok_or(())?..resp_at).ok_or(())?;
   Ok(ResultParse::Ready(ResultCut {
     id: parse_uint(id_bytes)?,
     extended: resp.tag == EXTENDED_RESPONSE_TAG,
-    msgid: header..resp_at,
-    response_tag: resp.tag,
     response_at,
-    before_diag: response_at..diag_at,
-    diagnostic: diag_content,
-    after_inside,
   }))
 }
 
@@ -1114,42 +1016,6 @@ fn rewrite_bind(buf: &[u8], cut: &BindCut, down: &Down, controls: usize) -> Resu
   write_len(&mut out, seq_len)?;
   out.extend_from_slice(msgid);
   out.extend_from_slice(&bind_tlv);
-  Ok(out)
-}
-
-/// Replace the real password inside the diagnostic and retarget the lengths
-/// that enclose it. Bytes after the diagnostic are streamed unchanged.
-fn rewrite_diagnostic(buf: &[u8], cut: &ResultCut, real: &[u8], fake: &[u8], left: usize) -> Result<Vec<u8>, ()> {
-  let diagnostic = buf.get(cut.diagnostic.clone()).ok_or(())?;
-  let Some(replaced) = replace_bytes(diagnostic, real, fake) else {
-    return Err(());
-  };
-  if find_new_match(&replaced, real, 0) {
-    return Err(());
-  }
-  let mut response_content = Vec::new();
-  response_content.extend_from_slice(buf.get(cut.before_diag.clone()).ok_or(())?);
-  write_tlv(&mut response_content, 0x04, &replaced)?;
-  let response_len = response_content.len().checked_add(cut.after_inside).ok_or(())?;
-  let mut response_tlv = Vec::new();
-  response_tlv.push(cut.response_tag);
-  write_len(&mut response_tlv, response_len)?;
-  response_tlv.extend_from_slice(&response_content);
-  let msgid = buf.get(cut.msgid.clone()).ok_or(())?;
-  let controls = left.checked_sub(cut.after_inside).ok_or(())?;
-  let seq_len = msgid
-    .len()
-    .checked_add(response_tlv.len())
-    .ok_or(())?
-    .checked_add(cut.after_inside)
-    .ok_or(())?
-    .checked_add(controls)
-    .ok_or(())?;
-  let mut out = Vec::new();
-  out.push(0x30);
-  write_len(&mut out, seq_len)?;
-  out.extend_from_slice(msgid);
-  out.extend_from_slice(&response_tlv);
   Ok(out)
 }
 
@@ -1342,19 +1208,15 @@ fn parse_uint(bytes: &[u8]) -> Result<u32, ()> {
   Ok(value)
 }
 
-/// `true` when `needle` occurs in `hay`. An empty needle never matches.
-fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
-  if needle.is_empty() || hay.len() < needle.len() {
-    return false;
-  }
-  hay.windows(needle.len()).any(|window| window == needle)
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
   use rasn::types::AsnType as _;
   use rasn_ldap::{AuthenticationChoice, Filter, SearchRequestDerefAliases, SearchRequestScope, UnbindRequest};
+
+  fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|window| window == needle)
+  }
 
   fn peek_len(ldap: &LdapWire) -> usize {
     match &ldap.phase {
@@ -1407,20 +1269,6 @@ mod tests {
         request_name: OctetString::from_static(STARTTLS_OID),
         request_value: None,
       }),
-    );
-    rasn::ber::encode(&message).unwrap()
-  }
-
-  fn bind_response(id: u32, diagnostic: &str) -> Vec<u8> {
-    let message = LdapMessage::new(
-      id,
-      ProtocolOp::BindResponse(rasn_ldap::BindResponse::new(
-        ResultCode::InvalidCredentials,
-        LdapString::from(""),
-        LdapString::from(diagnostic),
-        None,
-        None,
-      )),
     );
     rasn::ber::encode(&message).unwrap()
   }
@@ -1674,20 +1522,6 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn diagnostic_real_password_is_redacted() {
-    let frame = bind_response(1, &format!("rejected {REAL_PW}"));
-    let mut machine = up();
-    let out = emit(&mut machine, &frame).await;
-    assert!(!contains_bytes(&out, REAL_PW.as_bytes()));
-    assert!(contains_bytes(&out, FAKE_PW.as_bytes()));
-    let message: LdapMessage = rasn::ber::decode(&out).unwrap();
-    let ProtocolOp::BindResponse(response) = message.protocol_op else {
-      panic!("bind response");
-    };
-    assert_eq!(response.diagnostic_message.0, format!("rejected {FAKE_PW}"));
-  }
-
-  #[tokio::test]
   async fn held_starttls_is_not_emitted() {
     let frame = starttls_frame(3);
     let mut machine = down();
@@ -1761,21 +1595,6 @@ mod tests {
     }
     assert_eq!(out, frame);
     assert_eq!(machine.take_starttls_result(), Some(true));
-  }
-
-  #[tokio::test]
-  async fn complete_response_flushes_a_held_password_prefix() {
-    // The real password starts with `a`. A finished diagnostic ending in that
-    // byte must not stay in the needle window while the server is still open.
-    let frame = bind_response(1, "invalid data");
-    assert_eq!(frame.last().copied(), Some(b'a'));
-    let mut machine = up();
-    let mut out = collect(&mut machine, &frame[..frame.len() - 1]).await;
-    out.extend(collect(&mut machine, &frame[frame.len() - 1..]).await);
-    assert_eq!(out, frame);
-    let next = [0x30, 0x06, 0x02, 0x01, 0x02, 0x42, 0x01, 0x00];
-    let out = emit(&mut machine, &next).await;
-    assert_eq!(out, next);
   }
 
   #[tokio::test]

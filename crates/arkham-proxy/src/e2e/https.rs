@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::fixture::*;
 
 use bytes::Bytes;
@@ -172,13 +174,11 @@ async fn tls_through_splice_leaves_fake_untouched() {
 }
 
 #[tokio::test]
-async fn https_scope_without_alpn_relays_raw() {
-  // No ALPN agreed, so nothing proves the plaintext is HTTP and the pump
-  // frames it raw: bytes swap in place, with no head parsed and none waited
-  // for. That last part is what lets a non-HTTP protocol on an https scope
-  // flow immediately instead of stalling on a head that never comes.
-  const FAKE: &str = "$$CREDENTIAL_DODSZYJGK2D0:L$$";
-  const VALUE: &str = "$$CREDENTIAL_C1YI2U4SC3JE:L$$";
+async fn https_scope_without_alpn_is_http() {
+  // No ALPN agreed: an `https://` grant is still HTTP/1.1, so the bearer
+  // swaps even though the decoy and the real value differ in length.
+  const FAKE: &str = "fake-short-token";
+  const VALUE: &str = "real-value-that-is-much-longer-0123456789";
   let fx = mitm_fixture_no_alpn(|port| localhost_grant(port, FAKE, VALUE)).await;
   let MitmFixture {
     proxy_addr,
@@ -191,16 +191,20 @@ async fn https_scope_without_alpn_relays_raw() {
   let stub_task = tokio::spawn(async move {
     let (conn, _) = stub.accept().await.unwrap();
     let mut tls = stub_acceptor.accept(conn).await.unwrap();
-    let mut auth = vec![0u8; 5 + VALUE.len() + 1];
-    tls.read_exact(&mut auth).await.unwrap();
-    assert_eq!(auth, format!("AUTH {VALUE}\n").into_bytes(), "upstream sees the real value");
-    tls.write_all(format!("TOKEN {VALUE}\n").as_bytes()).await.unwrap();
+    let head = read_head_from(&mut tls).await;
+    let head_str = String::from_utf8(head).unwrap();
+    assert!(head_str.contains(&format!("Authorization: Bearer {VALUE}\r\n")), "{head_str}");
+    tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi").await.unwrap();
+    tls.shutdown().await.unwrap();
   });
   let mut tls = mitm_client_tls(proxy_addr, stub_port, &connector).await;
-  tls.write_all(format!("AUTH {FAKE}\n").as_bytes()).await.unwrap();
-  let mut token = vec![0u8; 6 + VALUE.len() + 1];
-  tls.read_exact(&mut token).await.unwrap();
-  assert_eq!(token, format!("TOKEN {FAKE}\n").into_bytes(), "guest sees the fake back");
+  tls
+    .write_all(format!("GET /x HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {FAKE}\r\n\r\n").as_bytes())
+    .await
+    .unwrap();
+  let response = read_head_from(&mut tls).await;
+  assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"), "{}", response.escape_ascii());
+  assert_eq!(read_body(&mut tls, &response, 2).await, b"hi");
   stub_task.await.unwrap();
   proxy.abort();
 }
@@ -232,10 +236,12 @@ async fn https_entry_presents_its_client_identity_upstream() {
   let (server_chain, server_key) = arkham_pki::generate_domain_pair(&ca, "localhost").unwrap();
   let mut client_roots = rustls::RootCertStore::empty();
   client_roots.add(ca.cert_der().clone()).unwrap();
-  let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
+  let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), arkham_pki::crypto_provider())
     .build()
     .unwrap();
-  let server_config = rustls::ServerConfig::builder()
+  let server_config = rustls::ServerConfig::builder_with_provider(arkham_pki::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
     .with_client_cert_verifier(verifier)
     .with_single_cert(server_chain, server_key)
     .unwrap();
@@ -261,9 +267,9 @@ async fn https_entry_presents_its_client_identity_upstream() {
       scheme: Scheme::Https,
       host: "localhost".parse().unwrap(),
       port: stub_port,
-      client_cert: Some(cert_path.clone()),
-      client_key: Some(key_path.clone()),
-      root_cert: Some(bundle),
+      client_cert: Some(cert_path.clone().into()),
+      client_key: Some(key_path.clone().into()),
+      root_cert: Some(bundle.into()),
       guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
@@ -310,7 +316,9 @@ async fn https_entry_root_cert_trusts_private_upstream_ca() {
   let upstream_ca = CertAuthority::generate().unwrap();
 
   let (server_chain, server_key) = arkham_pki::generate_domain_pair(&upstream_ca, "localhost").unwrap();
-  let server_config = rustls::ServerConfig::builder()
+  let server_config = rustls::ServerConfig::builder_with_provider(arkham_pki::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
     .with_no_client_auth()
     .with_single_cert(server_chain, server_key)
     .unwrap();
@@ -342,7 +350,7 @@ async fn https_entry_root_cert_trusts_private_upstream_ca() {
       port: stub_port,
       client_cert: None,
       client_key: None,
-      root_cert: Some(bundle),
+      root_cert: Some(bundle.into()),
       guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
@@ -389,7 +397,9 @@ async fn https_global_root_certs_trust_private_upstream_ca() {
   let upstream_ca = CertAuthority::generate().unwrap();
 
   let (server_chain, server_key) = arkham_pki::generate_domain_pair(&upstream_ca, "localhost").unwrap();
-  let server_config = rustls::ServerConfig::builder()
+  let server_config = rustls::ServerConfig::builder_with_provider(arkham_pki::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
     .with_no_client_auth()
     .with_single_cert(server_chain, server_key)
     .unwrap();
@@ -435,10 +445,12 @@ async fn https_global_root_certs_trust_private_upstream_ca() {
           handoff_socket: None,
           handoff_uid: None,
           ca_file: None,
+          state_dir: Some(dir.path().to_path_buf()),
           root_certs: vec![bundle],
           ssh_host_key: None,
           ssh_known_hosts: None,
           handshake_timeout_secs: 10,
+          resolve: BTreeMap::new(),
         },
         grants,
         connections: Vec::new(),
@@ -489,7 +501,9 @@ async fn https_without_root_cert_fails_closed_on_private_upstream_ca() {
 
   let (server_chain, server_key) = arkham_pki::generate_domain_pair(&upstream_ca, "localhost").unwrap();
   let server_config = Arc::new(
-    rustls::ServerConfig::builder()
+    rustls::ServerConfig::builder_with_provider(arkham_pki::crypto_provider())
+      .with_safe_default_protocol_versions()
+      .expect("tls versions")
       .with_no_client_auth()
       .with_single_cert(server_chain, server_key)
       .unwrap(),
@@ -613,7 +627,9 @@ async fn https_guest_mtls_admits_only_ca_signed_guests() {
 
   let (server_chain, server_key) = arkham_pki::generate_domain_pair(&ca, "localhost").unwrap();
   let server_config = Arc::new(
-    rustls::ServerConfig::builder()
+    rustls::ServerConfig::builder_with_provider(arkham_pki::crypto_provider())
+      .with_safe_default_protocol_versions()
+      .expect("tls versions")
       .with_no_client_auth()
       .with_single_cert(server_chain, server_key)
       .unwrap(),
@@ -664,7 +680,7 @@ async fn https_guest_mtls_admits_only_ca_signed_guests() {
       port: stub_port,
       client_cert: None,
       client_key: None,
-      root_cert: Some(bundle),
+      root_cert: Some(bundle.into()),
       guest_tls: arkham_config::GuestTlsMode::Mtls,
     }],
     pattern: None,
@@ -677,7 +693,9 @@ async fn https_guest_mtls_admits_only_ca_signed_guests() {
   let (chain, key) = arkham_pki::generate_client_pair(&ca, "guest").unwrap();
   let mut roots = rustls::RootCertStore::empty();
   roots.add(ca.cert_der().clone()).unwrap();
-  let mut config = rustls::ClientConfig::builder()
+  let mut config = rustls::ClientConfig::builder_with_provider(arkham_pki::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
     .with_root_certificates(roots)
     .with_client_auth_cert(chain, key)
     .unwrap();
@@ -698,7 +716,9 @@ async fn https_guest_mtls_admits_only_ca_signed_guests() {
   let (chain, key) = arkham_pki::generate_client_pair(&stranger, "guest").unwrap();
   let mut roots = rustls::RootCertStore::empty();
   roots.add(ca.cert_der().clone()).unwrap();
-  let mut config = rustls::ClientConfig::builder()
+  let mut config = rustls::ClientConfig::builder_with_provider(arkham_pki::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
     .with_root_certificates(roots)
     .with_client_auth_cert(chain, key)
     .unwrap();
@@ -806,13 +826,13 @@ async fn transparent_tls_mitm_substitutes_by_sni_identity() {
       port: stub_port,
       client_cert: None,
       client_key: None,
-      root_cert: Some(bundle),
+      root_cert: Some(bundle.into()),
       guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,
     oauth2: None,
   }];
-  let state = test_state_with(grants, &ca);
+  let state = test_state_resolving(grants, &ca, SNI);
   let snapshot = state.snapshot();
   let stub_task = tokio::spawn(async move {
     let (conn, _) = stub.accept().await.unwrap();
@@ -899,7 +919,7 @@ async fn transparent_tls_mitm_uses_captured_ip_when_hello_has_no_sni() {
       port: stub_port,
       client_cert: None,
       client_key: None,
-      root_cert: Some(bundle),
+      root_cert: Some(bundle.into()),
       guest_tls: arkham_config::GuestTlsMode::Tls,
     }],
     pattern: None,

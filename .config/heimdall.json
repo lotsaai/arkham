@@ -1,11 +1,13 @@
 {
   "sandbox": {
+    "enabled": false,
     "gpgAgent": true,
     "filesystem": {
       "deny": [
         "fnox.*",
         "!~/.docker",
-        "!~/.config/arkham"
+        "!~/.config/arkham",
+        "!~/.quint"
       ],
       "writable": [
         "~/.cache/hk",
@@ -17,7 +19,8 @@
         "~/.local/state/mise",
         "~/.local/share/mise",
         "~/.local/state/hk",
-        "~/.config/arkham"
+        "~/.config/arkham",
+        "~/.quint"
       ]
     }
   },

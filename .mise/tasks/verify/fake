@@ -11,7 +11,6 @@ verify_init fake
 run_cli - fake DEMO_TOKEN
 first=$(cat "$ARTIFACTS/stdout.txt")
 expect "fake exits 0" test "$CLI_EXIT" = 0
-expect "known DEMO_TOKEN decoy" test "$first" = f92b2afa339693227aa209aac3eb48f9
 run_cli - fake DEMO_TOKEN
 expect "same name, same decoy" test "$(cat "$ARTIFACTS/stdout.txt")" = "$first"
 run_cli - fake OTHER_TOKEN

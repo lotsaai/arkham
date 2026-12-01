@@ -36,15 +36,38 @@ export certs
 
 api_pid=""
 arkham_pid=""
+# Stop a process this script started; SIGTERM's own status (143) is expected.
+stop_pid() {
+  local name=$1 pid=$2 code=0
+  kill "$pid" || { echo "stopping ${name} (pid ${pid}) failed (exit $?)" >&2; return 1; }
+  wait "$pid" || code=$?
+  if [ "$code" -ne 0 ] && [ "$code" -ne 143 ]; then
+    echo "${name} (pid ${pid}) exited with status ${code}" >&2
+    return 1
+  fi
+}
+
+# Every step runs; a failed step is reported and fails a run that had passed.
 cleanup() {
-  [ -n "$api_pid" ] && kill "$api_pid" 2>/dev/null || true
-  [ -n "$arkham_pid" ] && kill "$arkham_pid" 2>/dev/null || true
-  [ -z "$api_pid" ] || wait "$api_pid" 2>/dev/null || true
-  [ -z "$arkham_pid" ] || wait "$arkham_pid" 2>/dev/null || true
+  local status=$? failed=0 ns
+  if [ -n "$api_pid" ]; then
+    stop_pid "the API" "$api_pid" || failed=1
+  fi
+  if [ -n "$arkham_pid" ]; then
+    stop_pid arkham "$arkham_pid" || failed=1
+  fi
   rm -rf "$work"
-  ip netns del "$NS" 2>/dev/null || true
-  ip netns del "$API_NS" 2>/dev/null || true
-  rmdir "$EBPF_CGROUP" 2>/dev/null || true
+  for ns in "$NS" "$API_NS"; do
+    if [ -e "/run/netns/$ns" ]; then
+      ip netns del "$ns" || { echo "deleting netns ${ns} failed (exit $?)" >&2; failed=1; }
+    fi
+  done
+  if [ -d "$EBPF_CGROUP" ]; then
+    rmdir "$EBPF_CGROUP" || { echo "removing ${EBPF_CGROUP} failed (exit $?)" >&2; failed=1; }
+  fi
+  if [ "$status" -eq 0 ] && [ "$failed" -ne 0 ]; then
+    exit 1
+  fi
 }
 trap cleanup EXIT
 
@@ -149,9 +172,9 @@ body=$(client curl -sS --max-time 10 --cacert /certs/ca.crt \
 [ "$body" = "token:$FAKE" ] || fail "https scenario: got '$body', want 'token:$FAKE'"
 
 # Scenario 2: raw TCP line protocol under a tcp:// grant -> AUTH fake
-# becomes AUTH real upstream, OK real comes back as OK fake.
+# becomes AUTH real upstream, so the server answers OK.
 reply=$(client timeout 10 bash -c "exec 3<>/dev/tcp/$API_IP/9000; printf 'AUTH $FAKE\n' >&3; head -n1 <&3")
-[ "$reply" = "OK $FAKE" ] || fail "tcp scenario: got '$reply', want 'OK $FAKE'"
+[ "$reply" = "OK" ] || fail "tcp scenario: got '$reply', want 'OK'"
 
 api_log_auth_prefix_len=14
 real_auth="Bearer ${REAL}"

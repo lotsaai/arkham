@@ -149,11 +149,13 @@ memchr = "2"
 miette = { version = "7", features = ["fancy"] }
 mimalloc = "0.1"
 nkeys = "0.4.5"
+notify = "8"
 pem = "4"
 percent-encoding = "2.3"
 pgwire = { version = "0.42", default-features = false }
 pretty_assertions = "1"
 proptest = "1"
+quint-connect = "0.1.2"
 rama = { git = "https://github.com/plabayo/rama", branch = "main", default-features = false }
 rand = "0.10"
 rasn = { version = "0.29.0", default-features = false, features = ["std"] }
@@ -218,7 +220,9 @@ dirs = { workspace = true }
 eyre = { workspace = true }
 libc = { workspace = true }
 mimalloc = { workspace = true }
+notify = { workspace = true }
 rustix = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -241,13 +245,13 @@ ldap3 = { workspace = true }
 lettre = { workspace = true }
 nkeys = { workspace = true }
 pgwire = { workspace = true, features = ["server-api-aws-lc-rs"] }
+pretty_assertions = { workspace = true }
 rasn = { workspace = true }
 rasn-ldap = { workspace = true }
 redis = { workspace = true }
 rustls = { workspace = true }
 secrecy = { workspace = true }
 serde_json = { workspace = true }
-tempfile = { workspace = true }
 test-context = { workspace = true }
 tokio-postgres = { workspace = true }
 tokio-rustls = { workspace = true }

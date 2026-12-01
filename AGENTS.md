@@ -11,14 +11,14 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 ### Terminology
 
 - **Face**: the `arkham` binary (`src/main.rs`, `src/commands/`, `src/fwd/`): owns clap parsing, config-load dispatch, the fail-closed `with_capture` select, and the global allocator. It calls into the libraries; no library calls back into it.
-- **Config core**: `arkham-config`: owns `Cli`, `ServeArgs`, and the `CliCommand` dispatch trait, the confique overlay, rule schema, `fake_for`, grant matching (`HostPat`, `EndpointScope`'s `FromStr`, `uri_match`, `Grant::matches`), the host registry, and plugin resolution records.
+- **Config core**: `arkham-config`: owns `Cli`, `ServeArgs`, and the `CliCommand` dispatch trait, the confique overlay, rule schema, the per-sandbox `Decoys` table and `random_decoy`, the `SandboxStore` (the only state kept across restarts) and in-memory `Material`, grant matching (`HostPat`, `EndpointScope`'s `FromStr`, `uri_match`, `Grant::matches`), the host registry, and plugin resolution records.
 - **Secrets source**: `arkham-fnox`: owns fnox discovery layers, value resolution, and provider-credential export.
 - **PKI**: `arkham-pki`: owns the signing CA, leaf and client-pair generation, and the SSH key helpers (host key load-or-generate, decoy keys, `known_hosts` pinning).
 - **Proxy core**: `arkham-proxy`: owns `ProxyState`, `serve`, `serve_connect_stream` / `serve_transparent_stream`, connection sniffing with the identity read through `arkham-transport`'s ClientHello reader, the `Snapshot` of protocol-crate routes, and the substitution engines that have not moved to a protocol crate (`transports/http`, `transports/tcp`). It depends on `arkham-transport` and never on a protocol crate.
 - **Transport**: `arkham-transport`: the protocol-blind layer the proxy core and every protocol crate depend on. It owns the `Protocol` and `Route` traits and the `Conn` a route is handed, the shared TLS leg (`TlsHalves`, `TlsCache`, `open_flagged`, `Settled`), the upstream dial, `relay_guarded`, the substitution engine's needle primitives and raw machine, and the `MintBucket` issuance guard.
 - **Protocol crates**: `arkham-redis`, `arkham-postgres`, `arkham-smtp`, `arkham-ldap`, `arkham-amqp`, `arkham-nats`, `arkham-ssh`: one crate per protocol, owning its connection-string config, wire machine, transport, tool config adapter, errors, and tests. It implements `Protocol` and `Route` from `arkham-transport`; the face lists it in `PROTOCOLS`, and the scheme a rule's connection string states picks it (`arkham-ssh` serves the `ssh://` grants config resolved). It never depends on `arkham-proxy`.
 - **Plugin host**: `arkham-plugin`: owns wasmtime component-model hosting of rewrite guests around the in-core value swap.
-- **Confinement**: `arkham-sandbox` owns cgroup authority, Bubblewrap launch, and Landlock enforcement. `arkham-agent` owns the wrapper lifecycle, `arkham-session-protocol` owns registration framing, and `arkham-session` prepares the daemon's session material.
+- **Confinement**: `arkham-sandbox` owns cgroup authority, Bubblewrap launch, and Landlock enforcement. `arkham-agent` owns the wrapper lifecycle, `arkham-session-protocol` owns registration framing, and `arkham-session` prepares the session material of the daemon's sandboxes and of `serve`'s own.
 - **Capture backend**: `arkham-ebpf` (userspace half) owns packet capture and hands accepted streams to the proxy core.
 - **BPF programs**: `arkham-ebpf-programs`: owns the no_std kernel-side eBPF programs and the shared map ABI.
 
@@ -26,9 +26,9 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 |---|---|---|
 | `arkham` (binary) | Face: CLI dispatch, `with_capture`, allocator | `arkham-agent`, `arkham-amqp`, `arkham-config`, `arkham-fnox`, `arkham-launch-plan`, `arkham-ldap`, `arkham-nats`, `arkham-pki`, `arkham-postgres`, `arkham-proxy`, `arkham-redis`, `arkham-sandbox`, `arkham-session`, `arkham-session-protocol`, `arkham-smtp`, `arkham-ssh`, `arkham-transport`, `arkham-workspace`, `arkham-ebpf` |
 | `arkham-agent` | Wrapper registration and lifecycle | `arkham-config`, `arkham-paths`, `arkham-session-protocol`, `arkham-sandbox` |
-| `arkham-amqp` | AMQP protocol: connection-string config, 0-9-1 and 1.0 SASL credential swap, transport | `arkham-config`, `arkham-transport`; external `amq-protocol`, `fe2o3-amqp-types`, `memchr`, `percent-encoding`, `secrecy`, `serde_amqp`, `thiserror`, `tokio`, `tracing`, `url`; dev `arkham-test-support` |
-| `arkham-config` | Config overlay, grants, registry, CLI types | No workspace crates; external `base62`, `clap`, `code-workspace`, `confique`, `dirs`, `hex`, `secrecy`, `serde`, `serde_json`, `sha2`, `strum`, `toml`, `tracing`, `url`, `validator`, `thiserror` |
-| `arkham-fnox` | fnox discovery and value resolution | `arkham-config`; external `fnox-core`, `miette`, `secrecy`, `serde`, `tokio`, `toml`, `tracing`, `thiserror` |
+| `arkham-amqp` | AMQP protocol: connection-string config, 0-9-1 and 1.0 SASL credential swap, transport | `arkham-config`, `arkham-transport`; external `amq-protocol`, `fe2o3-amqp-types`, `percent-encoding`, `secrecy`, `serde_amqp`, `thiserror`, `tokio`, `url`; dev `arkham-test-support` |
+| `arkham-config` | Config overlay, grants, registry, decoy table, sandbox store, escalation requests, held material, CLI types | No workspace crates; external `base62`, `clap`, `code-workspace`, `confique`, `dirs`, `hex`, `libc`, `rand`, `secrecy`, `serde`, `serde_json`, `sha2`, `strum`, `toml`, `toml_edit`, `tracing`, `url`, `validator`, `thiserror` |
+| `arkham-fnox` | fnox discovery, value resolution, and declared leases | `arkham-config`; external `fnox-core`, `miette`, `secrecy`, `serde`, `serde_json`, `time`, `tokio`, `toml`, `tracing`, `url`, `thiserror` |
 | `arkham-git-config` | Git configuration discovery | No workspace crates; external `gix-config`, `gix-discover`, `gix-error`, `thiserror` |
 | `arkham-launch-plan` | Launch data shared by preparation and confinement | `arkham-config`; external `serde` |
 | `arkham-ldap` | LDAP protocol: connection-string config, simple-bind credential swap, StartTLS opening, transport | `arkham-config`, `arkham-transport`; external `percent-encoding`, `rasn`, `rasn-ldap`, `secrecy`, `thiserror`, `tokio`, `tracing`, `url`; dev `arkham-test-support` |
@@ -36,23 +36,23 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 | `arkham-paths` | Workspace and host path operations | No workspace crates |
 | `arkham-pki` | CA, leaf generation, SSH key helpers | No workspace crates; external `rama` (boring), `rcgen`, `rand`, `russh`, `rustls`, `time`, `tracing`, `thiserror` |
 | `arkham-postgres` | Postgres protocol: libpq connection-string config, pgwire greeting and SCRAM credential swap, transport | `arkham-config`, `arkham-transport`; external `base64`, `bytes`, `percent-encoding`, `pgwire`, `rustls`, `secrecy`, `thiserror`, `tokio`, `tracing`, `url`; dev `arkham-pki` |
-| `arkham-proxy` | MITM relay and substitution engines | `arkham-config`, `arkham-pki`, `arkham-plugin`, `arkham-transport`; external `base64`, `bytes`, `rama`, `rustls`, `tokio-rustls`, `httparse`, `httlib-hpack`, `secrecy`, `url`, `tracing`, `thiserror`; dev `arkham-test-support` |
+| `arkham-proxy` | MITM relay, substitution engines, and lease answers | `arkham-config`, `arkham-fnox`, `arkham-pki`, `arkham-plugin`, `arkham-transport`; external `base64`, `bytes`, `rama`, `rustls`, `tokio-rustls`, `httparse`, `httlib-hpack`, `secrecy`, `url`, `tracing`, `thiserror`; dev `arkham-test-support`, `quint-connect`, `serde`, `test-context` |
 | `arkham-redis` | Redis protocol: connection-string config, RESP credential swap, transport | `arkham-config`, `arkham-transport`; external `secrecy`, `thiserror`, `tokio`, `url` |
 | `arkham-plugin` | WASM rewrite-guest host | `arkham-config`; external `wasmtime`, `wasmtime-wasi`, `tracing`, `thiserror` |
 | `arkham-profiles` | Profile mount selection | `arkham-config`, `arkham-paths` |
 | `arkham-projection` | Protected configuration projection | `arkham-config`, `arkham-paths`, `arkham-launch-plan` |
 | `arkham-sandbox` | Confinement and process execution | `arkham-config`, `arkham-launch-plan` |
-| `arkham-session` | Daemon-side session preparation | `arkham-config`, `arkham-fnox`, `arkham-nats`, `arkham-ssh`, `arkham-pki`, `arkham-paths`, `arkham-launch-plan`, `arkham-tool-config`, all four `arkham-tool-*`, `arkham-profiles`, `arkham-workspace`, `arkham-projection` |
+| `arkham-session` | Session preparation for the daemon and `serve` | `arkham-config`, `arkham-fnox`, `arkham-nats`, `arkham-ssh`, `arkham-pki`, `arkham-paths`, `arkham-launch-plan`, `arkham-tool-config`, all four `arkham-tool-*`, `arkham-profiles`, `arkham-workspace`, `arkham-projection`; dev `quint-connect` |
 | `arkham-session-protocol` | Registration messages and socket checks | `arkham-config`, `arkham-launch-plan` |
 | `arkham-smtp` | SMTP protocol: connection-string config, AUTH credential swap, STARTTLS opening, transport | `arkham-config`, `arkham-transport`; external `base64`, `percent-encoding`, `secrecy`, `smtp-proto`, `strum`, `thiserror`, `tokio`, `tokio-rustls`, `url`; dev `arkham-test-support` |
 | `arkham-ssh` | SSH protocol: decoy-key guest leg, real-identity upstream leg with `accept-new` host keys, ssh config adapter | `arkham-config`, `arkham-paths`, `arkham-pki`, `arkham-tool-config`, `arkham-transport`; external `dashmap`, `russh`, `thiserror`, `tokio`, `tracing` |
 | `arkham-test-support` | Test-only harnesses: environment isolation and the wire-machine split drivers (dev-dependency only) | `arkham-transport`; external `tempfile`, `test-context`, `tokio` |
-| `arkham-tool-config` | Shared tool adaptation types, serialization, and per-context identity | `arkham-config`, `arkham-paths`; external `base64`, `hex`, `serde`, `serde_yaml`, `sha2`, `thiserror`, `toml` |
+| `arkham-tool-config` | Shared tool adaptation types, serialization, and per-context identity | `arkham-config`, `arkham-paths`; external `base64`, `hex`, `secrecy`, `serde`, `serde_yaml`, `sha2`, `thiserror` |
 | `arkham-tool-git` | Git configuration adaptation | `arkham-config`, `arkham-pki`, `arkham-paths`, `arkham-tool-config`, `arkham-git-config` |
 | `arkham-tool-jj` | jj configuration adaptation | `arkham-config`, `arkham-tool-config`, `arkham-git-config` |
 | `arkham-tool-kube` | Kubernetes configuration adaptation | `arkham-config`, `arkham-pki`, `arkham-tool-config` |
 | `arkham-tool-talos` | Talos configuration adaptation | `arkham-config`, `arkham-pki`, `arkham-tool-config` |
-| `arkham-transport` | Protocol-blind transport layer: `Protocol` and `Route` contract, shared TLS leg, dial, relay, needle engine, leaf issuance guard | `arkham-config`, `arkham-pki`; external `dashmap`, `rama`, `rustls`, `rustls-native-certs`, `secrecy`, `serde_json`, `thiserror`, `tokio`, `tokio-rustls`, `tracing` |
+| `arkham-transport` | Protocol-blind transport layer: `Protocol` and `Route` contract, shared TLS leg, dial, relay, needle engine, leaf issuance guard | `arkham-config`, `arkham-pki`; external `dashmap`, `rama`, `rustls`, `rustls-native-certs`, `secrecy`, `thiserror`, `tokio`, `tokio-rustls`, `tracing` |
 | `arkham-workspace` | Workspace discovery, secret selection and layout | `arkham-config`, `arkham-fnox`, `arkham-pki`, `arkham-paths`, `arkham-tool-config`, `arkham-launch-plan` |
 | `arkham-ebpf` | eBPF capture backend (userspace half) | `arkham-config`, `arkham-proxy`; external `aya`, `dashmap`, `etherparse`, `libc`, `tokio`, `tracing`, `thiserror` (`aya-build` build-dep only) |
 | `arkham-ebpf-programs` | Kernel-side BPF programs | No workspace crates, no host crates; `aya-ebpf` only |
@@ -115,7 +115,7 @@ Banned domain vocabulary with required replacements: "birth"/"born" → "join"/"
 
 ### Config and grants: the single semantic boundary
 
-- Responsibility: `arkham-config` owns the overlay (CLI > env `ARKHAM_*` > project `.config/arkham.toml` > global config), the rule schema, `fake_for`, `HostPat` (`Exact` / `Wildcard` / `Any`), `EndpointScope`'s `FromStr`, `uri_match`, the bundled plus `rules.d` registry, and plugin resolution records. A connection-string rule whose scheme a protocol crate claims passes through unparsed as a `ConnectionRule`; the claiming crate parses it, once, when the proxy builds a snapshot.
+- Responsibility: `arkham-config` owns the overlay (CLI > env `ARKHAM_*` > project `.config/arkham.toml` > global config), the rule schema, the `Decoys` table, `HostPat` (`Exact` / `Wildcard` / `Any`), `EndpointScope`'s `FromStr`, `uri_match`, the bundled plus `rules.d` registry, and plugin resolution records. A connection-string rule whose scheme a protocol crate claims passes through unparsed as a `ConnectionRule`; the claiming crate parses it, once, when the proxy builds a snapshot.
 - Validation: grant strings (`scheme://host[:port]`, `http` / `https` / `tcp` with port required for `tcp`, ASCII case-insensitive hosts), wildcard shape, and registry-entry shape are validated here, once, into typed values.
 - Normalization: hosts lowercased once; leaves mint on first connection through rama's cached in-memory issuer, bounded per window by the `MintBucket` burst guard.
 - ❌ SIN: any second grant/host parser in proxy, plugin, compose, or backends.
@@ -147,7 +147,7 @@ Owner: the face (`arkham` binary) owns file/env loading mechanics via `arkham-co
 
 Precedence: CLI > env (`ARKHAM_*`) > project (`<root>/.config/arkham.toml`) > global (`$ARKHAM_CONFIG` or `<config-dir>/arkham/config.toml`). `rules.d` layers are registry-only (bundled `rules/registry.toml`, then global `rules.d`, then project `rules.d`).
 
-Subcommands are enum variants with args that own a `run` method — never separate binaries. Current set: `serve` (default), `fake`, `schemes`, `ca`, `rules`, `config`, `registry` (curate), `init`, `agent`, `fwd` (stack sidecar, not a user command), `up`, `down`, `logs`. Add an entrypoint by adding a variant plus its args struct, not a new package.
+Subcommands are enum variants with args that own a `run` method — never separate binaries. Current set: `serve` (default), `fake`, `schemes`, `ca`, `rules`, `config`, `registry` (curate), `init`, `agent`, `daemon`, `request`, `approve`, `fwd` (stack sidecar, not a user command), `up`, `down`, `logs`. Add an entrypoint by adding a variant plus its args struct, not a new package.
 
 ## Coding Standards
 

@@ -1,11 +1,11 @@
 //! One `ssh://` allow entry served: the guest leg terminates here against a
-//! decoy key, the upstream leg presents the real key. Disk keys are cached
-//! per file triple; only the dial target assembles per connection.
+//! decoy key, the upstream leg presents the real key. Keys are cached per
+//! key triple; only the dial target assembles per connection.
 
 use std::fmt::{self, Debug, Formatter};
 use std::path::PathBuf;
 
-use arkham_config::{SshScope, config_dir};
+use arkham_config::{Material, SshScope, config_dir};
 use arkham_transport::{Conn, Error as TransportError, GuestStream, Prefixed, splice};
 use dashmap::DashMap;
 use tokio::io::AsyncReadExt as _;
@@ -17,14 +17,14 @@ use crate::{Error, Result};
 /// One ssh scope plus the host key and `known_hosts` paths the proxy config
 /// names.
 pub(crate) struct SshRoute {
-  /// The allow entry and its key material paths.
+  /// The allow entry and its key material.
   pub(crate) scope: SshScope,
   /// Guest-leg host key path; the config dir default when unset.
   pub(crate) host_key: Option<PathBuf>,
   /// Arkham's own upstream `known_hosts`; the config dir default when unset.
   pub(crate) known_hosts: Option<PathBuf>,
-  /// Disk keys, loaded once per file triple.
-  pub(crate) keys: DashMap<(PathBuf, PathBuf, PathBuf), LegKeys>,
+  /// Keys, loaded once per key triple.
+  pub(crate) keys: DashMap<(PathBuf, Material, Material), LegKeys>,
 }
 
 impl Debug for SshRoute {
@@ -34,13 +34,9 @@ impl Debug for SshRoute {
 }
 
 impl SshRoute {
-  /// Legs for one connection: cached disk keys over fresh dial state.
+  /// Legs for one connection: cached keys over fresh dial state.
   fn legs(&self, files: SshLegsFiles<'_>, upstream: Upstream) -> Result<SshLegs> {
-    let key = (
-      files.host_key.to_path_buf(),
-      files.identity.to_path_buf(),
-      files.guest_key.to_path_buf(),
-    );
+    let key = (files.host_key.to_path_buf(), files.identity.clone(), files.guest_key.clone());
     if let Some(cached) = self.keys.get(&key) {
       return Ok(SshLegs::from_keys(&cached, files.known_hosts, upstream));
     }
@@ -75,7 +71,7 @@ impl SshRoute {
       }
     }
     if !banner.starts_with(b"SSH-2.0-") {
-      return splice(guest, conn.dial_host, conn.port, conn.fwmark, &banner).await;
+      return splice(guest, conn.dial_host, conn.port, conn.fwmark, conn.resolve, &banner).await;
     }
     self.bridge(guest, banner, conn).await.map_err(|source| TransportError::Protocol {
       protocol: "ssh",
@@ -109,6 +105,7 @@ impl SshRoute {
         port: conn.port,
         name,
         fwmark: conn.fwmark,
+        resolve: conn.resolve.clone(),
       },
     )?;
     legs.serve(Prefixed::new(banner, guest), conn.budget).await

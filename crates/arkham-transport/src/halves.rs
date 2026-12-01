@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkham_config::{GuestTlsMode, RootCert};
-use arkham_pki::CertAuthority;
+use arkham_config::{GuestTlsMode, Material, RootCert};
+use arkham_pki::{CertAuthority, crypto_provider};
 use dashmap::DashMap;
 use rama::tls::client::ClientAuth;
 use rustls::client::WantsClientCert;
@@ -115,7 +115,12 @@ pub trait TlsHalves: Send + Sync {
   fn client_builder(&self, scope: &Self::Scope) -> Result<ConfigBuilder<ClientConfig, WantsClientCert>, Error> {
     let root = self.root_cert(scope).cloned().unwrap_or(RootCert::System);
     let roots = cached_roots(self.tls().roots(), &root)?;
-    Ok(ClientConfig::builder().with_root_certificates(roots))
+    Ok(
+      ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|source| Error::TlsVersions { source })?
+        .with_root_certificates(roots),
+    )
   }
 
   /// Client configuration for the upstream handshake, including identity.
@@ -266,15 +271,13 @@ fn with_client_identity(
 ) -> Result<ClientConfig, Error> {
   match identity {
     Some((cert, key)) => {
-      let ClientAuth::Single(data) = client_identity(cert, key)? else {
-        return Err(Error::EmptyClientIdentity { path: cert.to_path_buf() });
+      let (cert, key) = (Material::File(cert.to_path_buf()), Material::File(key.to_path_buf()));
+      let ClientAuth::Single(data) = client_identity(&cert, &key)? else {
+        return Err(Error::EmptyClientIdentity { material: cert });
       };
       builder
         .with_client_auth_cert(data.cert_chain.clone(), data.private_key.clone_key())
-        .map_err(|source| Error::ClientIdentity {
-          path: cert.to_path_buf(),
-          source,
-        })
+        .map_err(|source| Error::ClientIdentity { material: cert, source })
     }
     None => Ok(builder.with_no_client_auth()),
   }
@@ -287,7 +290,7 @@ mod tests {
   use std::time::Duration;
 
   use arkham_config::{GuestTlsMode, RootCert};
-  use arkham_pki::{CertAuthority, generate_domain_pair, install_crypto_provider, load_or_generate_client_pair};
+  use arkham_pki::{CertAuthority, client_pair_pem, crypto_provider, generate_domain_pair, install_crypto_provider};
   use rustls::pki_types::ServerName;
   use rustls::{ClientConfig, RootCertStore, ServerConfig};
   use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -375,7 +378,10 @@ mod tests {
 
     fn material(&self, identity: bool) -> Material {
       let (cert, key) = if identity {
-        let (cert, key) = load_or_generate_client_pair(self.halves.tls().ca(), self.dir.path(), "proxy").expect("client pair");
+        let (cert_pem, key_pem) = client_pair_pem(self.halves.tls().ca(), "proxy").expect("client pair");
+        let (cert, key) = (self.dir.path().join("proxy.pem"), self.dir.path().join("proxy.key"));
+        std::fs::write(&cert, cert_pem).expect("cert");
+        std::fs::write(&key, key_pem).expect("key");
         (Some(cert), Some(key))
       } else {
         (None, None)
@@ -391,7 +397,11 @@ mod tests {
   fn trusting_client(ca: &CertAuthority, alpn: Option<&[u8]>) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.add(ca.cert_der().clone()).expect("anchor");
-    let mut config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let mut config = ClientConfig::builder_with_provider(crypto_provider())
+      .with_safe_default_protocol_versions()
+      .expect("tls versions")
+      .with_root_certificates(roots)
+      .with_no_client_auth();
     if let Some(alpn) = alpn {
       config.alpn_protocols = vec![alpn.to_vec()];
     }
@@ -402,10 +412,12 @@ mod tests {
     let (chain, key) = generate_domain_pair(ca, name).expect("server leaf");
     let mut roots = RootCertStore::empty();
     roots.add(ca.cert_der().clone()).expect("anchor");
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crypto_provider())
       .build()
       .expect("verifier");
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(crypto_provider())
+      .with_safe_default_protocol_versions()
+      .expect("tls versions")
       .with_client_cert_verifier(verifier)
       .with_single_cert(chain, key)
       .expect("server config");

@@ -10,13 +10,14 @@
 //! vertical under `transports/` or in a protocol crate behind [`Route`].
 
 use arkham_config::{Grant, ResolvedConfig, Scheme};
-use arkham_transport::{Conn, Route, splice};
+use arkham_transport::{Conn, Route};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
 use std::time::Duration;
 
 use crate::Error;
 use crate::ProxyState;
+use crate::snapshot::Live;
 use crate::transports::MAX_HEAD;
 use crate::transports::ServeStream;
 use crate::transports::Transport;
@@ -42,6 +43,9 @@ pub(crate) struct CandidateParams<'a> {
   pub(crate) initial: &'a [u8],
   /// Cgroup id from capture. Zero is the process snapshot.
   pub(crate) cgroup_id: u64,
+  /// The attributed project's live snapshot, which HTTP machines follow
+  /// across reloads; `None` for the process snapshot.
+  pub(crate) live: Option<&'a Live>,
 }
 
 impl<'a> CandidateParams<'a> {
@@ -58,6 +62,7 @@ impl<'a> CandidateParams<'a> {
       budget: Duration::from_secs(self.snapshot.proxy.handshake_timeout_secs),
       mint: &self.state.mint,
       fwmark: self.state.fwmark,
+      resolve: &self.snapshot.proxy.resolve,
       tls: &self.state.tls,
     }
   }
@@ -74,7 +79,9 @@ pub(crate) enum Expect<'a> {
   Raw,
   /// A route a protocol crate built: that crate serves it.
   Route(&'a dyn Route),
-  Splice,
+  /// No scope: nothing swapped toward the server, an HTTP response still
+  /// redacted.
+  Unscoped,
 }
 
 /// Resolve the arm for a destination. `host` is the identity when the ingress
@@ -91,7 +98,9 @@ impl PartialEq for Expect<'_> {
   fn eq(&self, other: &Self) -> bool {
     match (self, other) {
       (Expect::Route(a), Expect::Route(b)) => std::ptr::addr_eq(*a, *b),
-      (Expect::Tls, Expect::Tls) | (Expect::Plain, Expect::Plain) | (Expect::Raw, Expect::Raw) | (Expect::Splice, Expect::Splice) => true,
+      (Expect::Tls, Expect::Tls) | (Expect::Plain, Expect::Plain) | (Expect::Raw, Expect::Raw) | (Expect::Unscoped, Expect::Unscoped) => {
+        true
+      }
       _ => false,
     }
   }
@@ -113,7 +122,7 @@ pub(crate) fn expect<'a>(grants: &'a [Grant], routes: &'a [Box<dyn Route>], host
       return arm;
     }
   }
-  Expect::Splice
+  Expect::Unscoped
 }
 
 impl<'a> Expect<'a> {
@@ -130,12 +139,10 @@ impl<'a> Expect<'a> {
     G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
   {
     let state = params.state;
-    let CandidateParams {
-      dial_host, port, initial, ..
-    } = params;
     match self {
-      // No scope covers this destination: copy the bytes unchanged.
-      Expect::Splice => splice(guest, dial_host, port, state.fwmark, initial).await.map_err(Error::from),
+      // No scope covers this destination: TLS and HTTP are framed for the
+      // response, anything else is copied.
+      Expect::Unscoped => state.unscoped.serve(ServeStream { guest, params }).await,
       // Opaque bytes: nothing is read, the machines scan as the stream arrives.
       Expect::Raw => state.tcp.serve(ServeStream { guest, params }).await,
       // Declared HTTP: the `Host` head names the peer.
@@ -245,12 +252,12 @@ mod tests {
   }
 
   #[test]
-  fn an_uncovered_destination_splices_and_a_bare_port_shortlists() {
+  fn an_uncovered_destination_is_unscoped_and_a_bare_port_shortlists() {
     let grants = token_grant(&["https://api.github.com"]);
-    assert_eq!(expect(&grants, &[], Some("elsewhere.example"), 443), Expect::Splice);
+    assert_eq!(expect(&grants, &[], Some("elsewhere.example"), 443), Expect::Unscoped);
     // Transparent capture knows the port before it knows the host, so the arm
     // resolves with None and the identity is read afterwards.
     assert_eq!(expect(&grants, &[], None, 443), Expect::Tls);
-    assert_eq!(expect(&grants, &[], None, 8443), Expect::Splice);
+    assert_eq!(expect(&grants, &[], None, 8443), Expect::Unscoped);
   }
 }

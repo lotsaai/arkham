@@ -23,6 +23,9 @@ Every configuration layer, file, and key. Values merge across layers; a higher l
 | `ssh_known_hosts` | `<config-dir>/arkham/ssh_known_hosts` | `ARKHAM_SSH_KNOWN_HOSTS` | Upstream `known_hosts`. First-seen keys are recorded. Arkham rejects a changed key on a known host. |
 | `root_certs` | `[]` | — | Extra upstream CA bundles trusted on egress, additive to webpki roots. Config file only, one path per bundle. Entries extend this further with their own `root_cert`. |
 | `handshake_timeout_secs` | `10` | `ARKHAM_HANDSHAKE_TIMEOUT_SECS` | Seconds the pre-auth or handshake reads may wait on a peer before the connection closes: the TLS `ClientHello`, the HTTP head, the Postgres greeting, the Redis command, the LDAP StartTLS reply, and the upstream `SSLRequest` answer all share this budget. The NATS server's INFO line is not on this budget. |
+| `resolve` | `{}` | — | Where a hostname resolves for arkham's upstream connections, in place of DNS, for development. Config file only: `[proxy.resolve]` maps a name to its addresses, for example `"api.example.test" = ["127.0.0.1", "::1"]`. |
+
+Arkham sends a real value only to the address its own resolution gives for the granted name, never to the address the agent dialled. If arkham cannot resolve or connect to a granted name, the request goes to the address the agent dialled unchanged, decoy and all. To point a granted name at a test server, add it to `[proxy.resolve]`.
 
 ## `[rules.<label>]`
 
@@ -33,11 +36,11 @@ A rule wires an environment name to the hosts it may reach, the decoy shape the 
 | `env` | yes | Environment variable name. Seeds the decoy, keys the registry lookup, and defaults the fnox key. |
 | `value` | no | Inline real secret value. Wins over fnox. Never serialized. |
 | `fnox_key` | no | fnox secret name. Defaults to `env`. |
-| `allow` | no | List of `scheme://host[:port]` allow entries. Unions with the hosts the registry supplies. See [allow entries](allow-entries.md) for the grammar and host forms. |
+| `allow` | no | List of `scheme://host[:port]` allow entries. Unions with the hosts the registry supplies. See [allow entries](allow-entries.md) for the grammar and host forms. A rule with no hosts is sent nowhere, but its real value is still redacted from HTTP responses. |
 | `pattern` | no | Decoy pattern, overriding the registry. |
-| `oauth2` | no | An OAuth2 flow block overriding the registry's: declares a token issuer whose freshly issued tokens get minted as decoys. See [the registry reference](registry.md). |
+| `oauth2` | no | An `authorization_code` or `refresh` flow that overrides the registry's flow. Set `access_key` in this block to a writable fnox secret for issued access tokens. Rotated refresh tokens go back to the rule's fnox secret. See the [registry reference](registry.md). |
 | `registry` | no | Whether this rule uses registry hosts. Default `true`; `false` keeps only `allow`. |
-| `if_missing` | no | `error` (default), `warn`, or `ignore`. Governs a value or hosts the rule cannot resolve. |
+| `if_missing` | no | `error` (default), `warn`, or `ignore`. Governs a value the rule cannot resolve. |
 
 `env = "GITHUB_TOKEN"` alone is a complete rule when the registry knows the name: registry supplies hosts and shape, fnox supplies the value.
 
@@ -58,7 +61,7 @@ env = "PGPASSWORD"
 allow = ["tcp://10.0.0.8:5432"]
 ```
 
-A `tcp://` entry has no framing to rewrite, so the substitution is equal-length only, and arkham satisfies that by construction: the decoy for a rule with a `tcp://` entry is generated at the real value's length, falling back from the registry shape only when the shape renders another length. See [capture traffic transparently](../how-to/capture-traffic-transparently.md) for the capture side.
+A `tcp://` entry has no framing to rewrite, so the substitution is equal-length only, and arkham satisfies that by construction: every decoy is generated at the real value's length, keeping the registry shape's prefix when it fits. See [capture traffic transparently](../how-to/capture-traffic-transparently.md) for the capture side.
 
 ### Database rules
 
@@ -166,7 +169,7 @@ A rule whose `value` states an `amqp://` or `amqps://` connection string is an A
 
 `amqp://` is cleartext. `amqps://` is TLS from the first byte. There is no in-band upgrade: a 1.0 client that asks for TLS inside the stream (protocol id 2) is forwarded without a swap. The scheme states the transport. A `sslmode`, `ssl`, or `sslnegotiation` query is rejected, and so is any other unknown query key. The default port is `5672` for `amqp://` and `5671` for `amqps://`. Only `amqps://` may carry `sslrootcert` (a PEM path, or `system` for the platform store) and `sslcert`/`sslkey` together. Arkham reads the query off the real string and does not send it to the broker. The guest leg's mode is `[rules.<label>.tls."<env>"]`, keyed by the rule's env name: `guest_tls_mode` is `tls` (default) or `mtls`. `mtls` on an `amqp://` fake loads.
 
-The PLAIN response is rewritten on cleartext the same way as on `amqps://`: a `PLAIN` login whose password is the decoy carries the real user and password upstream. Other mechanisms pass through unchanged. Server close and error texts show the decoy instead of the real password.
+The PLAIN response is rewritten on cleartext the same way as on `amqps://`: a `PLAIN` login whose password is the decoy carries the real user and password upstream. Other mechanisms pass through unchanged.
 
 ```toml
 [rules.broker]

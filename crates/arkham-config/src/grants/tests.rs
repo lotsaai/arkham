@@ -4,9 +4,20 @@ use std::path::PathBuf;
 use secrecy::SecretString;
 
 use crate::config::{AppConfig, RuleCfg};
+use crate::decoys::random_decoy;
+use crate::sandboxes::SandboxDecoys;
+use crate::scope::Origin;
 
 use super::*;
 use crate::config::{HostSshCfg, HostTlsCfg, IfMissing, ProxyCfg, WorkspaceCfg};
+
+/// Where every fixture rule here is declared.
+fn fixture_origin() -> Origin {
+  Origin::Declared {
+    file: PathBuf::from("/fixture/arkham.toml"),
+    loaded_by: vec![PathBuf::from("/fixture")],
+  }
+}
 
 fn endpoint_grant(entries: &[&str]) -> Grant {
   Grant::Token {
@@ -47,6 +58,7 @@ fn cfg_with_tls(entries: &[&str], tls: BTreeMap<String, HostTlsCfg>) -> AppConfi
       ssh: BTreeMap::new(),
       tls,
       if_missing: crate::config::IfMissing::default(),
+      origin: fixture_origin(),
     },
   );
   AppConfig {
@@ -55,10 +67,12 @@ fn cfg_with_tls(entries: &[&str], tls: BTreeMap<String, HostTlsCfg>) -> AppConfi
       handoff_socket: None,
       handoff_uid: None,
       ca_file: None,
+      state_dir: None,
       ssh_host_key: None,
       ssh_known_hosts: None,
       root_certs: Vec::new(),
       handshake_timeout_secs: 10,
+      resolve: BTreeMap::new(),
     },
     workspace: WorkspaceCfg::default(),
     rules,
@@ -84,6 +98,7 @@ fn config_with_rule(label: &str, env: &str, value: &str, allow: Vec<&str>) -> Ap
       ssh: BTreeMap::new(),
       tls: BTreeMap::new(),
       if_missing: IfMissing::Error,
+      origin: fixture_origin(),
     },
   );
   AppConfig {
@@ -92,10 +107,12 @@ fn config_with_rule(label: &str, env: &str, value: &str, allow: Vec<&str>) -> Ap
       handoff_socket: None,
       handoff_uid: None,
       ca_file: None,
+      state_dir: None,
       ssh_host_key: None,
       ssh_known_hosts: None,
       root_certs: Vec::new(),
       handshake_timeout_secs: 10,
+      resolve: BTreeMap::new(),
     },
     workspace: WorkspaceCfg::default(),
     rules,
@@ -107,20 +124,33 @@ fn config_with_rule(label: &str, env: &str, value: &str, allow: Vec<&str>) -> Ap
 #[test]
 fn tcp_grant_decoy_matches_the_real_value_length() {
   let config = config_with_rule("db", "PGPASSWORD", "twenty-char-password", vec!["tcp://10.0.0.8:5432"]);
-  let resolved = resolve(&config, &[]).unwrap();
+  let resolved = resolve(&config, &[], &mut SandboxDecoys::new("/fixture".into())).unwrap();
   let grant = &resolved.grants[0];
   let credential = grant.credential().expect("an endpoint rule carries a credential");
   assert_eq!(credential.fake.len(), 20, "decoy length equals the real value length");
 }
 
 #[test]
-fn https_only_grant_keeps_the_shaped_decoy() {
+fn https_grant_decoy_matches_the_real_value_length() {
   let config = config_with_rule("gh", "GITHUB_TOKEN", "ghp_real", vec!["https://api.github.com"]);
-  let resolved = resolve(&config, &[]).unwrap();
+  let resolved = resolve(&config, &[], &mut SandboxDecoys::new("/fixture".into())).unwrap();
   let grant = &resolved.grants[0];
   let credential = grant.credential().expect("an endpoint rule carries a credential");
-  assert_eq!(credential.fake, crate::config::fake_for("GITHUB_TOKEN", None));
-  assert_eq!(credential.fake.len(), 32, "default pattern renders 32 hex characters");
+  assert_eq!(credential.fake.len(), 8, "decoy length equals the real value length");
+}
+
+#[test]
+fn fitted_decoy_keeps_the_pattern_prefix() {
+  let decoy = random_decoy("ghp_{hex:40}", Some(40));
+  assert!(decoy.starts_with("ghp_"), "{decoy}");
+  assert_eq!(decoy.len(), 40, "{decoy}");
+}
+
+#[test]
+fn decoy_shorter_than_the_pattern_prefix_renders_as_hex() {
+  let decoy = random_decoy("sk-live-{hex:8}", Some(5));
+  assert_eq!(decoy.len(), 5, "{decoy}");
+  assert!(decoy.bytes().all(|byte| byte.is_ascii_hexdigit()), "{decoy}");
 }
 
 #[test]
@@ -199,8 +229,8 @@ fn rule_table_states_arkham_own_tls_configuration() {
   tls.insert(
     "https://api.internal:443".to_string(),
     HostTlsCfg {
-      client_cert: Some(PathBuf::from("/c.pem")),
-      client_key: Some(PathBuf::from("/c.key")),
+      client_cert: Some(PathBuf::from("/c.pem").into()),
+      client_key: Some(PathBuf::from("/c.key").into()),
       root_cert: None,
       guest_tls_mode: GuestTlsMode::Mtls,
       guest_cert: Some(PathBuf::from("/in/cert.pem")),
@@ -208,12 +238,12 @@ fn rule_table_states_arkham_own_tls_configuration() {
     },
   );
   let cfg = cfg_with_tls(&["https://api.internal:443"], tls);
-  let resolved = resolve(&cfg, &[]).unwrap();
+  let resolved = resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into())).unwrap();
   let Grant::Token { allow, .. } = &resolved.grants[0] else {
     panic!("an endpoint rule");
   };
-  assert_eq!(allow[0].client_cert, Some(PathBuf::from("/c.pem")));
-  assert_eq!(allow[0].client_key, Some(PathBuf::from("/c.key")));
+  assert_eq!(allow[0].client_cert, Some(PathBuf::from("/c.pem").into()));
+  assert_eq!(allow[0].client_key, Some(PathBuf::from("/c.key").into()));
   assert_eq!(allow[0].guest_tls, GuestTlsMode::Mtls);
 }
 
@@ -232,7 +262,12 @@ fn rule_table_keys_must_name_allowed_entries() {
     },
   );
   let cfg = cfg_with_tls(&["https://api.internal:443"], tls);
-  assert!(resolve(&cfg, &[]).unwrap_err().to_string().contains("the rule does not allow"));
+  assert!(
+    resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into()))
+      .unwrap_err()
+      .to_string()
+      .contains("the rule does not allow")
+  );
 }
 
 #[test]
@@ -256,7 +291,7 @@ fn scope_lookup_answers_by_scheme_and_by_port() {
 #[test]
 fn the_kind_comes_from_the_stated_value() {
   let cfg = cfg_with_rule(&["https://api.github.com"]);
-  let resolved = resolve(&cfg, &[]).unwrap();
+  let resolved = resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into())).unwrap();
   assert!(matches!(resolved.grants[0], Grant::Token { .. }));
   let credential = resolved.grants[0].credential().expect("an endpoint rule carries a credential");
   assert_eq!(credential.label, "t");
@@ -280,6 +315,7 @@ fn cfg_with_ssh(entries: &[&str], ssh: BTreeMap<String, HostSshCfg>) -> AppConfi
       if_missing: IfMissing::Error,
       tls: BTreeMap::new(),
       ssh,
+      origin: fixture_origin(),
     },
   );
   AppConfig {
@@ -288,10 +324,12 @@ fn cfg_with_ssh(entries: &[&str], ssh: BTreeMap<String, HostSshCfg>) -> AppConfi
       handoff_socket: None,
       handoff_uid: None,
       ca_file: None,
+      state_dir: None,
       ssh_host_key: None,
       ssh_known_hosts: None,
       root_certs: Vec::new(),
       handshake_timeout_secs: 10,
+      resolve: BTreeMap::new(),
     },
     workspace: WorkspaceCfg::default(),
     rules,
@@ -305,8 +343,8 @@ fn ssh_material(entry: &str) -> BTreeMap<String, HostSshCfg> {
   BTreeMap::from([(
     entry.to_string(),
     HostSshCfg {
-      identity: Some(PathBuf::from("/arkham/grants/rules.d/t.identity")),
-      guest_key: Some(PathBuf::from("/arkham/grants/rules.d/t.guest_key")),
+      identity: Some(PathBuf::from("/etc/arkham/ssh/t.identity").into()),
+      guest_key: Some(PathBuf::from("/etc/arkham/ssh/t.guest_key").into()),
     },
   )])
 }
@@ -330,14 +368,14 @@ fn ssh_entry_defaults_to_port_22() {
 #[test]
 fn ssh_rule_resolves_with_its_key_material() {
   let cfg = cfg_with_ssh(&["ssh://git.example"], ssh_material("ssh://git.example"));
-  let resolved = resolve(&cfg, &[]).unwrap();
+  let resolved = resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into())).unwrap();
   let Some(Grant::Ssh { allow }) = resolved.grants.first() else {
     panic!("an ssh rule resolves to an ssh grant");
   };
   let scope = &allow[0];
   assert_eq!(scope.port, 22);
-  assert_eq!(scope.identity, PathBuf::from("/arkham/grants/rules.d/t.identity"));
-  assert_eq!(scope.guest_key, PathBuf::from("/arkham/grants/rules.d/t.guest_key"));
+  assert_eq!(scope.identity, PathBuf::from("/etc/arkham/ssh/t.identity").into());
+  assert_eq!(scope.guest_key, PathBuf::from("/etc/arkham/ssh/t.guest_key").into());
   assert!(resolved.grants[0].matches(Scheme::Ssh, "git.example", 22));
   assert!(!resolved.grants[0].matches(Scheme::Tcp, "git.example", 22));
   assert!(!resolved.grants[0].matches(Scheme::Ssh, "git.example", 2222));
@@ -347,7 +385,7 @@ fn ssh_rule_resolves_with_its_key_material() {
 #[test]
 fn transparent_capture_finds_the_ssh_scope_before_the_host_is_known() {
   let cfg = cfg_with_ssh(&["ssh://git.example:2222"], ssh_material("ssh://git.example:2222"));
-  let resolved = resolve(&cfg, &[]).unwrap();
+  let resolved = resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into())).unwrap();
   let Some(Grant::Ssh { allow }) = resolved.grants.first() else {
     panic!("an ssh rule resolves to an ssh grant");
   };
@@ -363,7 +401,9 @@ fn transparent_capture_finds_the_ssh_scope_before_the_host_is_known() {
 #[test]
 fn ssh_entry_without_key_material_fails_closed() {
   let cfg = cfg_with_ssh(&["ssh://git.example"], BTreeMap::new());
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
+  let err = resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into()))
+    .unwrap_err()
+    .to_string();
   assert!(err.contains("no ssh config for this entry"), "{err}");
 }
 
@@ -372,7 +412,9 @@ fn ssh_config_missing_a_field_fails_closed() {
   let mut ssh = ssh_material("ssh://git.example");
   ssh.get_mut("ssh://git.example").unwrap().identity = None;
   let cfg = cfg_with_ssh(&["ssh://git.example"], ssh);
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
+  let err = resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into()))
+    .unwrap_err()
+    .to_string();
   assert!(err.contains("identity is required"), "{err}");
 }
 
@@ -387,14 +429,18 @@ fn ssh_config_naming_an_ungranted_entry_fails_closed() {
     },
   );
   let cfg = cfg_with_ssh(&["ssh://git.example"], ssh);
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
+  let err = resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into()))
+    .unwrap_err()
+    .to_string();
   assert!(err.contains("ssh config names entry `ssh://other.example`"), "{err}");
 }
 
 #[test]
 fn ssh_rule_cannot_mix_schemes() {
   let cfg = cfg_with_ssh(&["ssh://git.example", "https://git.example"], BTreeMap::new());
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
+  let err = resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into()))
+    .unwrap_err()
+    .to_string();
   assert!(err.contains("ssh entries cannot mix"), "{err}");
 }
 
@@ -402,7 +448,9 @@ fn ssh_rule_cannot_mix_schemes() {
 fn ssh_rule_states_no_value() {
   let mut cfg = cfg_with_ssh(&["ssh://git.example"], ssh_material("ssh://git.example"));
   cfg.rules.get_mut("t").unwrap().value = Some(SecretString::from("nothing would swap it"));
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
+  let err = resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into()))
+    .unwrap_err()
+    .to_string();
   assert!(err.contains("an ssh rule states no `value`"), "{err}");
 }
 
@@ -420,7 +468,9 @@ fn ssh_entry_takes_no_tls_config() {
       guest_key: None,
     },
   );
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
+  let err = resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into()))
+    .unwrap_err()
+    .to_string();
   assert!(err.contains("states no `tls` config"), "{err}");
 }
 
@@ -430,10 +480,12 @@ fn ssh_material_on_a_non_ssh_rule_fails_closed() {
   cfg.rules.get_mut("t").unwrap().ssh.insert(
     "ssh://git.example".to_string(),
     HostSshCfg {
-      identity: Some(PathBuf::from("/arkham/grants/rules.d/t.identity")),
-      guest_key: Some(PathBuf::from("/arkham/grants/rules.d/t.guest_key")),
+      identity: Some(PathBuf::from("/etc/arkham/ssh/t.identity").into()),
+      guest_key: Some(PathBuf::from("/etc/arkham/ssh/t.guest_key").into()),
     },
   );
-  let err = resolve(&cfg, &[]).unwrap_err().to_string();
+  let err = resolve(&cfg, &[], &mut SandboxDecoys::new("/fixture".into()))
+    .unwrap_err()
+    .to_string();
   assert!(err.contains("ssh config on a rule with no ssh entry"), "{err}");
 }

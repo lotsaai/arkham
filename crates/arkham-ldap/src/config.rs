@@ -246,7 +246,7 @@ mod tests {
   use std::collections::BTreeMap;
   use std::path::PathBuf;
 
-  use arkham_config::{AppConfig, GuestTlsMode, HostTlsCfg, RootCert, resolve};
+  use arkham_config::{AppConfig, GuestTlsMode, HostTlsCfg, RootCert, SandboxDecoys, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use pretty_assertions::assert_eq;
 
@@ -276,7 +276,7 @@ mod tests {
 
   /// The one rule, claimed by config the way serve resolves it, then parsed here.
   fn route(cfg: &AppConfig) -> crate::Result<LdapRoute> {
-    let resolved = resolve(cfg, Ldap.schemes()).unwrap();
+    let resolved = resolve(cfg, Ldap.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap();
     let [rule] = resolved.connections.as_slice() else {
       panic!("one claimed rule, got {:?}", resolved.connections);
     };

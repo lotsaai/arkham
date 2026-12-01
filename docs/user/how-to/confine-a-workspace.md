@@ -40,11 +40,13 @@ Pass a command after `--` to run it instead of the configured shell:
 arkham agent -- cargo test
 ```
 
+To work across several projects, start the first agent from their common directory before starting agents from the individual projects. Later agents within that directory join the same sandbox. Changing directories inside an agent does not change which project's credentials its commands can use.
+
 The daemon prepares decoy environment variables and rewritten credential files for the session. The agent shares the host network namespace, but eBPF redirects supported traffic to the daemon. Loopback, configured bypass destinations, and unconnected UDP are not captured. See the [security model](../explanation/security-model.md) for the capture boundaries.
 
 The default `workspace-write` profile allows workspace writes. To select another profile, use `--write-profile read-only` or `--write-profile danger-full-access`. The latter does not apply Landlock. If bubblewrap or the required Landlock enforcement is unavailable, the command does not start.
 
-Exit the agent shell to end its session. Stop the daemon separately when no sessions need it.
+Exit all agent shells to close the sandbox. Stop the daemon separately when no sandboxes need it.
 
 ## Trust the CA
 

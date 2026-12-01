@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+
+#MISE description="Remove what test and verify runs leave behind. Build output and the arkham-dev machine stay"
+#MISE dir="{{config_root}}"
+
+set -euo pipefail
+
+rm -rf specs/tmp specs/_apalache-out
+rm -rf target/integration target/k3s-e2e target/talos-e2e target/verify-work
+rm -rf .agents/skills/verify-arkham/artifacts/*/

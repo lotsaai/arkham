@@ -18,12 +18,10 @@ use std::path::{Component, Path, PathBuf};
 use std::result::Result as StdResult;
 use std::sync::LazyLock;
 
-use arkham_config::IfMissing;
+use arkham_config::{Decoys, IfMissing, SandboxDecoys};
 use arkham_paths::{normalize, path_under_home};
 use arkham_pki::{CertAuthority, client_pair_pem};
-use arkham_tool_config::{
-  DecoyFile, Error as ToolError, GRANTS_STATE_DIR, GrantFragment, Redacted, RewriteAdapted, context_label, render_fragment,
-};
+use arkham_tool_config::{DecoyFile, DerivedRule, Error as ToolError, RewriteAdapted, context_label, origin};
 use regex::{Error as RegexError, Regex};
 use secrecy::SecretString;
 use serde_json::{Map, Value};
@@ -32,7 +30,7 @@ use url::{Host, Url};
 use crate::config::{NatsPlain, NatsScope, NatsSeed, check_user_jwt};
 use crate::{Error, Result};
 
-/// Prefix used for NATS-owned grant and decoy files.
+/// Prefix used for NATS-owned decoy files and decoy table entries.
 pub const BLOB_PREFIX_NATS: &str = "nats-";
 
 /// The credentials-file regex from async-nats 0.50 `auth_utils`.
@@ -75,13 +73,15 @@ struct FoundCred {
 }
 
 /// Rewrite every context under `root`. `context.txt` rides along on the
-/// first context unchanged: the selection names no secret.
+/// first context unchanged: the selection names no secret. Every decoy,
+/// guest client pair included, comes from the sandbox's decoy table
+/// `decoys`, so preparing the sandbox again gives the same files.
 ///
 /// # Errors
 ///
 /// Returns an error naming the file when a context cannot be read or
 /// rewritten, or when a decoy cannot be minted.
-pub fn adapt(root: &Path, home: &str, host_home: &Path, ca: &CertAuthority) -> Result<Vec<AdaptedNats>> {
+pub fn adapt(root: &Path, home: &str, host_home: &Path, ca: &CertAuthority, decoys: &mut SandboxDecoys) -> Result<Vec<AdaptedNats>> {
   let dir = root.join("context");
   if !dir.is_dir() {
     return Ok(Vec::new());
@@ -96,17 +96,7 @@ pub fn adapt(root: &Path, home: &str, host_home: &Path, ca: &CertAuthority) -> R
   paths.sort();
   let mut out = Vec::with_capacity(paths.len());
   for path in paths {
-    let name = path
-      .file_stem()
-      .and_then(|stem| stem.to_str())
-      .ok_or_else(|| invalid(&path, "the context name is not utf-8"))?
-      .to_string();
-    let body = fs::read_to_string(&path).map_err(|err| invalid(&path, format!("read: {err}")))?;
-    let value: Value = serde_json::from_str(&body).map_err(|err| invalid(&path, format!("context json: {err}")))?;
-    let doc = value
-      .as_object()
-      .ok_or_else(|| invalid(&path, "the context is not a json object"))?;
-    out.push(map_context(&path, &name, doc, home, host_home, root, ca)?);
+    out.push(map_context(&path, home, host_home, root, ca, decoys)?);
   }
   let selected = root.join("context.txt");
   if let Some(first) = out.first_mut()
@@ -135,35 +125,41 @@ fn text<'a>(doc: &'a Map<String, Value>, key: &str) -> &'a str {
 
 fn map_context(
   path: &Path,
-  name: &str,
-  doc: &Map<String, Value>,
   home: &str,
   host_home: &Path,
   root: &Path,
   ca: &CertAuthority,
+  decoys: &mut SandboxDecoys,
 ) -> Result<AdaptedNats> {
+  let name = path
+    .file_stem()
+    .and_then(|stem| stem.to_str())
+    .ok_or_else(|| invalid(path, "the context name is not utf-8"))?;
+  let body = fs::read_to_string(path).map_err(|err| invalid(path, format!("read: {err}")))?;
+  let value: Value = serde_json::from_str(&body).map_err(|err| invalid(path, format!("context json: {err}")))?;
+  let doc = value.as_object().ok_or_else(|| invalid(path, "the context is not a json object"))?;
   let servers = servers(path, text(doc, "url"))?;
   let found = found_cred(path, doc, host_home, root)?;
   let label = context_label(path, "nats", name)?;
   let tls_first = matches!(doc.get("tls_first"), Some(Value::Bool(true)));
-  let tls_files = ["cert", "key", "ca"].iter().any(|key| !text(doc, key).is_empty());
+  let tls_stated = ["cert", "key", "ca"].iter().any(|key| !text(doc, key).is_empty());
   let mut query: Vec<(String, String)> = Vec::new();
   if tls_first {
     query.push(("handshake_first".to_string(), "true".to_string()));
   }
-  let mut materialized = Vec::new();
-  for (param, container, blob) in tls_material(path, doc, &label, host_home, root)? {
-    query.push((param.to_string(), container));
-    materialized.push(blob);
+  for (param, file) in tls_files(path, doc, host_home, root)? {
+    query.push((param.to_string(), file));
   }
   let mut decoy = doc.clone();
   let urls: Vec<String> = servers.iter().map(public_url).collect();
   decoy.insert("url".to_string(), Value::String(urls.join(",")));
-  let mut decoy_files = guest_tls(doc, &mut decoy, &label, home, ca)?;
-  let mut fragment = String::new();
+  let origin = origin(path)?;
+  let table = decoys.table(&origin).map_err(|source| ToolError::Origin(Box::new(source)))?;
+  let mut decoy_files = guest_tls(doc, &mut decoy, &label, home, ca, table)?;
+  let mut rules = Vec::new();
   if let Some(found) = found {
     let env = label.to_uppercase().replace('-', "_");
-    let (fake_auth, guest) = wire_auth(&found, &env, host_home, home, &label)?;
+    let (fake_auth, guest) = wire_auth(&found, &env, host_home, home, &label, table)?;
     rewrite_auth(&mut decoy, &fake_auth, guest.as_ref(), found.inline);
     if let Some(guest) = guest {
       decoy_files.push(DecoyFile {
@@ -175,49 +171,44 @@ fn map_context(
     let query_ref: Vec<(&str, &str)> = query.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
     for (at, server) in servers.iter().enumerate() {
       let rule = if at == 0 { label.clone() } else { format!("{label}-{at}") };
-      let real_tls = server.scheme() == "tls" || tls_first || tls_files;
+      let real_tls = server.scheme() == "tls" || tls_first || tls_stated;
       let fake = auth_url(server, server.scheme(), &fake_auth, &[]).ok_or_else(|| invalid(path, "a server url has no host"))?;
       let real_scheme = if real_tls { "tls" } else { "nats" };
       let real = auth_url(server, real_scheme, &found.real, &query_ref).ok_or_else(|| invalid(path, "a server url has no host"))?;
       NatsScope::from_strings(&fake, &real).map_err(|err| invalid(path, format!("connection strings: {err}")))?;
-      fragment.push_str(&render_fragment(
-        path,
-        &rule,
-        &GrantFragment {
-          env: rule.to_uppercase().replace('-', "_"),
-          registry: false,
-          allow: Vec::new(),
-          value: Some(fake),
-          real: Some(Redacted(real)),
-          generated: true,
-          if_missing: Some(IfMissing::Ignore),
-          tls: BTreeMap::new(),
-          ssh: BTreeMap::new(),
-        },
-      )?);
+      let derived = DerivedRule {
+        env: rule.to_uppercase().replace('-', "_"),
+        registry: false,
+        allow: Vec::new(),
+        value: Some(SecretString::from(fake)),
+        real: Some(SecretString::from(real)),
+        generated: true,
+        if_missing: Some(IfMissing::Ignore),
+        tls: BTreeMap::new(),
+        ssh: BTreeMap::new(),
+        origin: origin.clone(),
+      };
+      rules.push((rule, derived.into()));
     }
   }
   let decoy = serde_json::to_string_pretty(&decoy).map_err(|err| invalid(path, format!("context json: {err}")))?;
   Ok(AdaptedNats {
     context_dest: format!("{home}/.config/nats/context/{name}.json"),
     twin_name: format!("{BLOB_PREFIX_NATS}context-{label}"),
-    adapted: RewriteAdapted {
-      fragment,
-      decoy,
-      materialized,
-      decoy_files,
-    },
+    adapted: RewriteAdapted { rules, decoy, decoy_files },
   })
 }
 
 /// The guest side of `ca`, `cert`, and `key`: arkham's CA, and a client
-/// pair that CA signs, each mounted and named in the decoy context.
+/// pair that CA signs, kept in the sandbox's decoy table, each mounted and
+/// named in the decoy context.
 fn guest_tls(
   doc: &Map<String, Value>,
   decoy: &mut Map<String, Value>,
   label: &str,
   home: &str,
   ca: &CertAuthority,
+  decoys: &mut Decoys,
 ) -> Result<Vec<DecoyFile>> {
   let mut files = Vec::new();
   let mut mount = |key: &str, suffix: &str, bytes: Vec<u8>| {
@@ -233,7 +224,8 @@ fn guest_tls(
     mount("ca", "guest-ca.pem", ca.cert_pem());
   }
   if !text(doc, "cert").is_empty() {
-    let (cert, key) = client_pair_pem(ca, label)?;
+    let name = format!("{BLOB_PREFIX_NATS}{label}");
+    let (cert, key) = decoys.pair(&name, || client_pair_pem(ca, &name))?;
     mount("cert", "guest-cert.pem", cert.into_bytes());
     mount("key", "guest-key.pem", key.into_bytes());
   }
@@ -261,8 +253,15 @@ fn rewrite_auth(decoy: &mut Map<String, Value>, fake: &NatsPlain, guest: Option<
   }
 }
 
-fn wire_auth(found: &FoundCred, env: &str, host_home: &Path, home: &str, label: &str) -> Result<(NatsPlain, Option<GuestCred>)> {
-  let prepared = found.real.prepare(env).map_err(|_source| Error::Decoy)?;
+fn wire_auth(
+  found: &FoundCred,
+  env: &str,
+  host_home: &Path,
+  home: &str,
+  label: &str,
+  decoys: &mut Decoys,
+) -> Result<(NatsPlain, Option<GuestCred>)> {
+  let prepared = found.real.prepare(env, decoys).map_err(|_source| Error::Decoy)?;
   let guest = prepared.file.filter(|_| !found.inline).map(|file| {
     let (written, container) = guest_file(found.source.as_deref(), host_home, home, &format!("{label}.{}", file.suffix));
     GuestCred {
@@ -327,7 +326,7 @@ fn found_cred(path: &Path, doc: &Map<String, Value>, host_home: &Path, root: &Pa
   }
   let seed = load_user_seed(user_seed, host_home, root).ok_or_else(|| invalid(path, "`user_seed` is not a user seed"))?;
   let jwt = load_jwt(user_jwt, host_home, root)?.ok_or_else(|| invalid(path, "`user_jwt` is not one user jwt"))?;
-  let parsed = NatsSeed::from_seed(SecretString::from(seed.clone())).map_err(|_source| invalid(path, "`user_seed` is not a user seed"))?;
+  let parsed = NatsSeed::from_seed(&SecretString::from(seed.clone())).map_err(|_source| invalid(path, "`user_seed` is not a user seed"))?;
   check_user_jwt(&jwt, &parsed.public).map_err(|_source| invalid(path, "`user_jwt` does not match `user_seed`"))?;
   found(NatsPlain::Creds { seed, jwt }, None, true)
 }
@@ -341,7 +340,7 @@ fn load_creds(path: &Path, raw: &str, host_home: &Path, root: &Path) -> Result<(
   let seed = found.next().and_then(|capture| capture.get(1)).ok_or_else(unreadable)?;
   let jwt = jwt.as_str().to_string();
   let seed = seed.as_str().to_string();
-  let parsed = NatsSeed::from_seed(SecretString::from(seed.clone())).map_err(|_source| unreadable())?;
+  let parsed = NatsSeed::from_seed(&SecretString::from(seed.clone())).map_err(|_source| unreadable())?;
   check_user_jwt(&jwt, &parsed.public).map_err(|_source| unreadable())?;
   Ok((seed, jwt))
 }
@@ -349,12 +348,12 @@ fn load_creds(path: &Path, raw: &str, host_home: &Path, root: &Path) -> Result<(
 fn nkey_file(path: &Path) -> Option<String> {
   let text = fs::read_to_string(path).ok()?;
   let seed = text.trim();
-  NatsSeed::from_seed(SecretString::from(seed.to_string())).ok()?;
+  NatsSeed::from_seed(&SecretString::from(seed.to_string())).ok()?;
   Some(seed.to_string())
 }
 
 fn load_user_seed(raw: &str, host_home: &Path, root: &Path) -> Option<String> {
-  if NatsSeed::from_seed(SecretString::from(raw.to_string())).is_ok() {
+  if NatsSeed::from_seed(&SecretString::from(raw.to_string())).is_ok() {
     return Some(raw.to_string());
   }
   let path = resolve_path(raw, host_home, root)?;
@@ -447,25 +446,22 @@ fn public_url(url: &Url) -> String {
   }
 }
 
-/// Query parameter, grant-layer path, and the blob's name and bytes.
-type TlsFile = (&'static str, String, (String, Vec<u8>));
-
-/// The real `cert`, `key`, and `ca` copied into the grant layer, each with
-/// the query parameter that names it on the real string.
-fn tls_material(path: &Path, doc: &Map<String, Value>, label: &str, host_home: &Path, root: &Path) -> Result<Vec<TlsFile>> {
+/// The operator's own `cert`, `key`, and `ca` files, each with the query
+/// parameter that names it on the real string. The daemon reads them where
+/// the operator keeps them; nothing is copied.
+fn tls_files(path: &Path, doc: &Map<String, Value>, host_home: &Path, root: &Path) -> Result<Vec<(&'static str, String)>> {
   if text(doc, "cert").is_empty() != text(doc, "key").is_empty() {
     return Err(invalid(path, "`cert` and `key` come together"));
   }
   let mut out = Vec::new();
-  for (key, kind, param) in [("cert", "crt", "sslcert"), ("key", "key", "sslkey"), ("ca", "ca", "sslrootcert")] {
+  for (key, param) in [("cert", "sslcert"), ("key", "sslkey"), ("ca", "sslrootcert")] {
     let raw = text(doc, key);
     if raw.is_empty() {
       continue;
     }
     let file = resolve_path(raw, host_home, root).ok_or_else(|| invalid(path, format!("`{key}` names no readable file")))?;
-    let bytes = fs::read(&file).map_err(|err| invalid(path, format!("`{key}`: {err}")))?;
-    let name = format!("{BLOB_PREFIX_NATS}{label}.{kind}");
-    out.push((param, format!("{GRANTS_STATE_DIR}/rules.d/{name}"), (name, bytes)));
+    fs::metadata(&file).map_err(|err| invalid(path, format!("`{key}`: {err}")))?;
+    out.push((param, file.to_string_lossy().into_owned()));
   }
   Ok(out)
 }
@@ -499,7 +495,6 @@ mod tests {
   use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
   use pretty_assertions::assert_eq;
   use secrecy::ExposeSecret as _;
-  use serde::Deserialize;
   use tempfile::tempdir;
 
   use super::*;
@@ -511,11 +506,6 @@ mod tests {
 
   fn decorate_creds(jwt: &str, seed: &str) -> String {
     format!("{JWT_BEGIN}\n{jwt}\n{JWT_END}\n\n{SEED_BEGIN}\n{seed}\n{SEED_END}\n")
-  }
-
-  #[derive(Debug, Deserialize)]
-  struct RulesDoc {
-    rules: BTreeMap<String, RuleCfg>,
   }
 
   fn user_seed() -> String {
@@ -535,7 +525,13 @@ mod tests {
   }
 
   fn run(root: &Path, home: &Path) -> Result<Vec<AdaptedNats>> {
-    adapt(root, "/home/eng", home, &CertAuthority::generate().expect("ca"))
+    adapt(
+      root,
+      "/home/eng",
+      home,
+      &CertAuthority::generate().expect("ca"),
+      &mut SandboxDecoys::new("/fixture".into()),
+    )
   }
 
   /// The context `context.txt` selects, out of every rewritten one.
@@ -550,9 +546,14 @@ mod tests {
   }
 
   fn rule_of(found: &AdaptedNats) -> RuleCfg {
-    let doc: RulesDoc = toml::from_str(&found.adapted.fragment).expect("fragment");
-    doc.rules.into_values().next().expect("one rule")
+    found.adapted.rules.first().map(|(_, rule)| rule.clone()).expect("one rule")
   }
+
+  /// Every rule an adapted context derives, by label.
+  fn rules_of(found: &AdaptedNats) -> BTreeMap<String, RuleCfg> {
+    found.adapted.rules.iter().cloned().collect()
+  }
+
   #[test]
   fn adapter_errors_preserve_safe_summaries() {
     let regex_error = RegexError::Syntax("unclosed group".to_owned());
@@ -622,7 +623,7 @@ mod tests {
     let home = tempdir().unwrap();
     let root = home.path().join(".config").join("nats");
     let seed = user_seed();
-    let public = NatsSeed::from_seed(SecretString::from(seed.clone())).unwrap().public.clone();
+    let public = NatsSeed::from_seed(&SecretString::from(seed.clone())).unwrap().public.clone();
     let jwt = user_jwt(&public);
     let creds = home.path().join(".nkeys").join("user.creds");
     fs::create_dir_all(creds.parent().unwrap()).unwrap();
@@ -682,7 +683,7 @@ mod tests {
       .bytes;
     let guest = String::from_utf8(guest.clone()).unwrap();
     assert!(!guest.contains(&seed));
-    NatsSeed::from_seed(SecretString::from(guest.trim().to_string())).expect("decoy seed");
+    NatsSeed::from_seed(&SecretString::from(guest.trim().to_string())).expect("decoy seed");
     fs::write(&nkey, format!("# operator key\n{seed}\n")).unwrap();
     assert!(run(&root, home.path()).is_err(), "an nkey file without one seed fails closed");
 
@@ -700,8 +701,7 @@ mod tests {
     let root = home.path().join(".config").join("nats");
     write_context(&root, "multi", r#"{"url":"nats://a:4222,nats://b:4222","token":"real-token"}"#);
     let found = adapted(&root, home.path());
-    let doc: RulesDoc = toml::from_str(&found.adapted.fragment).expect("fragment");
-    assert_eq!(doc.rules.len(), 2, "one rule per server");
+    assert_eq!(rules_of(&found).len(), 2, "one rule per server");
     let decoy: Value = serde_json::from_str(&found.adapted.decoy).unwrap();
     assert_eq!(decoy["url"], "nats://a:4222,nats://b:4222");
     assert!(!found.adapted.decoy.contains("real-token"));
@@ -714,7 +714,7 @@ mod tests {
       r#"{"url":"nats://nats.internal:4222","nsc":"nsc://operator/account/user"}"#,
     );
     let found = adapted(&root, home.path());
-    assert!(found.adapted.fragment.is_empty(), "no credential, no grant");
+    assert!(found.adapted.rules.is_empty(), "no credential, no grant");
     let decoy: Value = serde_json::from_str(&found.adapted.decoy).unwrap();
     assert_eq!(decoy["nsc"], "nsc://operator/account/user");
   }
@@ -733,13 +733,14 @@ mod tests {
       ["/home/eng/.config/nats/context/one.json", "/home/eng/.config/nats/context/two.json"]
     );
     for (found, real) in all.iter().zip(["real-one", "real-two"]) {
-      assert!(found.adapted.fragment.contains(real));
+      let rule = rule_of(found);
+      assert!(rule.real.unwrap().expose_secret().contains(real));
       assert!(!found.adapted.decoy.contains(real));
     }
   }
 
   /// `ca` becomes arkham's CA and `cert`/`key` a decoy pair it signs. The
-  /// real files go to the grant only.
+  /// real string names the operator's own files; nothing is copied.
   #[test]
   fn tls_files_are_rewritten_with_guest_decoys() {
     let home = tempdir().unwrap();
@@ -775,13 +776,65 @@ mod tests {
       .collect();
     for real in ["REAL-CA", "REAL-CERT", "REAL-KEY"] {
       assert!(guest.iter().all(|text| !text.contains(real)), "{real} reached the guest");
-      assert!(found.adapted.materialized.iter().any(|(_, bytes)| bytes == real.as_bytes()));
     }
     let rule = rule_of(&found);
-    assert!(
-      rule.real.unwrap().expose_secret().starts_with("tls://"),
-      "tls files make the server leg tls"
+    let real = rule.real.unwrap().expose_secret().to_string();
+    assert!(real.starts_with("tls://"), "tls files make the server leg tls");
+    let query: BTreeMap<String, String> = Url::parse(&real).unwrap().query_pairs().into_owned().collect();
+    for (param, file) in [("sslrootcert", "ca.pem"), ("sslcert", "c.pem"), ("sslkey", "c.key")] {
+      assert_eq!(query.get(param), Some(&root.join(file).display().to_string()), "{param}");
+    }
+  }
+
+  /// Preparing the same sandbox again gives byte-identical decoy files: the
+  /// guest pair and the decoy seed are reused from the decoy table.
+  #[test]
+  fn adapting_again_reuses_the_guest_pair_and_decoy_seed() {
+    let home = tempdir().unwrap();
+    let root = home.path().join(".config").join("nats");
+    fs::create_dir_all(&root).unwrap();
+    let nkey = root.join("user.nk");
+    fs::write(&nkey, format!("{}\n", user_seed())).unwrap();
+    for (file, body) in [("c.pem", "REAL-CERT"), ("c.key", "REAL-KEY")] {
+      fs::write(root.join(file), body).unwrap();
+    }
+    write_context(
+      &root,
+      "demo",
+      &format!(
+        r#"{{"url":"nats://nats.internal:4222","nkey":"{}","cert":"{}","key":"{}"}}"#,
+        nkey.display(),
+        root.join("c.pem").display(),
+        root.join("c.key").display()
+      ),
     );
+    let ca = CertAuthority::generate().expect("ca");
+    let mut decoys = SandboxDecoys::new("/fixture".into());
+    let mut twice = (0..2).map(|_| adapt(&root, "/home/eng", home.path(), &ca, &mut decoys).expect("adapt"));
+    let first = twice.next().unwrap();
+    let second = twice.next().unwrap();
+    let files = |found: &[AdaptedNats]| -> Vec<(String, Vec<u8>)> {
+      found[0]
+        .adapted
+        .decoy_files
+        .iter()
+        .map(|file| (file.name.clone(), file.bytes.clone()))
+        .collect()
+    };
+    assert_eq!(files(&first), files(&second), "the decoy files are byte-identical");
+    assert_eq!(
+      first[0].adapted.decoy, second[0].adapted.decoy,
+      "the decoy context is byte-identical"
+    );
+    let reals = |found: &[AdaptedNats]| -> Vec<String> {
+      found[0]
+        .adapted
+        .rules
+        .iter()
+        .map(|(_, rule)| rule.real.as_ref().unwrap().expose_secret().to_string())
+        .collect()
+    };
+    assert_eq!(reals(&first), reals(&second), "the grant is the same");
   }
 
   #[test]
@@ -789,7 +842,7 @@ mod tests {
     let home = tempdir().unwrap();
     let root = home.path().join(".config").join("nats");
     let seed = user_seed();
-    let public = NatsSeed::from_seed(SecretString::from(seed.clone())).unwrap().public.clone();
+    let public = NatsSeed::from_seed(&SecretString::from(seed.clone())).unwrap().public.clone();
     let jwt = user_jwt(&public);
     let ssh = home.path().join(".ssh");
     fs::create_dir_all(&ssh).unwrap();
@@ -818,7 +871,7 @@ mod tests {
     let home = tempdir().unwrap();
     let root = home.path().join(".config").join("nats");
     let seed = user_seed();
-    let public = NatsSeed::from_seed(SecretString::from(seed.clone())).unwrap().public.clone();
+    let public = NatsSeed::from_seed(&SecretString::from(seed.clone())).unwrap().public.clone();
     let jwt = user_jwt(&public);
     let creds = root.join("creds");
     fs::create_dir_all(&creds).unwrap();
@@ -840,7 +893,7 @@ mod tests {
     let home = tempdir().unwrap();
     let root = home.path().join(".config").join("nats");
     let seed = user_seed();
-    let public = NatsSeed::from_seed(SecretString::from(seed.clone())).unwrap().public.clone();
+    let public = NatsSeed::from_seed(&SecretString::from(seed.clone())).unwrap().public.clone();
     let jwt = user_jwt(&public);
     let outside = home.path().join("outside.creds");
     fs::write(&outside, decorate_creds(&jwt, &seed)).unwrap();
@@ -892,7 +945,7 @@ mod tests {
     let home = tempdir().unwrap();
     let root = home.path().join(".config").join("nats");
     let seed = user_seed();
-    let public = NatsSeed::from_seed(SecretString::from(seed.clone())).unwrap().public.clone();
+    let public = NatsSeed::from_seed(&SecretString::from(seed.clone())).unwrap().public.clone();
     let jwt = user_jwt(&public);
     let creds = root.join("user.creds");
     fs::create_dir_all(&root).unwrap();
@@ -1006,7 +1059,7 @@ mod tests {
     let root = home.path().join(".config").join("nats");
     let outside = tempdir().unwrap();
     let seed = user_seed();
-    let public = NatsSeed::from_seed(SecretString::from(seed.clone())).unwrap().public.clone();
+    let public = NatsSeed::from_seed(&SecretString::from(seed.clone())).unwrap().public.clone();
     let jwt = user_jwt(&public);
     let creds = outside.path().join("user.creds");
     fs::write(&creds, decorate_creds(&jwt, &seed)).unwrap();
@@ -1046,7 +1099,7 @@ mod tests {
     let home = tempdir().unwrap();
     let root = home.path().join(".config").join("nats");
     let seed = user_seed();
-    let public = NatsSeed::from_seed(SecretString::from(seed.clone())).unwrap().public.clone();
+    let public = NatsSeed::from_seed(&SecretString::from(seed.clone())).unwrap().public.clone();
     let jwt = user_jwt(&public);
     write_context(
       &root,
@@ -1062,7 +1115,7 @@ mod tests {
     let decoy_jwt = decoy["user_jwt"].as_str().expect("decoy jwt");
     assert_ne!(decoy_seed, seed);
     assert_ne!(decoy_jwt, jwt);
-    let decoy_public = NatsSeed::from_seed(SecretString::from(decoy_seed.to_string()))
+    let decoy_public = NatsSeed::from_seed(&SecretString::from(decoy_seed.to_string()))
       .unwrap()
       .public
       .clone();
@@ -1079,7 +1132,7 @@ mod tests {
     let home = tempdir().unwrap();
     let root = home.path().join(".config").join("nats");
     let seed = user_seed();
-    let public = NatsSeed::from_seed(SecretString::from(seed.clone())).unwrap().public;
+    let public = NatsSeed::from_seed(&SecretString::from(seed.clone())).unwrap().public;
     let jwt = user_jwt(&public);
     let creds = root.join("user.creds");
     fs::create_dir_all(&root).unwrap();
@@ -1110,10 +1163,7 @@ mod tests {
     write_context(&root, "demo-a", r#"{"url":"nats://nats.internal:4222","token":"one"}"#);
     write_context(&root, "demo_a", r#"{"url":"nats://nats.internal:4222","token":"two"}"#);
     let found = run(&root, home.path()).unwrap();
-    let labels: BTreeSet<&str> = found
-      .iter()
-      .map(|item| item.adapted.fragment.lines().find(|line| line.starts_with("[rules.")).unwrap())
-      .collect();
+    let labels: BTreeSet<&str> = found.iter().map(|item| item.adapted.rules[0].0.as_str()).collect();
     assert_eq!(labels.len(), 2, "{labels:?}");
   }
 }

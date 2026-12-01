@@ -61,7 +61,7 @@ where
     server_name = Some(sni_name);
     guest_tls = Some((hello_buf, identity));
   }
-  let dialed = dial_marked(scope.upstream_host(), scope.upstream_port(), conn.fwmark).await?;
+  let dialed = dial_marked(scope.upstream_host(), scope.upstream_port(), conn.fwmark, conn.resolve).await?;
   Ok(Some(FlaggedOpen {
     guest,
     guest_head,

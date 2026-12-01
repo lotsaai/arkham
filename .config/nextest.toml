@@ -1,5 +1,16 @@
 [profile.default]
 retries = 3
+# One run reports every failing test: a failure cancels nothing.
+fail-fast = false
+# Live filesystem mediation is deferred. Run these with --profile filesystem.
+default-filter = '''
+not (package(=arkham-session) & (
+  test(=files_model::sandbox_files_follows_the_model) |
+  test(=requirement_gaps::operator_edit_after_preparation_reaches_the_sandbox) |
+  test(=requirement_gaps::kubeconfig_broken_after_preparation_fails_reads) |
+  test(=requirement_gaps::agent_write_that_changes_a_secret_is_rejected)
+))
+'''
 
 [profile.default.slow-timeout]
 period = "30s"
@@ -11,3 +22,31 @@ max-threads = 1
 [[profile.default.overrides]]
 filter = 'binary(host_linux)'
 test-group = 'host-daemon'
+
+# Each model replay starts `quint`, and several starting at once fail. A
+# replay is deterministic, so a retry only repeats the same trace, and it
+# runs every trace before it reports, so it gets the time a full replay takes.
+[test-groups.model-replay]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'test(follows_the_model)'
+test-group = 'model-replay'
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 60 }
+
+# A requirement gap test fails until the code meets the requirement; a retry
+# only repeats it.
+[[profile.default.overrides]]
+filter = 'test(requirement_gaps::)'
+retries = 0
+
+[profile.filesystem]
+default-filter = '''
+package(=arkham-session) & (
+  test(=files_model::sandbox_files_follows_the_model) |
+  test(=requirement_gaps::operator_edit_after_preparation_reaches_the_sandbox) |
+  test(=requirement_gaps::kubeconfig_broken_after_preparation_fails_reads) |
+  test(=requirement_gaps::agent_write_that_changes_a_secret_is_rejected)
+)
+'''

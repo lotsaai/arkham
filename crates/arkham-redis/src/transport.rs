@@ -5,7 +5,6 @@
 use std::path::Path;
 
 use arkham_config::{GuestTlsMode, RootCert};
-use arkham_transport::Direction;
 use arkham_transport::{
   Conn, Error as TransportError, FlaggedScope, GuestStream, Settled, TlsCache, TlsHalves, open_flagged, relay_guarded,
 };
@@ -92,15 +91,15 @@ impl RedisRoute {
     }
   }
 
-  /// Pump one settled pair: AUTH and HELLO reframe downstream, redaction
-  /// upstream.
+  /// Pump one settled pair: AUTH and HELLO reframe downstream, replies pass
+  /// through.
   async fn relay<G, S>(&self, guest: G, server: S) -> Result<(), TransportError>
   where
     G: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
   {
-    let mut downstream = Resp::new(&self.scope, &self.label, Direction::Downstream);
-    let mut upstream = Resp::new(&self.scope, &self.label, Direction::Upstream);
+    let mut downstream = Resp::new(&self.scope, &self.label);
+    let mut upstream = Resp::reply();
     relay_guarded(guest, server, &mut downstream, &mut upstream, &[], &[]).await
   }
 }

@@ -66,10 +66,12 @@ pub(crate) fn cached_leaf_mtls(
   roots
     .add(ca.cert_der().clone())
     .map_err(|err| Error::MtlsGuestRoots { source: err })?;
-  let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+  let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), arkham_pki::crypto_provider())
     .build()
     .map_err(|err| Error::MtlsGuestVerifier { source: err.into() })?;
-  let mut config = rustls::server::ServerConfig::builder()
+  let mut config = rustls::server::ServerConfig::builder_with_provider(arkham_pki::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .map_err(|source| Error::TlsVersions { source })?
     .with_client_cert_verifier(verifier)
     .with_single_cert(chain, key_der)
     .map_err(|err| Error::MtlsLeaf { source: err })?;

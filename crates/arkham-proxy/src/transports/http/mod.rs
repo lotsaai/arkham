@@ -3,5 +3,8 @@
 //! machines — everything http owns.
 
 pub(crate) mod h2;
+pub(crate) mod lease;
 pub(crate) mod machine;
+mod mint;
+mod reload;
 pub(crate) mod transport;

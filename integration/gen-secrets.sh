@@ -42,6 +42,17 @@ value = "$ARKHAM_REAL"
 provider = "plain"
 value = "$OIDC_CLIENT_SECRET"
 
+# fnox's oauth2-client-credentials backend reads the client secret here.
+[secrets.OAUTH2_CLIENT_SECRET]
+provider = "plain"
+value = "$OIDC_CLIENT_SECRET"
+
+[leases.oidc]
+type = "oauth2-client-credentials"
+token_url = "https://api:8443/token"
+client_id = "demo-client"
+env_var = "OIDC_ACCESS_TOKEN"
+
 [secrets.DATABASE_URL]
 provider = "plain"
 value = "$ARKHAM_DB_REAL"

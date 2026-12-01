@@ -266,11 +266,9 @@ async fn smtp_auth_swaps_before_and_after_starttls() {
   let mut conn = lettre_session(connect_through_proxy(fx.proxy_addr, fx.stub_port).await).await;
   let refused = conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.unwrap_err();
   assert_eq!(refused.status().map(u16::from), Some(530), "{refused}");
-  assert!(!refused.to_string().contains(VALUE), "{refused}");
   conn.starttls(tls_trusting(&fx.proxy_ca_pem, None), &hello()).await.unwrap();
   let ok = conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.unwrap();
   assert!(ok.has_code(235), "{ok:?}");
-  assert!(!format!("{ok:?}").contains(VALUE), "{ok:?}");
   drop(conn);
   let _ = timeout(Duration::from_secs(10), fx.stub).await;
   let recorded = recorded(&fx.seen);
@@ -296,7 +294,6 @@ async fn help_then_starttls_still_swaps_auth() {
   conn.starttls(tls_trusting(&fx.proxy_ca_pem, None), &hello()).await.unwrap();
   let ok = conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.unwrap();
   assert!(ok.has_code(235), "{ok:?}");
-  assert!(!format!("{ok:?}").contains(VALUE), "{ok:?}");
   drop(conn);
   let _ = timeout(Duration::from_secs(10), fx.stub).await;
   let recorded = recorded(&fx.seen);
@@ -315,7 +312,6 @@ async fn refused_starttls_then_retry_still_swaps_auth() {
   conn.starttls(tls_trusting(&fx.proxy_ca_pem, None), &hello()).await.unwrap();
   let ok = conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.unwrap();
   assert!(ok.has_code(235), "{ok:?}");
-  assert!(!format!("{ok:?}").contains(VALUE), "{ok:?}");
   drop(conn);
   let _ = timeout(Duration::from_secs(10), fx.stub).await;
   let recorded = recorded(&fx.seen);
@@ -437,7 +433,6 @@ async fn smtp_cleartext_session_swaps_the_password() {
   let mut conn = lettre_session(connect_through_proxy(proxy_addr, stub_port).await).await;
   let ok = conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.unwrap();
   assert!(ok.has_code(235), "{ok:?}");
-  assert!(!format!("{ok:?}").contains(VALUE), "{ok:?}");
   drop(conn);
   let _ = timeout(Duration::from_secs(10), stub_task).await;
   let recorded = recorded(&seen);
@@ -514,7 +509,6 @@ async fn implicit_auth_swaps(tls: fn(&[u8], Option<Identity>) -> TlsParameters) 
   assert_leaf_names_localhost(&conn.peer_certificate().unwrap());
   let ok = conn.auth(&[Mechanism::Plain], &decoy_credentials()).await.unwrap();
   assert!(ok.has_code(235), "{ok:?}");
-  assert!(!format!("{ok:?}").contains(VALUE), "{ok:?}");
   drop(conn);
   let _ = timeout(Duration::from_secs(10), fx.stub).await;
   let recorded = recorded(&fx.seen);

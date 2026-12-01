@@ -12,20 +12,20 @@ Maps the code as it is on `main`. Locations are file paths and symbol names, not
 | `arkham-postgres` | Postgres protocol crate: libpq connection-string config, pgwire greeting and SCRAM swap, transport. It depends on `arkham-transport` and never on `arkham-proxy`. | `Postgres` (`lib.rs`); `PostgresScope`, `PostgresUrl` (`config.rs`) |
 | `arkham-redis` | Redis protocol crate: connection-string config, RESP swap, transport. It depends on `arkham-transport` and never on `arkham-proxy`. | `Redis` (`lib.rs`); `RedisScope` (`config.rs`) |
 | `arkham-smtp` | SMTP protocol crate: connection-string config, AUTH swap, the cleartext opening and its `STARTTLS` upgrade, transport. It depends on `arkham-transport` and never on `arkham-proxy`. | `Smtp` (`lib.rs`); `SmtpRoute`, `SmtpScope` (`config.rs`); `SmtpWire` (`machine.rs`); `Dialogue` (`session.rs`) |
-| `arkham-config` | Config overlay, rule schema, grants, registry, decoys, OAuth flows | `AppConfig`, `RuleCfg`, `fake_for` (`config.rs`); `Grant`, `resolve`, `uri_match` (`grants/resolve.rs`); `Scheme`, `HostPat`, `EndpointScope` (`grants/scope.rs`); `Registry`, `OAuthFlow` (`registry.rs`); `Cli`, `ProxyBackend` (`cli.rs`) |
+| `arkham-config` | Config overlay, rule schema, grants, registry, decoys, the sandbox store, OAuth flows | `AppConfig`, `RuleCfg` (`config.rs`); `Decoys`, `random_decoy` (`decoys.rs`); `SandboxStore`, `Sandbox`, `SandboxDecoys`, `SandboxRecord`, `PROCESS_SANDBOX` (`sandboxes.rs`); `Material`, `Held` (`material.rs`); `Grant`, `resolve`, `uri_match` (`grants/resolve.rs`); `Scheme`, `HostPat`, `EndpointScope` (`grants/scope.rs`); `Registry`, `OAuthFlow` (`registry.rs`); `Cli`, `ProxyBackend` (`cli.rs`) |
 | `arkham-fnox` | Resolves real values from fnox | `FnoxSource`, `resolve`, `export_provider_env` |
-| `arkham-pki` | CA, leaf and client-pair minting, SSH keys | `CertAuthority`, `load_or_generate`, `generate_domain_pair`, `load_or_generate_client_pair` (`ca.rs`); `SshKey`, `load_or_generate_host_key`, `pinned_host_keys` (`ssh.rs`) |
+| `arkham-pki` | CA, leaf and client-pair minting, SSH keys | `CertAuthority`, `load_or_generate`, `generate_domain_pair`, `client_pair_pem` (`ca.rs`); `SshKey`, `load_or_generate_host_key`, `pinned_host_keys` (`ssh.rs`) |
 | `arkham-plugin` | wasmtime component hosting for HTTP rewrite hooks | `RewriteHook`, `Registry::load`, `Registry::select` |
 | `arkham-agent` | Wrapper side of `arkham agent` | `AgentArgs`; `agent` in `linux.rs` |
-| `arkham-session-protocol` | Newline-framed control messages | `RegisterRequest`, `RegisterResponse` (`Join`, `Ready`, `Rejected`), `daemon_socket_path`, `trusted_socket` |
-| `arkham-session` | Daemon-side session preparation | `prepare_session`, `PreparedSession` |
+| `arkham-session-protocol` | Newline-framed control messages | `ControlRequest` (`Register`, `Reload`), `RegisterRequest`, `ReloadScope`, `RegisterResponse` (`Join`, `Ready`, `Rejected`, `Reloaded`), `connect_daemon`, `daemon_socket_path`, `trusted_socket` |
+| `arkham-session` | Session preparation for the daemon and `serve` | `prepare_session`, `prepare_registration`, `prepare_process`, `PreparedSession`, `Registration` |
 | `arkham-sandbox` | cgroups, bubblewrap, Landlock | `spawn`, `landlock_exec` (`linux.rs`); `session_cgroup`, `host_cgroup`, `join_session`, `SessionSlot` (`cgroup.rs`); `bwrap_argv` (`plan.rs`) |
 | `arkham-launch-plan` | Launch data shared by preparation and confinement | `LaunchPlan`, `Bind` |
 | `arkham-workspace` | Project discovery, secret selection, value expansion | `project_root` (`discover.rs`); `build_expander` (`expand.rs`) |
 | `arkham-projection` | Forged twins and protected-path masks | `projection_files`, `protected_config_paths`, `projected_files` |
 | `arkham-profiles` | Profile mount selection | `profile_mounts` |
 | `arkham-paths` | Host and guest path operations | `Mount`, `translate`, `canonicalize_dir` |
-| `arkham-tool-config` | Shared adapter output types | `RewriteAdapted`, `GrantFragment`, `DecoyFile`, `render_fragment` |
+| `arkham-tool-config` | Shared adapter output types | `RewriteAdapted`, `DerivedRule`, `DecoyFile`, `held_client_tls` |
 | `arkham-tool-{git,jj,kube,talos}` | Per-tool config adapters (host config to guest decoy) | one `adapt` per crate |
 | `arkham-git-config` | Git config discovery | `resolve` |
 | `arkham-ebpf` | eBPF capture, userspace half | `run_ebpf` (`lib.rs`); `serve` (`tcp.rs`); `FlowTables` (`flow.rs`) |
@@ -61,7 +61,7 @@ flowchart TD
 |---|---|
 | `ServeStream<'a, G, S>` | `{ guest, params: CandidateParams, scope }` |
 | `Transport` | `type Scope; fn serve(&self, ServeStream<…>) -> impl Future<Output = Result<()>>` |
-| `PairCtx` | `{ grants, host, port, plugins, mint }`, built by `PairCtx::new` |
+| `PairCtx` | `{ grants, host, port, plugins, mint, known, leases }`, built by `PairCtx::new` |
 
 `transport/halves.rs` holds the TLS leg every vertical shares:
 
@@ -107,7 +107,7 @@ flowchart TD
 
 - `ProxyState.relay` and `extra_relays` are rama `TlsMitmRelay`s built by `build_relays` in `projects.rs`: one global plus one per `root_cert` bundle.
 - `HttpsTransport` (`proxy/transports/http/transport.rs`) reads the ClientHello, requires the SNI to match the CONNECT authority, takes a `MintBucket` token, dials, and hands both legs to `TlsMitmRelayService` with `SubstitutionService`.
-- `SubstitutionService` picks the machine by negotiated ALPN: `https_h2_pair` for h2, `https_pair` for http/1.1, `raw_tls_pair` otherwise, then calls `relay_guarded`.
+- `SubstitutionService` picks the machine by negotiated ALPN: `https_h2_pair` for h2, `https_pair` otherwise, then calls `relay_guarded`.
 - Only HTTP and HTTPS use boring. Every other TLS protocol uses rustls through `TlsHalves`.
 
 ### 2d. Engine and relay
@@ -118,10 +118,9 @@ flowchart TD
 | `Rewritten` | `transport/engine/wire.rs` | `Emit` / `Hold` / `Close` |
 | `Direction` | `transport/engine/wire.rs` | `Downstream` swaps fake to real, `Upstream` real to fake |
 | `CredentialPair` | `transport/engine/wire.rs` | `{ needle, replacement, label }` |
-| `eligible_pairs` | `transport/engine/scan.rs` | Grants for a scheme, host, port and direction |
-| `scan_with_tail`, `replace_bytes`, `replace_in`, `needle_safe_emit_len` | `transport/engine/scan.rs` | Hold-back scanning shared by machines |
-| `scan_close_hold` | `transport/engine/hold.rs` | Hold-back that closes the leg on a complete needle (`NeedleFound`); the AMQP, LDAP and NATS machines use it |
-| `Raw` | `transport/engine/raw.rs` | `new` (equal length), `from_pairs` (any length); holds back the longest needle minus one |
+| `eligible_pairs` | `transport/engine/scan.rs` | Request pairs (fake to real) for a scheme, host and port |
+| `scan_with_tail`, `replace_in`, `needle_safe_emit_len` | `transport/engine/scan.rs` | Hold-back scanning shared by machines |
+| `Raw` | `transport/engine/raw.rs` | `new` (request leg, equal length), `from_pairs` (any length; empty for a pass-through response leg); holds back the longest needle minus one |
 | `TcpTransport`, `splice` | `proxy/transports/tcp/transport.rs` | `splice` replays read bytes, then `copy_bidirectional` |
 | `relay_guarded` / `relay_stop` | `transport/relay.rs` | `pump_requests` and `pump_responses` run together. `relay_stop` returns both sockets as `RelayEnd::Upgrade` for STARTTLS-style upgrades. |
 
@@ -130,17 +129,19 @@ flowchart TD
 ### 2e. Grants: `arkham-config/src/grants/`
 
 - `scope.rs`: `HostPat` (`Exact`, `Wildcard`, `Any`), `Scheme` (4 variants; `arkham schemes` prints them plus the schemes protocol crates claim), `Credential`, `GuestTlsMode`, `EndpointScope` and its `FromStr`, `SshScope`, `RootCert`.
-- `resolve.rs`: `Grant` (`Token`, `Ssh`); `Grant::matches` and `endpoint`; `uri_match`; `resolve` into `ResolvedConfig`; `GrantCollector` with `claimed_connection`, `ssh`, `token`; `ConnectionRule`; `decoy_for_rule` (equal length for `tcp://`). `SshScope::covers` in `scope.rs` is the ssh lookup.
+- `resolve.rs`: `Grant` (`Token`, `Ssh`); `Grant::matches` and `endpoint`; `uri_match`; `resolve` into `ResolvedConfig`; `GrantCollector` with `claimed_connection`, `ssh`, `token`; `ConnectionRule`; `decoy_for_rule` (the rule's shape fitted to the real value's length by `fit_template`; the session's `Selection::apply_rules` gives the agent's environment the same decoy). `SshScope::covers` in `scope.rs` is the ssh lookup.
 - `RuleCfg::claimed_scheme` in `config.rs` routes the schemes protocol crates claim to `ConnectionRule`, unparsed; fnox reads the same split through `RuleCfg::is_connection_string`.
 - `mod.rs` is module declarations and re-exports only.
 
 **How a new protocol plugs in:** a protocol crate claims its schemes; config passes its rules through as `ConnectionRule`.
 
-### 2f. Fakes, OAuth, mint
+### 2f. Fakes, OAuth, leases
 
-- `fake_for(seed, pattern)` in `config.rs`: SHA-256 of the seed through a template, default `{hex:32}`. Wrappers: `Registry::decoy`, `decoy_for_rule`, `MintStore::mint`. Named contexts (kube, talos, nats) take their label from `arkham_tool_config::context_label`.
-- `OAuthFlow` (`registry.rs`) rides on `Grant::Token.oauth2`; `flow_from_oidc` and `flows_from_openapi` in `import.rs` import flows.
-- `mint_plan_for` and `mint_and_redact` (`transport/engine/scan.rs`) mint decoys for token responses through `MintStore` (`transport/mint.rs`). Only the HTTP h1 and h2 machines use it.
+- `Decoys` (`decoys.rs`) stores decoy material. It renders a decoy from the name's template on first use and replaces it only when the real value's length changes. `material` and `pair` keep adapter keys, seeds, and guest client pairs the same way. `random_decoy` renders a decoy tied to no store (`MintStore::mint`, `arkham fake --pattern`). Named contexts (kube, talos, nats) take their label from `arkham_tool_config::context_label`.
+- `SandboxStore` (`sandboxes.rs`) stores the sandbox record and global decoys under `<state_dir>/sandboxes/<sandbox-id>/`. Each project entry under `projects/<project-id>/` keeps `project.toml`, `decoys.toml`, `minted.toml`, and `requests/`. `MintedRecord` holds a decoy, grant label, and a fnox secret key or lease name and variable. It never holds the real value. `SandboxDecoys::table` selects the global or project table based on project roots and the fnox loaders for each file. `serve` and `arkham fake` share sandbox 0, project 0.
+- `Material` (`material.rs`) is a rule's key or certificate material: `File` for a path the operator's config names, `Held` for bytes an adapter read from the operator's own source, kept in memory and never written. The TLS and SSH readers in the proxy, transport and `arkham-ssh` take either.
+- `OAuthFlow` (`registry.rs`) rides on `Grant::Token.oauth2` for flows fnox has no lease for. The HTTP/1 and HTTP/2 response machines share `mint_and_redact` (`proxy/transports/http/mint.rs`). It writes issued access tokens to the explicit `access_key` and rotated refresh tokens to the rule's fnox secret through `Leases::store_secret`. `MintStore` (`transport/mint.rs`) records both sources. `flow_from_oidc` and `flows_from_openapi` in `import.rs` produce a fnox lease or a rule.
+- `Leases` (`arkham-fnox/src/leases.rs`) lists and obtains fnox leases with issuing endpoints. `LeaseTarget` (`proxy/transports/http/lease.rs`) mints decoys when answering a lease request. `proxy/minted.rs` binds persisted decoys to the current fnox values before publication and atomically rewrites the records when pairs change or recovery drops an unavailable pair.
 - `MintBucket` (`transport/mint.rs`, `ProxyState.mint`, `Conn.mint`) is the leaf-issuance burst guard (20 per 10 s), not OAuth.
 
 ### 2g. Plugins
@@ -149,7 +150,7 @@ flowchart TD
 
 ### 2h. Tool adapters (host config to guest decoy)
 
-Each `arkham-tool-*` crate exposes one `adapt` returning `RewriteAdapted` (talos returns `TalosAdapted`). `arkham_nats::adapt` returns `AdaptedNats`; `arkham_ssh::adapt` returns `RewriteAdapted`. `arkham-session` calls them while preparing a session. Their grant fragments are written under `GRANTS_STATE_DIR` and merged before `grants::resolve`.
+Each `arkham-tool-*` crate exposes one `adapt` returning `RewriteAdapted` (talos returns `TalosAdapted`). `arkham_nats::adapt` returns `AdaptedNats`; `arkham_ssh::adapt` returns `RewriteAdapted`. `arkham-session` calls them while preparing a session. Their derived rules hold real material as `Material::Held` and join the config before `grants::resolve`; their decoy material comes from the table selected by the rule's declaring file.
 
 ### 2i. Protocol crates: `transport/protocol.rs`
 
@@ -167,12 +168,12 @@ The face lists the crates in `PROTOCOLS` (`src/main.rs`) and passes their scheme
 | Protocol | Proxy files | Path | Notes |
 |---|---|---|---|
 | http | `http/transport.rs`, `http/machine.rs` | `HttpTransport` → `http_pair` → `relay_guarded` | No grant: `raw_tcp_pair` |
-| https | `http/transport.rs`, `http/machine.rs`, `http/h2.rs` | rama/boring, §2c | Mint and plugins |
+| https | `http/transport.rs`, `http/machine.rs`, `http/h2.rs` | rama/boring, §2c | Leases and plugins |
 | tcp | `tcp/` | `TcpTransport` → `Raw` → `relay_guarded` | Reference implementation |
 | ssh | `crates/arkham-ssh` | `Route::serve` → SSH-2.0 banner or `splice` → russh on both legs | Own crate, with the ssh config adapter. No `TlsHalves`, no engine. Own `DashMap` key cache |
 | postgres | `crates/arkham-postgres` | `Route::serve` → `read_guest_opening`, `request_upstream_tls` → `settle` → `auth::settle` → `relay_guarded` | Own crate. ALPN `postgresql`; `client_builder` uses `EgressCertVerifier` for libpq sslmodes |
 | redis | `crates/arkham-redis` | `Route::serve` → `open_flagged` → `settle` → `relay_guarded` | Own crate |
-| smtp | `crates/arkham-smtp` | `Route::serve` → `open_flagged` → `settle` → `Dialogue::open` (cleartext guest) or `Dialogue::relay` | Own crate. `STARTTLS` upgrades inside the opening; replies redact through `Raw::from_pairs` |
+| smtp | `crates/arkham-smtp` | `Route::serve` → `open_flagged` → `settle` → `Dialogue::open` (cleartext guest) or `Dialogue::relay` | Own crate. `STARTTLS` upgrades inside the opening; replies pass unchanged |
 | ldap | `crates/arkham-ldap` | `Route::serve` → `open_flagged` → `relay_stop` → StartTLS, or `settle` → `relay_guarded` | Own crate. A cleartext opening reads only the first message to recognize `StartTLS` |
 | amqp | `crates/arkham-amqp` | `Route::serve` → `open_flagged` → `settle` → `relay_guarded` | Own crate. No in-band upgrade; each string's scheme states its leg |
 | nats | `crates/arkham-nats` | `Route::serve` → `after_info` (cleartext INFO, then `connect_server` on `tls://`) or `handshake_first` → `relay_guarded` | Own crate, with the NATS CLI context adapter. Not on `FlaggedScope`: the server speaks first |
@@ -215,7 +216,7 @@ flowchart LR
   E -->|Route| R["protocol crate Route"]
 ```
 
-`expect` checks the protocol-crate routes first, then https, http and tcp endpoints, and otherwise splices. CONNECT with no grant is spliced in `dispatch` before `serve_connect_stream`. `serve_captured_stream` selects the session's snapshot with `Projects::snapshot_for(cgroup)`; cgroup 0 or an unknown id uses the process-level snapshot.
+`expect` checks the protocol-crate routes first, then https, http and tcp endpoints, and otherwise splices. CONNECT with no grant is spliced in `dispatch` before `serve_connect_stream`. `serve_captured_stream` selects the session's snapshot with `ProxyState::attributed(cgroup)`, which also hands it a receiver that ends the connection when the project is unregistered; cgroup 0 or an unknown id uses the process-level snapshot and no receiver.
 
 A granted HTTPS request captured by eBPF:
 
@@ -233,7 +234,7 @@ sequenceDiagram
   K->>T: redirect to loopback :15000
   T->>T: flows.original, live_cgroup, retained_cgroup
   T->>P: serve_captured_stream(cgroup, dest)
-  P->>P: snapshot_for(cgroup), expect → Tls
+  P->>P: attributed(cgroup), expect → Tls
   P->>H: serve(ServeStream)
   H->>H: read_client_hello, mint.allow
   H->>U: dial_marked
@@ -251,9 +252,9 @@ The explicit path is the same from `expect` on, after `dispatch` reads the CONNE
 
 ## 5. Processes
 
-`arkham serve` (`main.rs` `serve`) resolves config, fnox and grants, builds `ProxyState`, binds the explicit listener and the handoff socket, and serves both. With `--proxy-backend ebpf` it runs `run_ebpf` beside them under `with_capture`, which ends the process if capture dies.
+`arkham serve` (`main.rs` `serve`) loads config, prepares its own project (`sandboxes/0/projects/0`) through `prepare_process`, which is the daemon's preparation, adapters included, run on the config it loaded, then builds `ProxyState`, binds the explicit listener and the handoff socket, and serves both. With `--proxy-backend ebpf` it runs `run_ebpf` beside them under `with_capture`, which ends the process if capture dies.
 
-`arkham daemon` (`host.rs` `host::run`) starts `ProxyState` with no grants, binds the explicit listener and the control socket, attaches capture at `host_cgroup()` under `with_capture`, and accepts `arkham agent` registrations. Each session's grants live in `ProxyState.projects`, keyed by cgroup id.
+`arkham daemon` restores sandboxes with live recorded wrappers while they are frozen. `HostSandboxes` in `host/sandboxes.rs` prepares their project registrations, and `run_host_capture` attaches to the daemon's `arkham-host` subtree and any restored sandboxes in older scopes. Capture readiness allows prepared sandboxes to thaw. A sandbox whose preparation fails stays frozen until a successful reload. Clean shutdown freezes live sandboxes before capture detaches. The installed systemd unit also runs `arkham daemon freeze` after the daemon exits. The last wrapper's exit removes the subtree, its registrations, and its stored decoys.
 
 ## 6. `arkham agent`: registration and launch
 
@@ -266,11 +267,10 @@ sequenceDiagram
   W->>D: connect control socket
   D->>D: check peer uid, pid, starttime, cgroup, refuse confined peers
   W->>D: RegisterRequest{cwd, profile, env}
-  D->>D: project_root, write session ca.pem
-  D->>D: prepare_session: adapters, fnox, grants, LaunchPlan
-  D->>D: session_cgroup(pid, starttime)
-  D->>P: register_project(cgroup id, grants)
-  D->>W: Join{cgroup}
+  D->>D: Find a sandbox by scope or discover its project roots
+  D->>D: On open, prepare and register every leaf sequentially
+  D->>D: Pick the deepest project and record the wrapper
+  D->>W: Join{project cgroup}
   W->>W: join_session
   W->>D: activate
   D->>W: Ready{plan}
@@ -278,10 +278,10 @@ sequenceDiagram
   S->>S: Landlock fully enforced, exec agent
   S-->>W: agent exits
   W->>W: restore cgroup placement
-  D->>P: drop_registration
+  D->>P: Unregister all leaves on last wrapper exit
 ```
 
-The daemon keeps real credentials and materialised adapter files in private session storage. The launcher gets decoys, the CA certificate, and mount instructions; the plan reaches bwrap through a memfd. Protected paths hide the daemon's credential storage from the guest. Compose is used by integration fixtures only.
+The daemon keeps real credentials in memory only and retrieves them from fnox. The store holds sandbox and project records, decoys, and fnox references. Project scratch directories hold projected decoy files. The launcher gets decoys, the CA certificate, and mount instructions. Protected paths hide daemon config and CA files from the guest.
 
 ## 7. Runtime and dependency notes
 

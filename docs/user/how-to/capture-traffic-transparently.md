@@ -47,7 +47,7 @@ A `tcp://` entry requires an explicit port. Plain HTTP capture identifies the co
 
 Only connected UDP is captured. These datagrams are relayed unchanged, without substitution. Unconnected `sendto` traffic, including typical DNS, is not captured.
 
-Connections with no matching grant are spliced byte for byte. The client sees the real upstream certificate and the decoy travels untouched.
+Connections with no matching grant swap nothing toward the server. Their TLS is terminated with arkham's leaf and their HTTP responses are redacted; other bytes are copied unchanged. The decoy travels untouched.
 
 ## 4. Tear down
 

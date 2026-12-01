@@ -1,175 +1,189 @@
 {
-  "version": 2,
   "skills": {
     "cargo-workflows": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/cargo-workflows/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "5963388a763dde947458d9d43dacc7e660e84a6c31210bb7fb81239f12419034",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/cargo-workflows/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "clang": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/compilers/clang/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "ea70d1728c4fbaa94ee71d457e1aa1a8a985dfd940fa0a8f8bc7fdab5ab8097f",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/compilers/clang/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "cmake": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/build-systems/cmake/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "73b0f1e334e5e5d5cb50460fa71e35e6029fab5f56a4a91b83a5d0af597d7a52",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/build-systems/cmake/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "ebpf": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/observability/ebpf/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "a09963c72f04cf80dc617b123ef8728dd57c51ceb454ebfb07f1983e8687856f",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/observability/ebpf/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "ebpf-rust": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/observability/ebpf-rust/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "cbf5e8219f17100c38f5208959bd02c6dd8f26ffcaa3fa18c1d9ee0d47e4f726",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
-    },
-    "microsandbox": {
-      "source": "superradcompany/skills",
-      "commit": "dbb7009abc1c0399926d53f4ec728ad39f3e6c4d",
-      "sourceType": "github",
-      "skillPath": "microsandbox/SKILL.md",
-      "computedHash": "dda65e8d3c367e1aa48fcc8d3aa96333963cc5ac73cb04555b3ecc5a09db4d35"
+      "skillPath": "skills/observability/ebpf-rust/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "quint-execute-spec": {
-      "source": "quint-co/quint-llm-kit",
       "commit": "cc75369f741af7d490936f82002c2d28e3b3d78d",
-      "sourceType": "github",
+      "computedHash": "e83848d7759cc266f461e42bafc1b029980166fd660826530f0ff41b9d69039f",
       "skillPath": "quint-llm-kit-plugin/skills/quint-execute-spec/SKILL.md",
-      "computedHash": "e83848d7759cc266f461e42bafc1b029980166fd660826530f0ff41b9d69039f"
+      "source": "quint-co/quint-llm-kit",
+      "sourceType": "github"
     },
     "quint-lang": {
-      "source": "quint-co/quint-llm-kit",
       "commit": "cc75369f741af7d490936f82002c2d28e3b3d78d",
-      "sourceType": "github",
+      "computedHash": "e5ad207a307824a18751c62a185f97604069e95ebddb34c39d1151c24ac6e6a3",
       "skillPath": "quint-llm-kit-plugin/skills/quint-lang/SKILL.md",
-      "computedHash": "e5ad207a307824a18751c62a185f97604069e95ebddb34c39d1151c24ac6e6a3"
+      "source": "quint-co/quint-llm-kit",
+      "sourceType": "github"
     },
     "quint-modeling": {
-      "source": "quint-co/quint-llm-kit",
       "commit": "cc75369f741af7d490936f82002c2d28e3b3d78d",
-      "sourceType": "github",
+      "computedHash": "736e38ba7b3cf6e67cb4932194a125f8a8635ee78759b0dea60b4cd314e21757",
       "skillPath": "quint-llm-kit-plugin/skills/quint-modeling/SKILL.md",
-      "computedHash": "736e38ba7b3cf6e67cb4932194a125f8a8635ee78759b0dea60b4cd314e21757"
+      "source": "quint-co/quint-llm-kit",
+      "sourceType": "github"
     },
     "rust-async-internals": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/rust-async-internals/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "81cfb0d6b32cb4670124adbdb9fd53d59f8f4f9ddeab95427ce61a5e5495ebdf",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/rust-async-internals/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
+    },
+    "rust-best-practices": {
+      "commit": "355776404b0a115df476401f86e3cbe2bc9cd15d",
+      "computedHash": "98f6198b1bc00ccd4d81bfee80c496b43d4dbea4b4ce0635aa539b4351d103bb",
+      "skillPath": "skills/rust-best-practices/SKILL.md",
+      "source": "morganlinton/BeautifulRust",
+      "sourceType": "github"
     },
     "rust-build-times": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/rust-build-times/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "453a8723e7f2ce9d76d31b3aba2640c6f6df2510ff9265e837ef0e3676f05842",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/rust-build-times/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "rust-cross": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/rust-cross/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "22fc709fe2ca22fcd9bc62420a7436f6e72573e8469645fe07bfc53ac42309a9",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/rust-cross/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "rust-debugging": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/rust-debugging/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "5dc5d63379175c3c8b880f638ca3141b2f777c706f248dbc68efe49168d5bf46",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/rust-debugging/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "rust-expert": {
-      "source": "https://code.lotsa.ai/casualjim/agent-skills.git",
-      "sourceUrl": "https://code.lotsa.ai/casualjim/agent-skills.git",
       "commit": "a92aa541def80109095b12c69de7d08b00142183",
-      "sourceType": "git",
+      "computedHash": "ab3492215f1b60a486ee8e0b0b1289cb0046806ff8b3f412e4c8e117120c8a7b",
       "skillPath": "skills/rust-expert/SKILL.md",
-      "computedHash": "ab3492215f1b60a486ee8e0b0b1289cb0046806ff8b3f412e4c8e117120c8a7b"
+      "source": "https://code.lotsa.ai/casualjim/agent-skills.git",
+      "sourceType": "git",
+      "sourceUrl": "https://code.lotsa.ai/casualjim/agent-skills.git"
     },
     "rust-ffi": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/rust-ffi/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "bd24627ccc0b1e20a0ca40b8f7e959df45b79e29d13b2d6562b50445409033bc",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/rust-ffi/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "rust-no-std": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/rust-no-std/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "7a9bcdeab9ead10d4db1ff6c15607fcb6e3597cb0e9a261e605e352da76ddce7",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/rust-no-std/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
+    },
+    "rust-port": {
+      "commit": "355776404b0a115df476401f86e3cbe2bc9cd15d",
+      "computedHash": "b125be23ffeac1c4b67d018282f60acee159a228a83d6aebfc4848dd3d3c2efa",
+      "skillPath": "skills/rust-port/SKILL.md",
+      "source": "morganlinton/BeautifulRust",
+      "sourceType": "github"
     },
     "rust-profiling": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/rust-profiling/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "b6bea637f15a899156b80ec98853399848eb49129d257bc1a44f51e00dd62cd5",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/rust-profiling/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
+    },
+    "rust-review": {
+      "commit": "355776404b0a115df476401f86e3cbe2bc9cd15d",
+      "computedHash": "cfdcb4748dcfa700a8007cc52469cc8bf879dadbc020799fe05d13262dd62ec3",
+      "skillPath": "skills/rust-review/SKILL.md",
+      "source": "morganlinton/BeautifulRust",
+      "sourceType": "github"
     },
     "rust-sanitizers-miri": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/rust-sanitizers-miri/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "5c63af85829183c225826c164c8fe7998d821aae913c7bb4c02f706ad66e5398",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/rust-sanitizers-miri/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "rust-security": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/rust-security/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "03d4dbc3028696253de3a25f0b36abc81d5e1f90507ba6a2ac6f66efa521f31e",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/rust-security/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "rust-skills": {
-      "source": "leonardomso/rust-skills",
-      "sourceType": "github",
-      "skillPath": "SKILL.md",
+      "commit": "0e94a9e517cb2539bfd30694f5d785f610c27374",
       "computedHash": "eb4cf75480d31d48bd1ff4f4ac7d9eabe19b50e294d3166fc558b9d8adf526c4",
-      "commit": "0e94a9e517cb2539bfd30694f5d785f610c27374"
+      "skillPath": "SKILL.md",
+      "source": "leonardomso/rust-skills",
+      "sourceType": "github"
     },
     "rust-unsafe": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/rust-unsafe/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "89f47691380ae37547be09b13b4615b23dea72a17dde07ef19622143e978dcf5",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/rust-unsafe/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "rustc-basics": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/rust/rustc-basics/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "caa923b189bd5aa6f07da7a3b495f636b45e819ac3a0d0a8cba1c5cce84048e0",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/rust/rustc-basics/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "wasm-wasmtime": {
-      "source": "mohitmishra786/low-level-dev-skills",
-      "sourceType": "github",
-      "skillPath": "skills/runtimes/wasm-wasmtime/SKILL.md",
+      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10",
       "computedHash": "3d4a8b1737a50ca4f5bc4b6e9c54dc71e9a036638f8847f144761dd112409b94",
-      "commit": "18f29518a47fda070e6ec1268cb577692fae9a10"
+      "skillPath": "skills/runtimes/wasm-wasmtime/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
     },
     "write-rust": {
-      "source": "https://code.lotsa.ai/casualjim/agent-skills.git",
-      "sourceUrl": "https://code.lotsa.ai/casualjim/agent-skills.git",
       "commit": "447df2a1ee866962e464c86312376fc6de5810a3",
-      "sourceType": "git",
+      "computedHash": "4a3a32832de66ae49f8b80e0438ef0d9ee2d99f29097ddefaa62109fbf818852",
       "skillPath": "skills/write-rust/SKILL.md",
-      "computedHash": "4a3a32832de66ae49f8b80e0438ef0d9ee2d99f29097ddefaa62109fbf818852"
+      "source": "https://code.lotsa.ai/casualjim/agent-skills.git",
+      "sourceType": "git",
+      "sourceUrl": "https://code.lotsa.ai/casualjim/agent-skills.git"
     }
-  }
+  },
+  "version": 2
 }

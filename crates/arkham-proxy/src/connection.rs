@@ -1,7 +1,7 @@
 //! Connection layer: guest adapters and the egress client-auth policy.
 //! Knows bytes and TLS; nothing of wire formats.
 
-use std::path::{Path, PathBuf};
+use std::io::Error as IoError;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::task::{Context, Poll};
@@ -20,7 +20,7 @@ use rustls::pki_types::{CertificateDer, pem::Error as PemError};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use arkham_config::{EndpointScope, GuestTlsMode};
+use arkham_config::{EndpointScope, GuestTlsMode, Material};
 use arkham_transport::client_identity;
 
 use crate::Error;
@@ -40,7 +40,7 @@ impl<S> GuestIo<S> {
       source: err,
     })?;
     let extensions = Extensions::new();
-    extensions.insert(ConnectorTarget(HostWithPort::new(host, port)));
+    extensions.insert(ConnectorTarget::Authority(HostWithPort::new(host, port)));
     Ok(Self { inner, extensions })
   }
 
@@ -127,42 +127,52 @@ fn mtls_policy(store: &X509Store, auth: Option<ClientAuth>) -> Result<TlsMitmCli
 /// Failure loading an upstream CA bundle for one entry's extra egress trust.
 #[derive(Debug, Error)]
 pub enum TrustAnchorsError {
-  /// The bundle file could not be read.
-  #[error("read `{path}`: {source}")]
+  /// The bundle could not be read.
+  #[error("read {material}: {source}")]
   Read {
-    /// Bundle path that failed to read.
-    path: PathBuf,
+    /// Bundle that failed to read.
+    material: Material,
     /// The read failure.
     #[source]
-    source: std::io::Error,
+    source: IoError,
   },
-  /// The bundle file holds no parseable PEM certificates.
-  #[error("certificate `{path}`: {source}")]
+  /// The bundle holds no parseable PEM certificates.
+  #[error("certificate {material}: {source}")]
   Parse {
-    /// Bundle path that failed to parse.
-    path: PathBuf,
+    /// Bundle that failed to parse.
+    material: Material,
     /// The parse failure.
     #[source]
     source: PemError,
   },
-  /// The bundle file holds zero certificates.
-  #[error("`{path}` holds no certificates")]
+  /// The bundle holds zero certificates.
+  #[error("{material} holds no certificates")]
   Empty {
-    /// Empty bundle path.
-    path: PathBuf,
+    /// Empty bundle.
+    material: Material,
   },
 }
 
 /// Load an upstream CA bundle for one entry's extra egress trust: the PEM
-/// certificates at `path`, additive to the global egress trust. Only the
-/// entry names this bundle; nothing invents one.
-pub(crate) fn trust_anchors(path: &Path) -> Result<Vec<CertificateDer<'static>>, TrustAnchorsError> {
-  let bytes = std::fs::read(path).map_err(|source| TrustAnchorsError::Read { path: path.into(), source })?;
-  let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bytes)
-    .collect::<Result<_, _>>()
-    .map_err(|source| TrustAnchorsError::Parse { path: path.into(), source })?;
+/// certificates `material` holds, additive to the global egress trust. Only
+/// the entry or the operator's `root_certs` names this bundle; nothing
+/// invents one.
+pub(crate) fn trust_anchors(material: &Material) -> Result<Vec<CertificateDer<'static>>, TrustAnchorsError> {
+  let bytes = material.read().map_err(|source| TrustAnchorsError::Read {
+    material: material.clone(),
+    source,
+  })?;
+  let chain: Vec<CertificateDer<'static>> =
+    CertificateDer::pem_slice_iter(&bytes)
+      .collect::<Result<_, _>>()
+      .map_err(|source| TrustAnchorsError::Parse {
+        material: material.clone(),
+        source,
+      })?;
   if chain.is_empty() {
-    return Err(TrustAnchorsError::Empty { path: path.into() });
+    return Err(TrustAnchorsError::Empty {
+      material: material.clone(),
+    });
   }
   Ok(chain)
 }

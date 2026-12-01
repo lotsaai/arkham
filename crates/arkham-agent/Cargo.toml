@@ -13,8 +13,6 @@ arkham-paths = { workspace = true }
 arkham-sandbox = { workspace = true }
 arkham-session-protocol = { workspace = true }
 clap = { workspace = true }
-rustix = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 tracing = { workspace = true }

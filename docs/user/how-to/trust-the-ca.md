@@ -1,8 +1,8 @@
 # How to trust the arkham CA
 
-This guide shows you how to make a client or container trust arkham's certificate authority, which is required for any granted HTTPS connection to be intercepted. You need `arkham ca` to have run at least once.
+This guide shows you how to make a client or container trust arkham's certificate authority, which arkham's TLS termination requires. You need `arkham ca` to have run at least once.
 
-Without trust, arkham still captures and splices the connection, but TLS termination on a granted host fails the handshake. With trust, arkham terminates TLS with a per-domain leaf certificate signed by the CA, substitutes, and re-encrypts.
+arkham terminates TLS on granted HTTPS hosts and on every connection no grant covers, with a per-domain leaf certificate signed by the CA. Without trust, those handshakes fail. With trust, arkham substitutes where a grant allows, redacts HTTP responses, and re-encrypts.
 
 ## 1. Generate the CA
 

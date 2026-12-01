@@ -172,7 +172,9 @@ jobs:
         run: cargo release ${{ steps.version.outputs.next_version }} --no-confirm --no-publish --no-push --execute
       - name: Push release commit with GITHUB_TOKEN
         run: |
-          git config --unset-all http.https://github.com/.extraheader || true
+          if git config --name-only --get-regexp '^http\.https://github\.com/\.extraheader$'; then
+            git config --unset-all http.https://github.com/.extraheader
+          fi
           git remote set-url origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           git push origin HEAD
       - name: Mint release App token
@@ -185,6 +187,8 @@ jobs:
         env:
           TAG_NAME: v${{ steps.version.outputs.next_version }}
         run: |
-          git config --unset-all http.https://github.com/.extraheader || true
+          if git config --name-only --get-regexp '^http\.https://github\.com/\.extraheader$'; then
+            git config --unset-all http.https://github.com/.extraheader
+          fi
           git remote set-url origin "https://x-access-token:${{ steps.app-token.outputs.token }}@github.com/${{ github.repository }}.git"
           git push origin "refs/tags/${TAG_NAME}"

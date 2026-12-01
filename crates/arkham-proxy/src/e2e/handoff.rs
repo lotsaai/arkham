@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt as _;
@@ -118,13 +119,13 @@ async fn v1_tcp4_then_tls_substitutes_by_sni() {
       port: stub_port,
       client_cert: None,
       client_key: None,
-      root_cert: Some(bundle),
+      root_cert: Some(bundle.into()),
       guest_tls: GuestTlsMode::Tls,
     }],
     pattern: None,
     oauth2: None,
   }];
-  let state = test_state_with(grants, &ca);
+  let state = test_state_resolving(grants, &ca, SNI);
   let bind = listen(state).await;
   let stub_task = tokio::spawn(async move {
     let (conn, peer) = stub.accept().await.unwrap();
@@ -196,7 +197,7 @@ async fn rejected_preambles_close_without_dial() {
 async fn silent_peer_stays_open_until_handshake_budget() {
   install_crypto_provider();
   let ca = CertAuthority::generate().unwrap();
-  let state = test_state_with_budget(Vec::new(), Vec::new(), &ca, 1);
+  let state = test_state_with_budget(Vec::new(), Vec::new(), &ca, 1, BTreeMap::new());
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let bind = listen(state).await;
   let mut client = UnixStream::connect(&bind.path).await.unwrap();

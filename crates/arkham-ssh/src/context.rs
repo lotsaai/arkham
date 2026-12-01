@@ -10,13 +10,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use arkham_config::{HostSshCfg, IfMissing};
+use arkham_config::{Held, HostSshCfg, IfMissing, Material, SandboxDecoys};
 use arkham_paths::{host_identity_path, mirror_container_path};
 use arkham_pki::SshKey;
-
-use arkham_tool_config::{DecoyFile, GRANTS_STATE_DIR, GrantFragment, RewriteAdapted, render_fragment, rewrite_label};
+use arkham_tool_config::{DecoyFile, DerivedRule, Error as ToolError, RewriteAdapted, origin, rewrite_label};
 
 use crate::Result;
 
@@ -57,10 +56,10 @@ impl HostBlock {
   }
 }
 
-/// Map an ssh config onto one grant fragment per mappable `Host` block, plus
+/// Map an ssh config onto one derived rule per mappable `Host` block, plus
 /// the agent's decoy twin files. The first entry carries the decoy document
 /// (the config verbatim) and every decoy file; each entry carries its own
-/// fragment and key blobs.
+/// rule, which holds the real identity in memory.
 ///
 /// Real-world ssh configs are often not fully valid: a block an
 /// `Include`/`Match` directive, a second `IdentityFile`, `ProxyJump`,
@@ -68,10 +67,13 @@ impl HostBlock {
 /// with a warning, and the mappable blocks still derive. Only key minting
 /// failures are errors.
 ///
+/// Each decoy key is kept in the sandbox's decoy table, so preparing the
+/// same sandbox again gives the same decoy files.
+///
 /// # Errors
 ///
-/// Returns an error when a decoy key cannot be minted.
-pub fn adapt(source: &Path, content: &[u8], home: &str, host_home: &Path) -> Result<Vec<RewriteAdapted>> {
+/// Returns an error when a decoy key cannot be read or minted.
+pub fn adapt(source: &Path, content: &[u8], home: &str, host_home: &Path, decoys: &mut SandboxDecoys) -> Result<Vec<RewriteAdapted>> {
   let blocks = parse(content);
   let mut adapted: Vec<RewriteAdapted> = Vec::new();
   for block in &blocks {
@@ -97,53 +99,44 @@ pub fn adapt(source: &Path, content: &[u8], home: &str, host_home: &Path) -> Res
         continue;
       }
     };
-    let decoy = SshKey::generate()?;
-    let decoy_line = decoy.public_line()?;
-    let fragment = render_fragment(
-      source,
-      &label,
-      &GrantFragment {
-        env: label.to_uppercase().replace('-', "_"),
-        registry: false,
-        allow: vec![entry.clone()],
-        value: None,
-        real: None,
-        generated: false,
-        if_missing: Some(IfMissing::Ignore),
-        tls: BTreeMap::new(),
-        ssh: BTreeMap::from([(
-          entry,
-          HostSshCfg {
-            identity: Some(PathBuf::from(format!(
-              "{GRANTS_STATE_DIR}/rules.d/{BLOB_PREFIX_SSH}{label}.identity"
-            ))),
-            guest_key: Some(PathBuf::from(format!(
-              "{GRANTS_STATE_DIR}/rules.d/{BLOB_PREFIX_SSH}{label}.guest_key"
-            ))),
-          },
-        )]),
-      },
-    )?;
-    let decoy_key = decoy.to_openssh()?;
     let Some(container) = mirror_container_path(identity, host_home, home) else {
       tracing::warn!(config = %source.display(), host = %host, identity = %identity, "ssh block skipped: the identity does not mirror under the container home");
       continue;
     };
-    let decoy_files = vec![DecoyFile {
-      name: format!("{BLOB_PREFIX_SSH}{label}.decoy-key"),
-      bytes: decoy_key.into_bytes(),
-      container,
-    }];
-    let entry = RewriteAdapted {
-      fragment,
-      decoy: String::new(),
-      materialized: vec![
-        (format!("{BLOB_PREFIX_SSH}{label}.identity"), real.into_bytes()),
-        (format!("{BLOB_PREFIX_SSH}{label}.guest_key"), decoy_line.into_bytes()),
-      ],
-      decoy_files,
+    let decoy_name = format!("{BLOB_PREFIX_SSH}{label}.decoy-key");
+    let origin = origin(source)?;
+    let decoy_key = decoys
+      .table(&origin)
+      .map_err(|source| ToolError::Origin(Box::new(source)))?
+      .material(&decoy_name, || SshKey::generate()?.to_openssh())?;
+    let decoy_line = SshKey::from_openssh(&decoy_key)?.public_line()?;
+    let rule = DerivedRule {
+      env: label.to_uppercase().replace('-', "_"),
+      registry: false,
+      allow: vec![entry.clone()],
+      value: None,
+      real: None,
+      generated: false,
+      if_missing: Some(IfMissing::Ignore),
+      tls: BTreeMap::new(),
+      ssh: BTreeMap::from([(
+        entry,
+        HostSshCfg {
+          identity: Some(Material::Held(Held::new(format!("{label}.identity"), real.into_bytes()))),
+          guest_key: Some(Material::Held(Held::new(format!("{label}.guest_key"), decoy_line.into_bytes()))),
+        },
+      )]),
+      origin,
     };
-    adapted.push(entry);
+    adapted.push(RewriteAdapted {
+      rules: vec![(label, rule.into())],
+      decoy: String::new(),
+      decoy_files: vec![DecoyFile {
+        name: decoy_name,
+        bytes: decoy_key.into_bytes(),
+        container,
+      }],
+    });
   }
   if let Some(first) = adapted.first_mut() {
     // The decoy config is the source verbatim under one global option:
@@ -202,7 +195,7 @@ fn parse(content: &[u8]) -> Vec<HostBlock> {
 
 #[cfg(test)]
 mod tests {
-  use std::fmt::Write as _;
+  use arkham_config::RuleCfg;
 
   use super::*;
 
@@ -218,8 +211,48 @@ mod tests {
     (dir, real)
   }
 
+  fn adapt_with(dir: &tempfile::TempDir, config: &str, decoys: &mut SandboxDecoys) -> Vec<RewriteAdapted> {
+    adapt(
+      &dir.path().join(".ssh").join("config"),
+      config.as_bytes(),
+      "/home/agent",
+      dir.path(),
+      decoys,
+    )
+    .unwrap()
+  }
+
   fn adapt_in(dir: &tempfile::TempDir, config: &str) -> Vec<RewriteAdapted> {
-    adapt(Path::new("/home/ivan/.ssh/config"), config.as_bytes(), "/home/agent", dir.path()).unwrap()
+    adapt_with(dir, config, &mut SandboxDecoys::new("/fixture".into()))
+  }
+
+  /// The one rule an adapted entry derives.
+  fn rule(entry: &RewriteAdapted) -> &RuleCfg {
+    let [(_, rule)] = entry.rules.as_slice() else {
+      panic!("one rule per block, got {:?}", entry.rules);
+    };
+    rule
+  }
+
+  /// The text a rule's ssh key material holds for `entry`.
+  fn key_text(rule: &RuleCfg, entry: &str, identity: bool) -> String {
+    let ssh = &rule.ssh[entry];
+    let material = if identity { &ssh.identity } else { &ssh.guest_key };
+    let material = material.as_ref().unwrap();
+    assert_eq!(material.path(), None, "the key is held in memory, never a file");
+    String::from_utf8(material.read().unwrap().into_owned()).unwrap()
+  }
+
+  #[test]
+  fn adapting_again_reuses_the_decoy_key() {
+    let (dir, _) = host_home_with_key();
+    let mut decoys = SandboxDecoys::new("/fixture".into());
+    let first = adapt_with(&dir, CONFIG, &mut decoys);
+    let second = adapt_with(&dir, CONFIG, &mut decoys);
+    let bytes = |adapted: &[RewriteAdapted]| -> Vec<Vec<u8>> { adapted[0].decoy_files.iter().map(|file| file.bytes.clone()).collect() };
+    assert_eq!(bytes(&first), bytes(&second), "the decoy files are byte-identical");
+    let guest = |adapted: &[RewriteAdapted]| key_text(rule(&adapted[0]), "ssh://git.example", false);
+    assert_eq!(guest(&first), guest(&second), "the guest key is the same");
   }
 
   #[test]
@@ -233,36 +266,12 @@ mod tests {
       "the decoy config is the source under the accept-new option: {}",
       entry.decoy
     );
-    assert_eq!(entry.materialized.len(), 2);
-    let names: Vec<&String> = entry.materialized.iter().map(|(name, _)| name).collect();
-    assert!(names.iter().all(|name| name.starts_with("ssh-")), "{names:?}");
-
-    let mut out = String::new();
-    let _ = writeln!(out, "{}", entry.fragment);
-    let doc: toml::Value = toml::from_str(&out).unwrap();
-    let rule = doc.get("rules").unwrap().get("home-ivan-ssh-config-git-example").unwrap();
-    assert_eq!(
-      rule.get("allow").unwrap().as_array().unwrap()[0].as_str().unwrap(),
-      "ssh://git.example"
-    );
-    assert_eq!(rule.get("if_missing").unwrap().as_str().unwrap(), "ignore");
-    let ssh = rule.get("ssh").unwrap().get("ssh://git.example").unwrap();
-    assert!(
-      ssh
-        .get("identity")
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .ends_with("/rules.d/ssh-home-ivan-ssh-config-git-example.identity")
-    );
-
-    let identity = entry
-      .materialized
-      .iter()
-      .find(|(name, _)| name.ends_with(".identity"))
-      .map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap())
-      .unwrap();
-    assert_eq!(identity, real.to_openssh().unwrap(), "the state blob is the real key");
+    let (label, rule) = &entry.rules[0];
+    assert!(label.ends_with("-ssh-config-git-example"), "{label}");
+    assert_eq!(rule.allow, ["ssh://git.example"]);
+    assert_eq!(rule.if_missing, IfMissing::Ignore);
+    let identity = key_text(rule, "ssh://git.example", true);
+    assert_eq!(identity, real.to_openssh().unwrap(), "the rule holds the real key");
     let decoy_key = entry.decoy_files.iter().find(|file| file.name.ends_with(".decoy-key")).unwrap();
     assert_eq!(decoy_key.container, "/home/agent/.ssh/id_ed25519");
     let decoy = SshKey::from_openssh(&String::from_utf8(decoy_key.bytes.clone()).unwrap()).unwrap();
@@ -281,8 +290,8 @@ mod tests {
     let config = "Host alias\n  HostName bastion.internal\n  Port 2222\n  IdentityFile ~/.ssh/id_ed25519\n";
     let adapted = adapt_in(&dir, config);
     assert_eq!(adapted.len(), 1);
-    let text = &adapted[0].fragment;
-    assert!(text.contains("ssh://bastion.internal:2222"), "{text}");
+    let rule = rule(&adapted[0]);
+    assert_eq!(rule.allow, ["ssh://bastion.internal:2222"]);
   }
 
   #[test]
@@ -291,7 +300,7 @@ mod tests {
     let config = "Host broken.example\n IdentityFile ~/.ssh/vanished\nHost git.example\n IdentityFile ~/.ssh/id_ed25519\n";
     let adapted = adapt_in(&dir, config);
     assert_eq!(adapted.len(), 1, "the readable block still derives: {adapted:?}");
-    assert!(adapted[0].fragment.contains("ssh://git.example"), "{}", adapted[0].fragment);
+    assert_eq!(rule(&adapted[0]).allow, ["ssh://git.example"]);
   }
 
   #[test]
@@ -343,12 +352,7 @@ mod tests {
       .find(|file| file.name.ends_with(".decoy-key"))
       .unwrap();
     assert_eq!(decoy.container, "/home/agent/.ssh/link");
-    let identity = adapted[0]
-      .materialized
-      .iter()
-      .find(|(name, _)| name.ends_with(".identity"))
-      .map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap())
-      .unwrap();
+    let identity = key_text(rule(&adapted[0]), "ssh://git.example", true);
     assert_eq!(identity, real.to_openssh().unwrap());
   }
 

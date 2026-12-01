@@ -7,7 +7,7 @@ mod mounts;
 mod selection;
 mod workspace;
 
-pub use discover::project_root;
+pub use discover::{discover_projects, project_root};
 pub use error::Error;
 pub use expand::{build_expander, expand_path, expand_value, resolution_env};
 pub use mounts::Layout;

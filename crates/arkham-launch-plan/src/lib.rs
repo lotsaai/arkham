@@ -32,6 +32,9 @@ pub struct LaunchPlan {
   pub ca_host: PathBuf,
   /// Where the certificate is mounted.
   pub ca_dest: PathBuf,
+  /// Host directory the agent's requests to the operator land in, mounted
+  /// writable at [`REQUESTS_DEST`] under every profile.
+  pub requests: PathBuf,
   /// Environment after `clearenv`: decoys, CA paths, and the kept names.
   pub env: Vec<(String, String)>,
   /// Working directory.
@@ -42,6 +45,12 @@ pub struct LaunchPlan {
 
 /// Container path of the CA certificate.
 pub const CA_DEST: &str = "/arkham/ca.pem";
+
+/// Container path of the directory `arkham request` writes into.
+pub const REQUESTS_DEST: &str = "/arkham/requests";
+
+/// Container path of the arkham binary, so the agent can run `arkham request`.
+pub const PROGRAM_DEST: &str = "/arkham/bin/arkham";
 
 /// Sandbox path used when the resolved project would be the user's home.
 /// Bubblewrap mounts a fresh tmpfs here rather than the host directory.

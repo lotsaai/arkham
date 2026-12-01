@@ -1,7 +1,36 @@
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
+use rustix::process::getuid;
+use tokio::net::UnixStream;
+
 use crate::{Error, daemon_socket_path};
+
+/// Connect to the daemon socket after checking that it, its directory and
+/// the runtime directory belong to this user, and that the process on the
+/// other end runs as this user.
+///
+/// # Errors
+///
+/// Returns [`Error::NoDaemon`] when no daemon listens, and
+/// [`Error::SocketOwner`] or [`Error::RuntimeDir`] when an ownership check
+/// fails.
+pub async fn connect_daemon() -> Result<UnixStream, Error> {
+  let socket = daemon_socket_path()?;
+  trusted_socket(&socket)?;
+  let stream = UnixStream::connect(&socket).await.map_err(|source| {
+    tracing::debug!(%source, "no host daemon");
+    Error::NoDaemon
+  })?;
+  let cred = stream.peer_cred().map_err(|source| {
+    tracing::debug!(%source, "daemon peer credentials");
+    Error::SocketOwner
+  })?;
+  if cred.uid() != getuid().as_raw() {
+    return Err(Error::SocketOwner);
+  }
+  Ok(stream)
+}
 
 /// Create `$XDG_RUNTIME_DIR/arkham` mode `0700` and return the socket path.
 ///

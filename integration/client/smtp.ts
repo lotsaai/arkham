@@ -28,7 +28,7 @@ if (SMTP_URL) {
     const out = await runSmtp("smtp", SMTP_URL);
     stage(out.trim());
     const direct = await readFile("/out/smtp-direct.txt", "utf8").catch(() => "");
-    return direct.includes("decoy refused 587") && direct.includes("decoy refused 465") && out.includes("before-starttls refused") && out.includes("plain ok") && out.includes("login ok") && out.includes("login mechanism ok") && out.includes("wrong refused") && out.includes("smtp ok") && !out.includes("arkham_real_smtp_pass");
+    return direct.includes("decoy refused 587") && direct.includes("decoy refused 465") && out.includes("before-starttls refused") && out.includes("plain ok") && out.includes("login ok") && out.includes("login mechanism ok") && out.includes("wrong refused") && out.includes("smtp ok");
   });
 } else {
   stage("smtp scenarios skipped: no SMTP_URL");

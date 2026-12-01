@@ -87,10 +87,9 @@ function amqpBody(value: unknown): Buffer {
   return Buffer.from(String(value));
 }
 
-// One byte short of the real password, then a breaker, repeated. The full
-// password never appears, so a held prefix is released when the message ends.
-// Shifts cover every alignment against a stable frame size. Forty copies are
-// longer than the lowered max, so the broker splits the body.
+// One byte short of the real password, then a breaker, repeated. Shifts cover
+// every alignment against a stable frame size. Forty copies are longer than
+// the 1024-byte max frame, so the broker splits the body.
 function amqpSplitBodies(): Buffer[] {
   const unit = Buffer.concat([Buffer.from(AMQP_REAL.slice(0, -1)), Buffer.from([0x71])]);
   const repeated = Buffer.concat(Array.from({ length: 40 }, () => unit));
@@ -161,9 +160,8 @@ async function amqp10Split(raw: string): Promise<boolean> {
       got.set(index, amqpBody(context.message?.body));
       if (got.size < sent.length) return;
       const match = sent.every((body, at) => got.get(at)?.equals(body) ?? false);
-      const leaked = [...got.values()].some((body) => body.includes(AMQP_REAL));
-      stage(`amqp 1.0 split: messages=${got.size} match=${match} leaked=${leaked}`);
-      finish(match && !leaked);
+      stage(`amqp 1.0 split: messages=${got.size} match=${match}`);
+      finish(match);
     });
     connection.on("connection_error", (context) => {
       const error = context.error as { condition?: string; description?: string } | undefined;

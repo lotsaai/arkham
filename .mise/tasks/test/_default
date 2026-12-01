@@ -4,18 +4,34 @@ set -euo pipefail
 source "$MISE_CONFIG_ROOT/.mise/sandbox.sh"
 
 #MISE description="Run the full project test suite"
-#MISE sources=["Cargo.toml", "Cargo.lock", "src/**", "crates/**", "rules/**", ".mise/tasks/test/**"]
+#MISE sources=["Cargo.toml", "Cargo.lock", "src/**", "crates/**", "rules/**", "specs/**", "docs/engineering/requirements.md", ".mise/tasks/test/**"]
 #MISE dir="{{config_root}}"
 
-mise run test:rust "$@"
-mise run test:http "$@"
-mise run test:postgres "$@"
-mise run test:ssh "$@"
-mise run test:redis "$@"
-mise run test:smtp "$@"
-mise run test:ldap "$@"
-mise run test:nats "$@"
-mise run test:amqp "$@"
-mise run test:ebpf --use-sudo "$@"
-mise run test:k3s "$@"
-mise run test:talos "$@"
+# Every step runs whatever an earlier one did; the task fails at the end,
+# naming each step that failed.
+failed=()
+run() {
+  local name="$*"
+  if ! mise run "$@"; then
+    failed+=("$name")
+  fi
+}
+
+run test:specs
+run test:rust "$@"
+run test:http "$@"
+run test:postgres "$@"
+run test:ssh "$@"
+run test:redis "$@"
+run test:smtp "$@"
+run test:ldap "$@"
+run test:nats "$@"
+run test:amqp "$@"
+run test:ebpf --use-sudo "$@"
+run test:k3s "$@"
+run test:talos "$@"
+
+if ((${#failed[@]})); then
+  echo "test: failed: ${failed[*]}"
+  exit 1
+fi

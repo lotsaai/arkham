@@ -2,15 +2,16 @@
 //! gitconfig, jj, ssh, nats, kubectl, talosctl — mapped onto grants plus the
 //! agent's decoy twin at each tool's default path.
 
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
-use crate::guest_ca::load_guest_ca;
-use crate::rewrites::{RewriteCollector, RewriteOutputs};
+use crate::rewrites::{RewriteCollector, RewriteOutputs, managed_decoys};
 use arkham_config::FileRewrite;
 use arkham_config::Registry;
+use arkham_config::SandboxDecoys;
 use arkham_config::user_config_dirs;
 use arkham_nats as nats;
 use arkham_paths::expand;
@@ -35,17 +36,21 @@ pub(crate) struct DeriveInputs<'a> {
   pub(crate) registry: &'a Registry,
   /// Selected decoys supplying the replacement values.
   pub(crate) decoys: &'a [Decoy],
+  /// Resolved real values keyed by env name.
+  pub(crate) env: &'a HashMap<String, String>,
   /// Xpanda expander for comparing declared sources.
   pub(crate) expander: &'a Xpanda,
   /// Container home the twins mount under.
   pub(crate) home: &'a str,
   /// Host home the default source paths live under.
   pub(crate) host_home: Option<&'a Path>,
-  /// Guest-identity directory the kube and talos adapters mint into.
-  pub(crate) guests_dir: &'a Path,
   /// Declared rewrites: an explicitly-declared source stays with its
   /// declaration, not the ambient default.
   pub(crate) rewrites: &'a [FileRewrite],
+  /// The CA the kube, talos and nats adapters mint guest identities from.
+  pub(crate) ca: &'a CertAuthority,
+  /// The sandbox's decoy table the adapters read.
+  pub(crate) table: &'a mut SandboxDecoys,
 }
 
 /// Read the ambient authentication sources every workspace carries — no
@@ -59,24 +64,25 @@ pub(crate) struct DeriveInputs<'a> {
 /// # Errors
 ///
 /// Returns an error naming the source when it cannot be read or does not
-/// map, when the guest CA cannot be loaded, or when an output cannot be
-/// written.
+/// map, or when an output cannot be written.
 ///
 /// ponytail: no opt-out exists yet; none has been asked for.
 /// `KUBECONFIG`/`TALOSCONFIG` honor a single path — a list warns and falls
 /// back to the default.
-pub(crate) async fn derive_sources(inputs: &DeriveInputs<'_>) -> Result<RewriteOutputs, Error> {
+pub(crate) async fn derive_sources(inputs: DeriveInputs<'_>) -> Result<RewriteOutputs, Error> {
   let DeriveInputs {
     files_dir,
     root,
     registry,
     decoys,
+    env,
     expander,
     home,
     host_home,
-    guests_dir,
     rewrites,
-  } = *inputs;
+    ca,
+    table,
+  } = inputs;
   let Some(host_home) = host_home else {
     return Ok(RewriteOutputs {
       mounts: Vec::new(),
@@ -96,9 +102,10 @@ pub(crate) async fn derive_sources(inputs: &DeriveInputs<'_>) -> Result<RewriteO
     decoys,
     home,
     host_home,
-    guests_dir,
     declared,
-    ca: None,
+    ca,
+    table,
+    managed: managed_decoys(env, decoys),
     collector: RewriteCollector::new(files_dir)?,
   };
   deriver.git()?;
@@ -113,8 +120,7 @@ pub(crate) async fn derive_sources(inputs: &DeriveInputs<'_>) -> Result<RewriteO
 /// workspace carries — gitconfig, jj, ssh, nats, kubectl, talosctl — map onto
 /// grants plus the agent's decoy twin at the tool's default path. A source
 /// the workspace declared explicitly stays with its declaration; a present
-/// source that does not map warns, and one whose guest CA is unavailable
-/// skips.
+/// source that does not map warns.
 struct AmbientDeriver<'a> {
   /// Workspace root git resolution starts from.
   root: &'a Path,
@@ -126,13 +132,15 @@ struct AmbientDeriver<'a> {
   home: &'a str,
   /// Host home the default source paths live under.
   host_home: &'a Path,
-  /// Guest-identity directory the kube and talos adapters mint into.
-  guests_dir: &'a Path,
   /// Sources the workspace declared explicitly; the ambient pass leaves
   /// them to their declarations.
   declared: Vec<PathBuf>,
-  /// The guest CA, loaded on first use.
-  ca: Option<CertAuthority>,
+  /// The CA the kube, talos and nats adapters mint guest identities from.
+  ca: &'a CertAuthority,
+  /// The sandbox's decoy table the adapters read.
+  table: &'a mut SandboxDecoys,
+  /// Real value to decoy of every managed secret.
+  managed: BTreeMap<&'a str, &'a Decoy>,
   /// Grants and decoy mounts collected along the way.
   collector: RewriteCollector,
 }
@@ -153,7 +161,7 @@ impl AmbientDeriver<'_> {
       return Ok(());
     }
     let first = &git_sources[0];
-    match git::adapt(first, self.root, self.registry, self.decoys, self.home, self.host_home) {
+    match git::adapt(first, self.root, self.registry, self.decoys, self.home, self.host_home, self.table) {
       Ok(adapted) => self.collector.twin(adapted, "gitconfig", &format!("{}/.gitconfig", self.home)),
       Err(err) => {
         tracing::warn!(source = %first.display(), %err, "gitconfig source skipped");
@@ -199,7 +207,7 @@ impl AmbientDeriver<'_> {
       source,
     })?;
     let dest = format!("{}/.ssh/config", self.home);
-    match ssh::adapt(&ssh_config, &content, self.home, self.host_home) {
+    match ssh::adapt(&ssh_config, &content, self.home, self.host_home, self.table) {
       Ok(adapted) => self.collector.twin(adapted, "ssh-config", &dest),
       Err(err) => {
         tracing::warn!(source = %ssh_config.display(), %err, "ssh source skipped");
@@ -212,15 +220,14 @@ impl AmbientDeriver<'_> {
   ///
   /// # Errors
   ///
-  /// Returns an error when a context cannot be rewritten, the guest CA cannot
-  /// be loaded, or a twin output cannot be written.
+  /// Returns an error when a context cannot be rewritten or a twin output
+  /// cannot be written.
   fn nats(&mut self) -> Result<(), Error> {
     let root = self.host_home.join(".config").join("nats");
     if self.declared.iter().any(|path| path == &root || path.starts_with(&root)) || !root.join("context").is_dir() {
       return Ok(());
     }
-    let (home, host_home) = (self.home, self.host_home);
-    let contexts = nats::adapt(&root, home, host_home, self.ca()?)?;
+    let contexts = nats::adapt(&root, self.home, self.host_home, self.ca, self.table)?;
     for context in contexts {
       self
         .collector
@@ -248,24 +255,16 @@ impl AmbientDeriver<'_> {
         tracing::warn!(source = %path.display(), "{name} source skipped: it cannot be read");
         continue;
       };
-      let guests_dir = self.guests_dir;
-      let ca = match self.ca() {
-        Ok(ca) => ca,
-        Err(err) => {
-          tracing::warn!(source = %path.display(), %err, "{name} source skipped: the guest CA is unavailable");
-          continue;
-        }
-      };
       let (adapted, writable) = match name {
         "kubeconfig" => (
-          kube::adapt(&path, &content, ca)
+          kube::adapt(&path, &content, self.ca, self.table, &self.managed)
             .await
             .ok()
             .flatten()
             .map_or_default(|adapted| vec![adapted]),
           false,
         ),
-        _ => match talos::adapt(&path, &content, ca, guests_dir) {
+        _ => match talos::adapt(&path, &content, self.ca, self.table) {
           Ok(grants) => (grants, true),
           Err(err) => {
             tracing::warn!(source = %path.display(), %err, "talosconfig source skipped");
@@ -285,24 +284,6 @@ impl AmbientDeriver<'_> {
       }
     }
     Ok(())
-  }
-
-  /// The guest CA for the kubeconfig, talosconfig, and NATS adapters, loaded
-  /// on first use.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error when the arkham config directory or the CA cannot be
-  /// loaded.
-  fn ca(&mut self) -> Result<&CertAuthority, Error> {
-    if self.ca.is_none() {
-      self.ca = Some(load_guest_ca(
-        "ambient kubeconfig, talosconfig, and nats derivation needs the arkham config directory to load the CA from",
-      )?);
-    }
-    self.ca.as_ref().ok_or_else(|| Error::ConfigDir {
-      detail: "the ambient guest CA slot is empty after loading it".to_string(),
-    })
   }
 }
 
@@ -327,8 +308,8 @@ mod tests {
   use arkham_pki::SshKey;
   use arkham_workspace::*;
   use base64::Engine as _;
-  use std::collections::HashMap;
   use std::ffi::OsString;
+  use std::slice::from_ref;
   use tempfile::tempdir;
 
   /// The automatic pass maps the default-path sources onto decoy twins at
@@ -380,7 +361,7 @@ mod tests {
       env: "GITHUB_TOKEN".to_string(),
       value: "ghp_decoy_decoy_decoy_decoy_decoy".to_string(),
     }];
-    let outputs = derive_sources(&DeriveInputs {
+    let outputs = derive_sources(DeriveInputs {
       files_dir: &files,
       root: work.path(),
       registry: &Registry::load(None).unwrap(),
@@ -388,8 +369,10 @@ mod tests {
       expander: &build_expander(HashMap::new()),
       home: "/home/eng",
       host_home: Some(host.path()),
-      guests_dir: &work.path().join("guests"),
       rewrites: &[],
+      env: &HashMap::new(),
+      ca: &CertAuthority::generate().unwrap(),
+      table: &mut SandboxDecoys::new("/fixture".into()),
     })
     .await
     .unwrap();
@@ -424,9 +407,14 @@ mod tests {
     );
     assert!(twin.contains("casualjim"), "{twin}");
     assert!(
-      outputs.grants.iter().any(|grant| grant.fragment.contains("ssh://git.internal")),
+      grants_hold(&outputs.grants, "ssh://git.internal"),
       "the ssh config source minted the identity grant: {:?}",
-      outputs.grants.iter().map(|grant| grant.fragment.clone()).collect::<Vec<_>>()
+      outputs
+        .grants
+        .iter()
+        .flat_map(|grant| &grant.rules)
+        .map(|(label, _)| label)
+        .collect::<Vec<_>>()
     );
   }
 
@@ -446,7 +434,7 @@ mod tests {
     set_env("HOME", host.path());
     set_env("XDG_CONFIG_HOME", xdg.path());
     let files = work.path().join("files");
-    let outputs = derive_sources(&DeriveInputs {
+    let outputs = derive_sources(DeriveInputs {
       files_dir: &files,
       root: work.path(),
       registry: &Registry::load(None).unwrap(),
@@ -454,8 +442,10 @@ mod tests {
       expander: &build_expander(HashMap::new()),
       home: "/home/eng",
       host_home: Some(host.path()),
-      guests_dir: &work.path().join("guests"),
       rewrites: &[],
+      env: &HashMap::new(),
+      ca: &CertAuthority::generate().unwrap(),
+      table: &mut SandboxDecoys::new("/fixture".into()),
     })
     .await
     .unwrap();
@@ -506,7 +496,7 @@ mod tests {
     let guest = mounted_text(&derived.outputs, "/.config/nats/user.nk");
     assert!(!guest.contains(&seed), "{guest}");
     nkeys::KeyPair::from_seed(guest.trim()).expect("decoy seed");
-    assert!(derived.outputs.grants.iter().any(|grant| grant.fragment.contains(&seed)));
+    assert!(grants_hold(&derived.outputs.grants, &seed));
     assert!(!mounted_text(&derived.outputs, "context/demo.json").contains(&seed));
   }
 
@@ -542,13 +532,13 @@ mod tests {
     let guest = mounted_text(&derived.outputs, "/.config/nats/creds/user.creds");
     assert!(!guest.contains(&seed), "{guest}");
     assert!(!guest.contains(&jwt), "{guest}");
-    let fragment = derived
+    let grant = derived
       .outputs
       .grants
       .iter()
-      .find(|grant| grant.fragment.contains(&seed))
+      .find(|grant| grants_hold(from_ref(*grant), &seed))
       .expect("grant holds the real seed");
-    assert!(fragment.fragment.contains(&jwt));
+    assert!(grants_hold(from_ref(grant), &jwt));
     assert!(!mounted_text(&derived.outputs, "context/demo.json").contains(&seed));
   }
 
@@ -561,7 +551,7 @@ mod tests {
     let work = tempdir().unwrap();
     let empty_xdg = tempdir().unwrap();
     let _env = AmbientEnv::isolate(host.path(), empty_xdg.path());
-    let outputs = derive_sources(&DeriveInputs {
+    let outputs = derive_sources(DeriveInputs {
       files_dir: &work.path().join("files"),
       root: work.path(),
       registry: &Registry::load(None).unwrap(),
@@ -569,8 +559,10 @@ mod tests {
       expander: &build_expander(HashMap::new()),
       home: "/home/eng",
       host_home: Some(host.path()),
-      guests_dir: &work.path().join("guests"),
       rewrites: &[],
+      env: &HashMap::new(),
+      ca: &CertAuthority::generate().unwrap(),
+      table: &mut SandboxDecoys::new("/fixture".into()),
     })
     .await
     .unwrap();
@@ -591,7 +583,7 @@ mod tests {
     assert!(twin.contains("app"), "{twin}");
     assert!(!twin.contains("real-token"), "{twin}");
     for real in ["real-token", "other-real"] {
-      assert!(outputs.grants.iter().any(|grant| grant.fragment.contains(real)), "{real}");
+      assert!(grants_hold(&outputs.grants, real), "{real}");
     }
   }
 
@@ -609,7 +601,7 @@ mod tests {
       envs: Vec::new(),
       format: None,
     }];
-    let skipped = derive_sources(&DeriveInputs {
+    let skipped = derive_sources(DeriveInputs {
       files_dir: &work.path().join("files"),
       root: work.path(),
       registry: &Registry::load(None).unwrap(),
@@ -617,8 +609,10 @@ mod tests {
       expander: &build_expander(HashMap::new()),
       home: "/home/eng",
       host_home: Some(host.path()),
-      guests_dir: &work.path().join("guests"),
       rewrites: &declared,
+      env: &HashMap::new(),
+      ca: &CertAuthority::generate().unwrap(),
+      table: &mut SandboxDecoys::new("/fixture".into()),
     })
     .await
     .unwrap();
@@ -664,7 +658,7 @@ mod tests {
     set_env("GIT_CONFIG_NOSYSTEM", "1");
     set_env("HOME", host.path());
     set_env("XDG_CONFIG_HOME", empty_xdg.path());
-    let outputs = derive_sources(&DeriveInputs {
+    let outputs = derive_sources(DeriveInputs {
       files_dir: &work.path().join("files"),
       root: work.path(),
       registry: &Registry::load(None).unwrap(),
@@ -675,8 +669,10 @@ mod tests {
       expander: &build_expander(HashMap::new()),
       home: "/home/eng",
       host_home: Some(host.path()),
-      guests_dir: &work.path().join("guests"),
       rewrites: &[],
+      env: &HashMap::new(),
+      ca: &CertAuthority::generate().unwrap(),
+      table: &mut SandboxDecoys::new("/fixture".into()),
     })
     .await
     .unwrap();

@@ -2,15 +2,16 @@
 //! client identity loader, and the guest TLS opening. Knows bytes and TLS;
 //! nothing of wire formats.
 
+use std::collections::BTreeMap;
 use std::io::{Error as IoError, ErrorKind, Result as IoResult};
-use std::net::SocketAddr;
-use std::path::Path;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use arkham_config::Material;
 #[cfg(target_os = "linux")]
 use rama::net::socket::SocketOptions;
 #[cfg(target_os = "linux")]
@@ -28,34 +29,34 @@ use crate::hello::{Hello, read_client_hello};
 use crate::mint::MintBucket;
 use crate::{Error, Result};
 
-/// Load an upstream client identity (mTLS) from the entry's PEM paths: the
+/// Load an upstream client identity (mTLS) from the entry's material: the
 /// certificate chain and its key, ready for the relay's egress. Only the
 /// entry names this identity; nothing invents one.
 ///
 /// # Errors
 ///
-/// Returns an error when either file cannot be read or parsed, or when the
-/// certificate file holds no certificates.
-pub fn client_identity(cert: &Path, key: &Path) -> Result<ClientAuth, Error> {
-  let cert_bytes = std::fs::read(cert).map_err(|err| Error::ReadFile {
-    path: cert.to_path_buf(),
-    source: err,
+/// Returns an error when either material cannot be read or parsed, or when
+/// the certificate holds no certificates.
+pub fn client_identity(cert: &Material, key: &Material) -> Result<ClientAuth, Error> {
+  let cert_bytes = cert.read().map_err(|source| Error::ReadMaterial {
+    material: cert.clone(),
+    source,
   })?;
-  let key_bytes = std::fs::read(key).map_err(|err| Error::ReadFile {
-    path: key.to_path_buf(),
-    source: err,
+  let key_bytes = key.read().map_err(|source| Error::ReadMaterial {
+    material: key.clone(),
+    source,
   })?;
   let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
     .collect::<Result<Vec<_>, _>>()
     .map_err(|err| Error::GuestCertificate {
-      path: cert.to_path_buf(),
+      material: cert.clone(),
       source: err.into(),
     })?;
   if chain.is_empty() {
-    return Err(Error::EmptyChain { path: cert.to_path_buf() });
+    return Err(Error::EmptyChain { material: cert.clone() });
   }
   let private = PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|err| Error::ClientKey {
-    path: key.to_path_buf(),
+    material: key.clone(),
     source: err.into(),
   })?;
   Ok(ClientAuth::Single(ClientAuthData {
@@ -66,13 +67,14 @@ pub fn client_identity(cert: &Path, key: &Path) -> Result<ClientAuth, Error> {
 
 /// Dial upstream, applying the fwmark when set (TUN self-exclusion).
 /// Mark failures are fatal: silently unmarked dials would loop back into TUN.
+/// A name `resolve` lists dials its addresses there instead of DNS.
 ///
 /// # Errors
 ///
 /// Returns an error when DNS resolution fails, when every resolved address
 /// fails to connect within the overall budget, or when applying the fwmark
 /// fails.
-pub async fn dial_marked(host: &str, port: u16, fwmark: Option<u32>) -> IoResult<TcpStream> {
+pub async fn dial_marked(host: &str, port: u16, fwmark: Option<u32>, resolve: &BTreeMap<String, Vec<IpAddr>>) -> IoResult<TcpStream> {
   const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
   // One total budget across DNS + every address attempt: N blackholed
   // addresses must cost 10s total, not 10s each.
@@ -80,9 +82,13 @@ pub async fn dial_marked(host: &str, port: u16, fwmark: Option<u32>) -> IoResult
     .checked_add(DIAL_TIMEOUT)
     .ok_or_else(|| IoError::new(ErrorKind::InvalidInput, "dial deadline overflows the clock"))?;
   let mut last_err = IoError::new(ErrorKind::NotFound, "DNS returned no addresses");
-  let addrs = timeout(DIAL_TIMEOUT, lookup_host((host, port)))
-    .await
-    .map_err(|_elapsed| IoError::new(ErrorKind::TimedOut, "DNS lookup timed out"))??;
+  let addrs: Vec<SocketAddr> = match resolve.iter().find(|(name, _)| name.eq_ignore_ascii_case(host)) {
+    Some((_, ips)) => ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
+    None => timeout(DIAL_TIMEOUT, lookup_host((host, port)))
+      .await
+      .map_err(|_elapsed| IoError::new(ErrorKind::TimedOut, "DNS lookup timed out"))??
+      .collect(),
+  };
   for addr in addrs {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -107,11 +113,18 @@ pub async fn dial_marked(host: &str, port: u16, fwmark: Option<u32>) -> IoResult
 /// # Errors
 ///
 /// Returns an error when the dial fails or either side of the copy fails.
-pub async fn splice<G>(mut guest: G, dial_host: &str, port: u16, fwmark: Option<u32>, read: &[u8]) -> Result<()>
+pub async fn splice<G>(
+  mut guest: G,
+  dial_host: &str,
+  port: u16,
+  fwmark: Option<u32>,
+  resolve: &BTreeMap<String, Vec<IpAddr>>,
+  read: &[u8],
+) -> Result<()>
 where
   G: AsyncRead + AsyncWrite + Unpin,
 {
-  let mut upstream = dial_marked(dial_host, port, fwmark).await?;
+  let mut upstream = dial_marked(dial_host, port, fwmark, resolve).await?;
   if !read.is_empty() {
     upstream.write_all(read).await?;
   }
@@ -227,7 +240,7 @@ where
     tracing::debug!("guest TLS with no name to mint for; closing");
     return Ok(None);
   };
-  if !mint.allow() {
+  if !mint.allow(&identity) {
     return Err(Error::BurstExceeded {
       identity: identity.clone(),
     });
@@ -237,11 +250,9 @@ where
 
 #[cfg(test)]
 mod tests {
-  use std::path::PathBuf;
-
-  use arkham_pki::{CertAuthority, load_or_generate_client_pair};
+  use arkham_config::Held;
+  use arkham_pki::{CertAuthority, client_pair_pem};
   use base64::Engine as _;
-  use tempfile::{TempDir, tempdir};
 
   use super::*;
 
@@ -250,17 +261,18 @@ mod tests {
     format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
   }
 
-  fn identity_files(key_pem: &str) -> (TempDir, PathBuf, PathBuf) {
-    let dir = tempdir().expect("temp dir");
+  fn identity(key_pem: &str) -> (Material, Material) {
     let ca = CertAuthority::generate().expect("ca");
-    let (cert, key) = load_or_generate_client_pair(&ca, dir.path(), "client").expect("pair");
-    std::fs::write(&key, key_pem).expect("key");
-    (dir, cert, key)
+    let (cert, _) = client_pair_pem(&ca, "client").expect("pair");
+    (
+      Material::Held(Held::new("client.pem", cert.into_bytes())),
+      Material::Held(Held::new("client.key", key_pem.as_bytes().to_vec())),
+    )
   }
 
   #[test]
   fn unknown_private_key_label_stays_an_error() {
-    let (_dir, cert, key) = identity_files(&pem_block("OPENSSH PRIVATE KEY", b"not-a-key"));
+    let (cert, key) = identity(&pem_block("OPENSSH PRIVATE KEY", b"not-a-key"));
     let err = client_identity(&cert, &key).expect_err("unknown label");
     assert!(
       matches!(err, Error::ClientKey { .. }),

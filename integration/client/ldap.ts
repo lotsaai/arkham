@@ -7,7 +7,6 @@ const LDAP_URL = process.env.LDAP_URL ?? "";
 const LDAP_TLS_URL = process.env.LDAP_TLS_URL ?? "";
 const LDAP_UPSTREAM_TLS_URL = process.env.LDAP_UPSTREAM_TLS_URL ?? "";
 const LDAP_MTLS_URL = process.env.LDAP_MTLS_URL ?? "";
-const LDAP_REAL = "arkham_real_ldap_pass_01";
 function ldapCode(err: unknown): number | undefined {
   if (err && typeof err === "object" && "code" in err && typeof err.code === "number") {
     return err.code;
@@ -66,7 +65,7 @@ if (LDAP_URL) {
     } catch (err) {
       const text = String(err);
       stage(`ldap plain bind error: ${text}`);
-      return ldapCode(err) === 13 && !text.includes(LDAP_REAL);
+      return ldapCode(err) === 13;
     } finally {
       await closeLdap(client);
     }
@@ -94,7 +93,7 @@ if (LDAP_URL) {
       } catch (err) {
         const text = String(err);
         stage(`ldap pre-starttls bind error: ${text}`);
-        if (ldapCode(err) !== 13 || text.includes(LDAP_REAL)) {
+        if (ldapCode(err) !== 13) {
           return false;
         }
       }
@@ -136,7 +135,7 @@ if (LDAP_URL) {
       } catch (err) {
         const text = String(err);
         stage(`ldap second starttls error: ${text}`);
-        if (ldapCode(err) !== 1 || text.includes(LDAP_REAL)) {
+        if (ldapCode(err) !== 1) {
           return false;
         }
       }
@@ -159,7 +158,7 @@ if (LDAP_URL) {
     } catch (err) {
       const text = String(err);
       stage(`ldap unswapped bind error: ${text}`);
-      return ldapCode(err) === 49 && !text.includes(LDAP_REAL);
+      return ldapCode(err) === 49;
     } finally {
       await closeLdap(client);
     }
@@ -188,7 +187,7 @@ if (LDAP_TLS_URL) {
     } catch (err) {
       const text = String(err);
       stage(`ldaps unswapped bind error: ${text}`);
-      return ldapCode(err) === 49 && !text.includes(LDAP_REAL);
+      return ldapCode(err) === 49;
     } finally {
       await closeLdap(client);
     }
@@ -233,7 +232,7 @@ if (LDAP_MTLS_URL) {
       } catch (err) {
         const text = String(err);
         stage(`ldap mtls pre-starttls bind error: ${text}`);
-        if (ldapCode(err) !== 13 || text.includes(LDAP_REAL)) {
+        if (ldapCode(err) !== 13) {
           return false;
         }
       }
@@ -255,9 +254,8 @@ if (LDAP_MTLS_URL) {
         await client.bind(parts.dn, parts.password);
         return false;
       } catch (err) {
-        const text = String(err);
-        if (ldapCode(err) !== 13 || text.includes(LDAP_REAL)) {
-          stage(`ldap mtls certless bind error: ${text}`);
+        if (ldapCode(err) !== 13) {
+          stage(`ldap mtls certless bind error: ${String(err)}`);
           return false;
         }
       }
@@ -266,18 +264,16 @@ if (LDAP_MTLS_URL) {
       try {
         await client.startTLS({ ca, rejectUnauthorized: true, servername: parts.host });
       } catch (err) {
-        const text = String(err);
-        stage(`ldap mtls certless handshake error: ${text}`);
-        return !text.includes(LDAP_REAL);
+        stage(`ldap mtls certless handshake error: ${String(err)}`);
+        return true;
       }
       try {
         await client.bind(parts.dn, parts.password);
         stage("ldap mtls certless protected bind succeeded");
         return false;
       } catch (err) {
-        const text = String(err);
-        stage(`ldap mtls certless protected bind error: ${text}`);
-        return !text.includes(LDAP_REAL);
+        stage(`ldap mtls certless protected bind error: ${String(err)}`);
+        return true;
       }
     } finally {
       await closeLdap(client);

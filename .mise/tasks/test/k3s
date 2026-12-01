@@ -49,8 +49,7 @@ bpftool_bin() {
     printf '%s\n' "$candidate"
     return 0
   fi
-  match=$(compgen -G '/usr/lib/linux-tools/*/bpftool' || true)
-  if [ -n "$match" ]; then
+  if match=$(compgen -G '/usr/lib/linux-tools/*/bpftool'); then
     printf '%s\n' "${match%%$'\n'*}"
     return 0
   fi
@@ -71,24 +70,24 @@ dump_k3s_diagnostics() {
   local name bin
   {
     echo "=== kubeconfig server ==="
-    kubectl config view --minify -o 'jsonpath={.clusters[0].cluster.server}' 2>/dev/null || true
+    kubectl config view --minify -o 'jsonpath={.clusters[0].cluster.server}' || echo "kubectl config view failed (exit $?)"
     echo
     echo "=== k3d cluster list ==="
-    k3d cluster list || true
+    k3d cluster list || echo "k3d cluster list failed (exit $?)"
     echo "=== docker ps (k3d-${cluster}) ==="
-    docker ps -a --filter "name=k3d-${cluster}" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' || true
+    docker ps -a --filter "name=k3d-${cluster}" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' || echo "docker ps failed (exit $?)"
     for name in "k3d-${cluster}-server-0" "k3d-${cluster}-serverlb"; do
       echo "=== docker logs ${name} (tail 800) ==="
-      docker logs --tail 800 "$name" 2>&1 || true
+      docker logs --tail 800 "$name" || echo "docker logs ${name} failed (exit $?)"
     done
     echo "=== nft list ruleset ==="
     run_privileged nft list ruleset 2>&1 || echo "nft list ruleset failed"
     echo "=== ip rule ==="
-    ip rule show 2>&1 || true
+    ip rule show || echo "ip rule show failed (exit $?)"
     echo "=== ip route ==="
-    ip route show 2>&1 || true
+    ip route show || echo "ip route show failed (exit $?)"
     echo "=== ip route show table 100 ==="
-    ip route show table 100 2>&1 || true
+    ip route show table 100 || echo "ip route show table 100 failed (exit $?)"
     echo "=== bpftool cgroup tree ==="
     if bin=$(bpftool_bin); then
       run_privileged "$bin" cgroup tree 2>&1 || echo "bpftool cgroup tree failed"
@@ -98,17 +97,28 @@ dump_k3s_diagnostics() {
   } >&2
 }
 
+# Delete the cluster when k3d knows it; any other failure surfaces.
+delete_cluster() {
+  if k3d cluster get "$cluster"; then
+    k3d cluster delete "$cluster"
+  fi
+}
+
+# Every step runs; a failed step is reported and fails a run that had passed.
 cleanup() {
-  local status=$?
+  local status=$? failed=0
   if [ "$status" -ne 0 ]; then
     dump_k3s_diagnostics
   fi
   if [ -n "$serve_pid" ]; then
-    kill "$serve_pid" 2>/dev/null || true
+    kill "$serve_pid" || { echo "stopping arkham serve (pid ${serve_pid}) failed (exit $?)" >&2; failed=1; }
   fi
-  k3d cluster delete "$cluster" >/dev/null 2>&1 || true
+  delete_cluster || { echo "deleting cluster ${cluster} failed (exit $?)" >&2; failed=1; }
   if [ -n "$plugin_dir" ]; then
     rm -rf "$plugin_dir"
+  fi
+  if [ "$status" -eq 0 ] && [ "$failed" -ne 0 ]; then
+    exit 1
   fi
 }
 trap cleanup EXIT
@@ -121,7 +131,7 @@ sweep_host_capture() {
     echo "host capture residue: cgroup ${cg}" >&2
     run_privileged rmdir "$cg" >&2 || echo "could not remove cgroup ${cg}" >&2
     found=$((found + 1))
-  done < <(compgen -G '/sys/fs/cgroup/arkham-test-*' || true)
+  done < <(compgen -G '/sys/fs/cgroup/arkham-test-*')
   if [ "$found" -eq 0 ]; then
     echo "host capture state: clean (no arkham-test cgroup)"
   else
@@ -141,7 +151,7 @@ printf '[workspace]\n' >"$scratch/config/arkham/config.toml"
 # Fresh cluster every run: leftover state from a killed run must not leak in.
 # The kubeconfig flags keep k3d from touching ~/.kube/config even if the
 # KUBECONFIG export above were lost.
-k3d cluster delete "$cluster" >/dev/null 2>&1 || true
+delete_cluster
 sweep_host_capture
 # Publish the API on loopback. k3d's default kubeconfig server is 0.0.0.0,
 # a listen address: CI dialed https://0.0.0.0:<port> and the serverlb closed
@@ -188,14 +198,14 @@ wait_for_apiserver() {
       return 0
     fi
     if [ "$SECONDS" -ge "$next_note" ]; then
-      detail=$(tr '\n' ' ' <"$errfile" || true)
+      detail=$(tr '\n' ' ' <"$errfile")
       echo "waiting for apiserver /readyz ($((SECONDS - ready_started))s / ${ready_timeout}s): ${detail}" >&2
       next_note=$((SECONDS + 10))
     fi
     sleep 2
   done
   echo "kubernetes apiserver did not report ready within ${ready_timeout}s" >&2
-  cat "$errfile" >&2 || true
+  cat "$errfile" >&2
   return 1
 }
 
@@ -220,7 +230,7 @@ wait_for_coredns() {
       return 0
     fi
     if [ "$SECONDS" -ge "$next_note" ]; then
-      detail=$(tr '\n' ' ' <"$errfile" || true)
+      detail=$(tr '\n' ' ' <"$errfile")
       echo "waiting for coredns ($((SECONDS - ready_started))s / ${ready_timeout}s): ${detail}" >&2
       next_note=$((SECONDS + 10))
     fi
@@ -229,7 +239,7 @@ wait_for_coredns() {
     sleep 2
   done
   echo "coredns was not Ready within ${ready_timeout}s" >&2
-  cat "$errfile" >&2 || true
+  cat "$errfile" >&2
   return 1
 }
 
@@ -292,9 +302,9 @@ KUBECONFIG="$scratch/exec-kubeconfig" kubectl config unset "users.$user.token" >
 
 # One leg: init a workspace against a kubeconfig source, serve host-side, and
 # prove the three states. Real works direct, decoy fails direct, decoy works
-# through the proxy. Host-side serve cannot resolve the /arkham/grants container
-# mount, so the layer runs as a copy with host paths. Substitution behavior
-# is unaffected by the prefix.
+# through the proxy. The example writes the decoy copy; serve prepares the
+# same workspace with the same environment and decoy table, so it holds the
+# grants the copy's decoys match.
 run_leg() {
   local name=$1 source=$2 port=$3
   local ws=$scratch/ws-$name
@@ -307,29 +317,29 @@ run_leg() {
   # this leg's source, which is already a declared rewrite, so ambient
   # discovery does not add the cert user on the same API server.
   XDG_CONFIG_HOME=$scratch/config "$arkham" ca >/dev/null
-  KUBECONFIG="$source" XDG_STATE_HOME=$statedir XDG_CONFIG_HOME=$scratch/config FNOX_CONFIG_DIR=$scratch/fnox target/debug/examples/prepare-session "$ws" "$statedir" "$scratch/config/arkham/ca.crt"
+  git init -q "$ws"
+  KUBECONFIG="$source" XDG_STATE_HOME=$statedir XDG_CONFIG_HOME=$scratch/config FNOX_CONFIG_DIR=$scratch/fnox target/debug/examples/prepare-session "$ws" "$statedir" "$scratch/config/arkham/ca.pem"
   shopt -s nullglob
-  kubedirs=()
-  [ ! -d "$statedir/grants" ] || kubedirs+=("$statedir/grants")
   decoys=()
   for d in "$statedir"/files/00-*; do decoys+=("$d"); done
   shopt -u nullglob
-  if [ "${#kubedirs[@]}" -ne 1 ] || [ "${#decoys[@]}" -ne 1 ]; then
+  if [ ! -f "$statedir/sandboxes/0/decoys.toml" ] || [ "${#decoys[@]}" -ne 1 ]; then
     echo "init generated no kube state under $XDG_STATE_HOME" >&2
     exit 1
   fi
-  local kubedir=${kubedirs[0]} decoy=${decoys[0]}
+  local decoy=${decoys[0]}
   if grep -Eq 'client-certificate-data|client-key-data|exec:|auth-provider:' "$decoy"; then
     echo "guest kubeconfig kept host auth" >&2
     exit 1
   fi
-  sed "s|/arkham/grants|$kubedir|" "$kubedir/arkham.toml" >"$scratch/host-layer-$name.toml"
   cp "$decoy" "$scratch/proxy-$name.yaml"
   local context
   context=$(KUBECONFIG="$source" kubectl config current-context)
   KUBECONFIG="$scratch/proxy-$name.yaml" kubectl config set-cluster "$context" --proxy-url="http://127.0.0.1:$port" >/dev/null
 
-  XDG_STATE_HOME=$statedir FNOX_CONFIG_DIR=$scratch/fnox ARKHAM_CONFIG="$scratch/host-layer-$name.toml" ARKHAM_CA_FILE="$scratch/config/arkham/ca.pem" ARKHAM_LISTEN="127.0.0.1:$port" "$arkham" serve &
+  # Serve runs from the workspace with the example's environment and reads
+  # the decoy table preparation kept in the state directory's entry 0.
+  env -u ARKHAM_CONFIG -C "$ws" KUBECONFIG="$source" ARKHAM_STATE_DIR="$statedir" XDG_STATE_HOME="$statedir" XDG_CONFIG_HOME="$scratch/config" FNOX_CONFIG_DIR="$scratch/fnox" ARKHAM_CA_FILE="$scratch/config/arkham/ca.pem" ARKHAM_LISTEN="127.0.0.1:$port" "$arkham" serve &
   serve_pid=$!
   sleep 2
 
@@ -343,7 +353,7 @@ run_leg() {
   echo "--- $name: decoy works through the proxy"
   KUBECONFIG="$scratch/proxy-$name.yaml" kubectl get nodes --request-timeout=30s
 
-  kill "$serve_pid" 2>/dev/null || true
+  kill "$serve_pid"
   serve_pid=""
 }
 
@@ -354,24 +364,23 @@ run_discovered() {
   mkdir -p "$ws/.config/arkham"
   printf '%s\n' '[workspace]' >"$ws/.config/arkham/config.toml"
   local statedir=$scratch/state-$name
-  KUBECONFIG="$kubeconfig" XDG_STATE_HOME=$statedir XDG_CONFIG_HOME=$scratch/config FNOX_CONFIG_DIR=$scratch/fnox target/debug/examples/prepare-session "$ws" "$statedir" "$scratch/config/arkham/ca.crt"
+  git init -q "$ws"
+  KUBECONFIG="$kubeconfig" XDG_STATE_HOME=$statedir XDG_CONFIG_HOME=$scratch/config FNOX_CONFIG_DIR=$scratch/fnox target/debug/examples/prepare-session "$ws" "$statedir" "$scratch/config/arkham/ca.pem"
   shopt -s nullglob
-  local kubedirs=() decoys=()
-  [ ! -d "$statedir/grants" ] || kubedirs+=("$statedir/grants")
+  local decoys=()
   [ ! -f "$statedir/files/kube-config" ] || decoys+=("$statedir/files/kube-config")
   shopt -u nullglob
-  if [ "${#kubedirs[@]}" -ne 1 ] || [ "${#decoys[@]}" -ne 1 ]; then
+  if [ ! -f "$statedir/sandboxes/0/projects/0/decoys.toml" ] || [ "${#decoys[@]}" -ne 1 ]; then
     echo "init did not discover a kubeconfig from KUBECONFIG=${kubeconfig}" >&2
     exit 1
   fi
-  local kubedir=${kubedirs[0]} decoy=${decoys[0]}
-  sed "s|/arkham/grants|${kubedir}|" "$kubedir/arkham.toml" >"$scratch/host-layer-$name.toml"
+  local decoy=${decoys[0]}
   cp "$decoy" "$scratch/proxy-$name.yaml"
   local discovered
   discovered=$(KUBECONFIG="$kubeconfig" kubectl config view -o 'jsonpath={.clusters[0].name}')
   KUBECONFIG="$scratch/proxy-$name.yaml" kubectl config set-cluster "$discovered" --proxy-url="http://127.0.0.1:$port" >/dev/null
 
-  XDG_STATE_HOME=$statedir FNOX_CONFIG_DIR=$scratch/fnox ARKHAM_CONFIG="$scratch/host-layer-$name.toml" ARKHAM_CA_FILE="$scratch/config/arkham/ca.pem" ARKHAM_LISTEN="127.0.0.1:$port" "$arkham" serve &
+  env -u ARKHAM_CONFIG -C "$ws" KUBECONFIG="$kubeconfig" ARKHAM_STATE_DIR="$statedir" XDG_STATE_HOME="$statedir" XDG_CONFIG_HOME="$scratch/config" FNOX_CONFIG_DIR="$scratch/fnox" ARKHAM_CA_FILE="$scratch/config/arkham/ca.pem" ARKHAM_LISTEN="127.0.0.1:$port" "$arkham" serve &
   serve_pid=$!
   sleep 2
 
@@ -391,7 +400,7 @@ run_discovered() {
     KUBECONFIG="$scratch/proxy-$name.yaml" kubectl get nodes --request-timeout=30s
   done
 
-  kill "$serve_pid" 2>/dev/null || true
+  kill "$serve_pid"
   serve_pid=""
 }
 

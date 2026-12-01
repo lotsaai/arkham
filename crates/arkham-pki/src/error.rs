@@ -120,42 +120,6 @@ pub enum Error {
     #[source]
     source: RustlsError,
   },
-  /// A guest directory cannot be created.
-  #[error("create {}: {source}", dir.display())]
-  CreateGuestDir {
-    /// Directory that could not be created.
-    dir: PathBuf,
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// A guest certificate cannot be written.
-  #[error("write {}: {source}", path.display())]
-  WriteGuestCert {
-    /// File that could not be written.
-    path: PathBuf,
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// A guest key cannot be opened.
-  #[error("open {}: {source}", path.display())]
-  OpenGuestKey {
-    /// File that could not be opened.
-    path: PathBuf,
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
-  /// A guest key cannot be written.
-  #[error("write {}: {source}", path.display())]
-  WriteGuestKey {
-    /// File that could not be written.
-    path: PathBuf,
-    /// Underlying I/O failure.
-    #[source]
-    source: IoError,
-  },
   /// An SSH key pair does not generate.
   #[error("ssh keygen: {source}")]
   SshKeygen {

@@ -43,7 +43,7 @@ const SSL_REQUEST: [u8; NEGOTIATION_LEN] = {
 };
 
 /// Greeting progress. Response legs skip it: servers open with
-/// length-prefixed Authentication messages, already frame-safe.
+/// length-prefixed Authentication messages, and their bytes pass unchanged.
 enum PgState {
   /// Accumulating the first client message.
   Greeting {
@@ -66,18 +66,25 @@ pub(crate) struct Postgres {
 }
 
 impl Postgres {
-  /// Fresh leg for one rule. Response legs start in [`PgState::Relay`]: no
-  /// greeting to parse server-side.
+  /// Fresh leg for one rule. Response legs start in [`PgState::Relay`] with
+  /// no pairs: server bytes reach the guest unchanged.
   pub(crate) fn new(scope: &PostgresScope, label: &str, dir: Direction) -> Self {
-    let fake = scope.downstream.password.expose_secret();
-    let real = scope.upstream.password.expose_secret();
-    let (state, needle, replacement) = match dir {
-      Direction::Downstream => (PgState::Greeting { buf: Vec::new() }, fake, real),
-      Direction::Upstream => (PgState::Relay, real, fake),
+    let (state, pairs) = match dir {
+      Direction::Downstream => (
+        PgState::Greeting { buf: Vec::new() },
+        CredentialPair::equal_length(
+          scope.downstream.password.expose_secret(),
+          scope.upstream.password.expose_secret(),
+          label,
+        )
+        .into_iter()
+        .collect(),
+      ),
+      Direction::Upstream => (PgState::Relay, Vec::new()),
     };
     Self {
       state,
-      inner: Raw::from_pairs(CredentialPair::equal_length(needle, replacement, label).into_iter().collect()),
+      inner: Raw::from_pairs(pairs),
       reply: None,
       user_rewrite: scope
         .upstream
@@ -485,15 +492,6 @@ mod tests {
     assert_eq!(out.as_ref(), b"REALREAL");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].label, "pg");
-  }
-
-  #[tokio::test]
-  async fn response_leg_starts_in_relay_and_redacts() {
-    let mut machine = Postgres::new(&scope(), "pg", Direction::Upstream);
-    let (out, _) = cow_feed(&mut machine, b"R................").await;
-    assert_eq!(out.as_ref(), b"R................");
-    let (out, _) = cow_feed(&mut machine, b"REALREAL").await;
-    assert_eq!(out.as_ref(), b"FAKEFAKE");
   }
 
   #[tokio::test]

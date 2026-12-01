@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use secrecy::SecretString;
+
+use crate::material::Material;
 use strum::EnumIter;
 use url::{Host, Url};
 
@@ -124,12 +126,12 @@ pub struct EndpointScope {
   /// Entry port.
   pub port: u16,
   /// PEM client certificate for upstream mTLS, when the entry names one.
-  pub client_cert: Option<PathBuf>,
+  pub client_cert: Option<Material>,
   /// PEM client key for upstream mTLS, when the entry names one.
-  pub client_key: Option<PathBuf>,
+  pub client_key: Option<Material>,
   /// Upstream CA bundle trusting this entry's host, additive to the global
   /// egress trust (rule table, not the URL).
-  pub root_cert: Option<PathBuf>,
+  pub root_cert: Option<Material>,
   /// How the guest leg treats client certificates (rule table, not the URL).
   pub guest_tls: GuestTlsMode,
 }
@@ -138,7 +140,7 @@ pub struct EndpointScope {
 /// decoy public key, the upstream leg presents the real private key, and
 /// upstream host keys follow OpenSSH `accept-new` into arkham's own
 /// `known_hosts` — never a per-host pin here. The rule's `ssh` table names
-/// the two key blobs; both are required.
+/// the two keys; both are required.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshScope {
   /// Entry host pattern.
@@ -146,9 +148,9 @@ pub struct SshScope {
   /// Entry port.
   pub port: u16,
   /// Real private key (openssh format) the upstream leg presents.
-  pub identity: PathBuf,
+  pub identity: Material,
   /// Decoy public key (`authorized_keys` format) the guest leg admits.
-  pub guest_key: PathBuf,
+  pub guest_key: Material,
 }
 
 impl SshScope {

@@ -71,7 +71,7 @@ impl UserService {
     }
     quoted.push('"');
     Ok(format!(
-      "[Unit]\nDescription=Arkham host daemon\n\n[Service]\nType=exec\nExecStart={quoted} daemon run\nWorkingDirectory=%h\nDelegate=yes\nRestart=on-failure\nRestartSec=5s\nUMask=0077\n\n[Install]\nWantedBy=default.target\n"
+      "[Unit]\nDescription=Arkham host daemon\n\n[Service]\nType=exec\nExecStart={quoted} daemon run\nExecStopPost={quoted} daemon freeze\nWorkingDirectory=%h\nDelegate=yes\nKillMode=process\nRestart=on-failure\nRestartSec=5s\nUMask=0077\n\n[Install]\nWantedBy=default.target\n"
     ))
   }
 }
@@ -85,6 +85,8 @@ mod tests {
     let unit = UserService::unit(Path::new("/opt/a b/%h/$HOME/\"arkham\\\n")).unwrap();
     assert!(unit.contains("ExecStart=\"/opt/a b/%%h/$$HOME/\\\"arkham\\\\\\n\" daemon run\n"));
     assert_eq!(unit.lines().filter(|line| line.starts_with("ExecStart=")).count(), 1);
+    assert!(unit.contains("ExecStopPost=\"/opt/a b/%%h/$$HOME/\\\"arkham\\\\\\n\" daemon freeze\n"));
+    assert_eq!(unit.lines().filter(|line| line.starts_with("ExecStopPost=")).count(), 1);
     assert!(!unit.lines().any(|line| line.starts_with("Environment=")));
   }
 }

@@ -203,7 +203,11 @@ fn ca_bundle(ca: &CertAuthority) -> (TempDir, PathBuf) {
 fn guest_tls(ca: &CertAuthority, sni: bool) -> TlsConnector {
   let mut roots = RootCertStore::empty();
   roots.add(ca.cert_der().clone()).unwrap();
-  let mut config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+  let mut config = ClientConfig::builder_with_provider(arkham_pki::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
   config.enable_sni = sni;
   TlsConnector::from(Arc::new(config))
 }
@@ -296,8 +300,7 @@ async fn amqps_start_ok_swaps_to_the_real_password_after_tls() {
   timeout(Duration::from_secs(10), stub_task).await.unwrap().unwrap();
   let err = timeout(Duration::from_secs(10), guest).await.unwrap().unwrap().unwrap_err();
   let text = err.to_string();
-  assert!(text.contains(&format!("ACCESS_REFUSED - password {FAKE}")), "{text}");
-  assert!(!text.contains(VALUE), "{text}");
+  assert!(text.contains(&format!("ACCESS_REFUSED - password {VALUE}")), "{text}");
   proxy.abort();
 }
 

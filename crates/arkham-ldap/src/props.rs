@@ -1,7 +1,7 @@
 //! Property tests for the LDAP machine: adversarial splits of accepted
 //! streams at 256 cases. One shot, random cuts, and one byte at a time must
-//! match, the real password must stay off the guest-bound leg, and every run
-//! ends with the empty EOF flush. Arbitrary bytes must not panic.
+//! match, and every run ends with the empty EOF flush. Arbitrary bytes must
+//! not panic.
 
 use arkham_test_support::block_on;
 use arkham_transport::{Direction, Rewritten, Wire};
@@ -52,11 +52,8 @@ struct LdapFed {
   starttls: Option<bool>,
 }
 
-/// Drain an LDAP cursor the way [`run_split`] drains HTTP, then one empty EOF flush.
-///
-/// A finished message already released a held needle suffix. EOF still runs
-/// `finish`: it emits a suffix that release left behind, and it closes a
-/// partial message.
+/// Drain an LDAP cursor the way [`run_split`] drains HTTP, then one empty EOF
+/// flush, which closes a partial message.
 fn run_ldap(mut machine: LdapWire, data: &[u8], splits: &[usize]) -> LdapFed {
   let mut out = Vec::new();
   let mut closed = false;
@@ -175,12 +172,6 @@ fn ldap_wide(id: &[u8], tail: &[u8]) -> Vec<u8> {
   ber_tlv(0x30, &content)
 }
 
-fn ldap_forwarded(id: u8, payload: &[u8]) -> Vec<u8> {
-  let mut content = ber_tlv(0x02, &[id]);
-  content.extend(ber_tlv(0x64, payload));
-  ber_tlv(0x30, &content)
-}
-
 /// Text that cannot spell either LDAP password. Both start with `a`.
 fn ldap_plain() -> impl Strategy<Value = String> {
   proptest::string::string_regex("[b-z]{0,8}").expect("plain text")
@@ -200,33 +191,6 @@ fn ldap_safe_message() -> impl Strategy<Value = Vec<u8>> {
   ]
 }
 
-#[derive(Clone, Debug)]
-enum LdapSecret {
-  Diagnostic { id: u8, pad: String },
-  Body { id: u8, pre: Vec<u8>, post: Vec<u8> },
-  Wide { id: Vec<u8>, pre: Vec<u8>, post: Vec<u8> },
-}
-
-fn ldap_secret_frame(place: &LdapSecret) -> Vec<u8> {
-  match place {
-    LdapSecret::Diagnostic { id, pad } => ldap_bind_response(u32::from(*id), &format!("{pad}{LDAP_REAL}")),
-    LdapSecret::Body { id, pre, post } => {
-      let mut payload = Vec::with_capacity(pre.len().saturating_add(LDAP_REAL.len()).saturating_add(post.len()));
-      payload.extend_from_slice(pre);
-      payload.extend_from_slice(LDAP_REAL.as_bytes());
-      payload.extend_from_slice(post);
-      ldap_forwarded(*id, &payload)
-    }
-    LdapSecret::Wide { id, pre, post } => {
-      let mut tail = Vec::with_capacity(pre.len().saturating_add(LDAP_REAL.len()).saturating_add(post.len()));
-      tail.extend_from_slice(pre);
-      tail.extend_from_slice(LDAP_REAL.as_bytes());
-      tail.extend_from_slice(post);
-      ldap_wide(id, &tail)
-    }
-  }
-}
-
 /// A proper prefix of an accepted frame is not idle. EOF must close it, and
 /// every cut must agree on the bytes emitted before that close.
 fn ldap_truncated_closes_alike(machine: impl Fn() -> LdapWire, data: &[u8], cuts: &[usize]) -> Result<(), TestCaseError> {
@@ -239,17 +203,6 @@ fn ldap_truncated_closes_alike(machine: impl Fn() -> LdapWire, data: &[u8], cuts
   prop_assert_eq!(once.closed, byte.closed);
   prop_assert_eq!(&once.out, &split.out);
   prop_assert_eq!(&once.out, &byte.out);
-  Ok(())
-}
-
-fn ldap_hides_real(data: &[u8], cuts: &[usize]) -> Result<(), TestCaseError> {
-  let once = run_ldap(ldap_leg(LdapLeg::Up), data, &[]);
-  let split = run_ldap(ldap_leg(LdapLeg::Up), data, cuts);
-  let byte_cuts: Vec<usize> = (1..data.len()).collect();
-  let byte = run_ldap(ldap_leg(LdapLeg::Up), data, &byte_cuts);
-  for out in [&once.out, &split.out, &byte.out] {
-    prop_assert!(!ldap_contains(out, LDAP_REAL.as_bytes()));
-  }
   Ok(())
 }
 
@@ -297,10 +250,6 @@ proptest! {
     }
     let scaled: Vec<usize> = cuts.into_iter().map(|cut| cut % data.len().max(1)).collect();
     ldap_splits_match(|| ldap_leg(leg), &data, &scaled)?;
-    if matches!(leg, LdapLeg::Up) {
-      let out = run_ldap(ldap_leg(LdapLeg::Up), &data, &[]);
-      prop_assert!(!ldap_contains(&out.out, LDAP_REAL.as_bytes()));
-    }
     if matches!(leg, LdapLeg::DownSwap) && ldap_contains(&data, LDAP_FAKE.as_bytes()) {
       let swapped = run_ldap(ldap_leg(LdapLeg::DownSwap), &data, &[]);
       prop_assert!(ldap_contains(&swapped.out, LDAP_REAL.as_bytes()));
@@ -308,32 +257,7 @@ proptest! {
     }
   }
 
-  /// The real password stays out of guest-bound LDAP output for every cut.
-  #[test]
-  fn prop_ldap_guest_output_hides_the_real_password(
-    place in prop_oneof![
-      (1u8..=127, ldap_plain()).prop_map(|(id, pad)| LdapSecret::Diagnostic { id, pad }),
-      (1u8..=127, proptest::collection::vec(any::<u8>(), 0..8), proptest::collection::vec(any::<u8>(), 0..8))
-        .prop_map(|(id, pre, post)| LdapSecret::Body { id, pre, post }),
-      (
-        proptest::collection::vec(any::<u8>(), 5..=8),
-        proptest::collection::vec(any::<u8>(), 0..8),
-        proptest::collection::vec(any::<u8>(), 0..8),
-      ).prop_map(|(id, pre, post)| LdapSecret::Wide { id, pre, post }),
-    ],
-    cuts in proptest::collection::vec(any::<usize>(), 0..6),
-  ) {
-    let data = ldap_secret_frame(&place);
-    let scaled: Vec<usize> = cuts.into_iter().map(|cut| cut % data.len().max(1)).collect();
-    ldap_hides_real(&data, &scaled)?;
-    if matches!(place, LdapSecret::Diagnostic { .. }) {
-      ldap_splits_match(|| ldap_leg(LdapLeg::Up), &data, &scaled)?;
-      let out = run_ldap(ldap_leg(LdapLeg::Up), &data, &[]);
-      prop_assert!(ldap_contains(&out.out, LDAP_FAKE.as_bytes()));
-    }
-  }
-
-  /// Fragmented StartTLS reply, held password prefix, and wide message ids.
+  /// Fragmented StartTLS reply, password-prefix diagnostic, and wide message ids.
   #[test]
   fn prop_ldap_wide_id_starttls_and_password_prefix(
     shape in prop_oneof![Just(0u8), Just(1u8), Just(2u8)],

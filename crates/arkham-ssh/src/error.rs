@@ -1,9 +1,9 @@
 //! Crate error type: every fallible API returns `Result<T, Error>`.
 
 use std::io::Error as IoError;
-use std::path::PathBuf;
 use std::result::Result as StdResult;
 
+use arkham_config::Material;
 use russh::Error as RusshError;
 
 /// Every way SSH configuration adaptation and the SSH legs can fail.
@@ -21,11 +21,11 @@ pub enum Error {
   /// No ssh host key path is set or derivable for a granted ssh leg.
   #[error("ssh host key path is unset")]
   HostKeyUnset,
-  /// An ssh leg blob does not load.
-  #[error("ssh blob {path}: {source}", path = path.display())]
+  /// An ssh leg key does not load.
+  #[error("ssh key {material}: {source}")]
   Read {
-    /// Blob path.
-    path: PathBuf,
+    /// The key material.
+    material: Material,
     /// Underlying read failure.
     #[source]
     source: IoError,

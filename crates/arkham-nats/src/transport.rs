@@ -112,7 +112,7 @@ impl Open<'_> {
     let rules: Vec<(&str, &NatsAuth)> = once((label.as_str(), &scope.auth))
       .chain(peers.iter().map(|(peer, auth)| (peer.as_str(), auth)))
       .collect();
-    (Nats::shared_downstream(&rules, swap), Nats::shared_upstream(&rules))
+    (Nats::shared_downstream(&rules, swap), Nats::upstream())
   }
 }
 
@@ -134,7 +134,7 @@ impl NatsTransport<'_> {
   {
     let scope = &open.route.scope;
     let upstream = &scope.upstream;
-    let mut tcp = dial_marked(&upstream.host, upstream.port, open.conn.fwmark).await?;
+    let mut tcp = dial_marked(&upstream.host, upstream.port, open.conn.fwmark, open.conn.resolve).await?;
     let (mut down, mut up) = open.pair(true);
     let Some(rest) = server_info(&mut tcp, &mut up, &mut down, &mut guest).await? else {
       return Ok(());
@@ -177,7 +177,7 @@ impl NatsTransport<'_> {
     };
     let scope = &open.route.scope;
     let upstream = &scope.upstream;
-    let tcp = dial_marked(&upstream.host, upstream.port, conn.fwmark).await?;
+    let tcp = dial_marked(&upstream.host, upstream.port, conn.fwmark, conn.resolve).await?;
     let mut server = within("nats", conn.budget, self.connect_server(scope, &upstream.host, tcp)).await?;
     let mut guest = within(
       "nats",
@@ -313,6 +313,7 @@ where
 
 #[cfg(test)]
 mod tests {
+  use std::collections::BTreeMap;
   use std::io::Cursor;
   use std::pin::Pin;
   use std::task::{Context, Poll};
@@ -360,6 +361,7 @@ mod tests {
           budget: Duration::from_secs(10),
           mint: &mint,
           fwmark: None,
+          resolve: &BTreeMap::new(),
           tls: &tls,
         },
         authority: "nats.internal",
@@ -406,7 +408,7 @@ mod tests {
     wire.extend_from_slice(&[0x16, 0x03, 0x01]);
     let mut server = Cursor::new(wire);
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats");
+    let mut up = Nats::upstream();
     let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest).await.unwrap();
     assert_eq!(rest, Some(vec![0x16, 0x03, 0x01]));
@@ -426,7 +428,7 @@ mod tests {
     let info = b"INFO {\"server_id\":\"N1\",\"tls_required\":true,\"tls_available\":true,\"tls_verify\":false}\r\nCONNECT {\"x\":1}\r\n";
     let mut server = Cursor::new(info.to_vec());
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats");
+    let mut up = Nats::upstream();
     let mut down = Nats::downstream(&grants, "nats", true);
     let line = &info[..info.len() - b"CONNECT {\"x\":1}\r\n".len()];
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest)
@@ -445,7 +447,7 @@ mod tests {
     let info = b"INFO {\"server_id\":\"N1\",\"tls_required\":false,\"tls_available\":true,\"tls_verify\":true}\r\n";
     let mut server = Cursor::new(info.to_vec());
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats");
+    let mut up = Nats::upstream();
     let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest).await.unwrap();
     assert_eq!(rest, Some(Vec::new()));
@@ -516,7 +518,7 @@ mod tests {
     );
     let mut server = SliceReads { parts, index: 0 };
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats");
+    let mut up = Nats::upstream();
     let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest)
       .await
@@ -537,7 +539,7 @@ mod tests {
     let parts = [first, second];
     let mut server = SliceReads { parts: &parts, index: 0 };
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats");
+    let mut up = Nats::upstream();
     let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest).await.unwrap();
     assert_eq!(rest, Some(b"EXTRA".to_vec()));
@@ -565,7 +567,7 @@ mod tests {
     let info = b"INFO {\"nonce\":\"N0NCE\",\"server_id\":\"N1\"}\r\n";
     let mut server = Cursor::new(info.to_vec());
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats");
+    let mut up = Nats::upstream();
     let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest).await.unwrap();
     assert_eq!(rest, Some(Vec::new()));
@@ -599,7 +601,7 @@ mod tests {
     let parts = [first, second];
     let mut server = SliceReads { parts: &parts, index: 0 };
     let mut guest = Vec::new();
-    let mut up = Nats::upstream(&grants, "nats");
+    let mut up = Nats::upstream();
     let mut down = Nats::downstream(&grants, "nats", true);
     let rest = server_info(&mut server, &mut up, &mut down, &mut guest).await.unwrap();
     assert_eq!(rest, Some(Vec::new()));
@@ -634,7 +636,7 @@ mod tests {
     for (wire, armed) in cases {
       let mut server = Cursor::new(wire.to_vec());
       let mut guest = Vec::new();
-      let mut up = Nats::upstream(&grants, "nats");
+      let mut up = Nats::upstream();
       let mut down = Nats::downstream(&grants, "nats", true);
       let opened = server_info(&mut server, &mut up, &mut down, &mut guest).await.expect("info read");
       if wire.is_empty() {

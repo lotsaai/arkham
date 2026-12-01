@@ -2,11 +2,14 @@
 
 use std::error::Error as StdError;
 use std::io::Error as IoError;
-use std::path::PathBuf;
 
 use crate::connection::TrustAnchorsError;
+use arkham_config::Error as ConfigError;
+use arkham_config::Material;
+use arkham_fnox::Error as FnoxError;
 use arkham_transport::Error as TransportError;
 use httparse::Error as HttparseError;
+use serde_json::Error as JsonError;
 
 /// Every way proxy setup and connection serving can fail.
 ///
@@ -40,10 +43,10 @@ pub enum Error {
   #[error(transparent)]
   TrustAnchors(#[from] TrustAnchorsError),
   /// An entry `root_cert` relay does not build.
-  #[error("trust bundle {path}: {source}", path = path.display())]
+  #[error("trust bundle {bundle}: {source}")]
   EntryTrustBundle {
-    /// Bundle path.
-    path: PathBuf,
+    /// The bundle.
+    bundle: Material,
     /// Underlying relay failure.
     #[source]
     source: Box<Error>,
@@ -110,14 +113,60 @@ pub enum Error {
     source: Box<dyn StdError + Send + Sync>,
   },
   /// An entry names a trust bundle the state never built.
-  #[error("unknown trust bundle `{path}`", path = path.display())]
+  #[error("unknown trust bundle {bundle}")]
   UnknownTrustBundle {
-    /// Missing bundle path.
-    path: PathBuf,
+    /// The missing bundle.
+    bundle: Material,
   },
   /// A project was registered at cgroup id zero.
   #[error("cgroup id zero is not a project")]
   ProjectCgroup,
+  /// The state directory does not resolve.
+  #[error(transparent)]
+  StateDir(Box<ConfigError>),
+  /// The sandbox store cannot be listed, or a sandbox's entry cannot be
+  /// created or removed.
+  #[error(transparent)]
+  Store(Box<ConfigError>),
+  /// An issuer returned an access token for a flow with no fnox target.
+  #[error("grant `{label}`: access token issued, but the flow names no access_key")]
+  AccessUnbound {
+    /// Grant label.
+    label: String,
+  },
+  /// Distinct values cannot be recovered from a single fnox key.
+  #[error("grant `{label}`: multiple issued values target fnox key `{key}`")]
+  MintKeyConflict {
+    /// Grant label.
+    label: String,
+    /// The shared fnox key.
+    key: String,
+  },
+  /// An issued token needs a fnox configuration.
+  #[error("the project has no fnox configuration for issued tokens")]
+  MintWithoutFnox,
+  /// A persisted project must be recovered before publication.
+  #[error("project {project} has issued decoys to restore")]
+  MintRestoreRequired {
+    /// The project's cgroup id.
+    project: u64,
+  },
+  /// The token could not be saved in fnox.
+  #[error("could not store issued token under `{key}`")]
+  MintStore {
+    /// The target fnox key.
+    key: String,
+    /// Underlying write failure.
+    #[source]
+    source: Box<FnoxError>,
+  },
+  /// The rewritten token response cannot be serialized.
+  #[error("serialize minted token response: {source}")]
+  MintBody {
+    /// Underlying serialization failure.
+    #[source]
+    source: JsonError,
+  },
   /// A protocol crate rejects one of its connection-string rules.
   #[error("rule `{label}`: {source}")]
   Rule {
@@ -134,6 +183,23 @@ pub enum Error {
     label: String,
     /// The scheme the rule states.
     scheme: &'static str,
+  },
+  /// A lease a project obtained cannot be obtained again after a reload.
+  #[error("lease `{lease}` could not be obtained again")]
+  Renew {
+    /// The lease's name in fnox.
+    lease: String,
+    /// The fnox failure.
+    #[source]
+    source: Box<FnoxError>,
+  },
+  /// A lease no longer produces a variable a decoy the agent holds stands for.
+  #[error("lease `{lease}` no longer produces `{field}`")]
+  RenewField {
+    /// The lease's name in fnox.
+    lease: String,
+    /// The variable the decoy stands for.
+    field: String,
   },
 }
 

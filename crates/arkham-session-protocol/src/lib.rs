@@ -1,7 +1,8 @@
-//! Line-delimited JSON between the wrapper and the daemon.
+//! Line-delimited JSON between the daemon and its control clients: the
+//! wrapper requesting admission to a sandbox, and `arkham approve` asking for a reload.
 //!
-//! The socket is the session. The message does not carry a session id or a
-//! pid: those come from the kernel's peer credentials.
+//! The daemon selects the sandbox from the canonical working directory and
+//! authenticates the wrapper through the kernel's peer credentials.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -18,13 +19,39 @@ mod socket;
 use arkham_launch_plan::LaunchPlan;
 pub use error::{Error, Result};
 #[cfg(target_os = "linux")]
-pub use socket::{ensure_socket_dir, trusted_socket};
+pub use socket::{connect_daemon, ensure_socket_dir, trusted_socket};
 
 /// Largest control message accepted.
 const CONTROL_CAP: usize = 1024 * 1024;
 
+/// The first line a control client sends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ControlRequest {
+  /// Find or open a sandbox and register its agent.
+  Register(RegisterRequest),
+  /// Prepare the live sandboxes `scope` covers again from their config.
+  Reload {
+    /// Which sandboxes.
+    scope: ReloadScope,
+  },
+}
+
+/// The sandboxes a reload covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ReloadScope {
+  /// Every sandbox containing the project at `root`.
+  Project {
+    /// Project root, as the sandbox's record holds it.
+    root: PathBuf,
+  },
+  /// Every sandbox.
+  Global,
+}
+
 /// What the wrapper sends. `cwd` selects a project. It does not authorize one.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterRequest {
   /// Directory the wrapper was started in.
   pub cwd: PathBuf,
@@ -41,7 +68,7 @@ pub struct RegisterRequest {
 pub enum RegisterResponse {
   /// The wrapper must join this cgroup before requesting activation.
   Join {
-    /// Empty session cgroup.
+    /// Project leaf the wrapper must join.
     cgroup: PathBuf,
   },
   /// The peer is placed and capture is active.
@@ -49,10 +76,15 @@ pub enum RegisterResponse {
     /// Launch plan.
     plan: LaunchPlan,
   },
-  /// Registration or activation was rejected.
+  /// Registration, activation or a reload was rejected.
   Rejected {
-    /// Safe explanation for the wrapper.
+    /// Safe explanation for the client.
     error: String,
+  },
+  /// A reload prepared every sandbox it covers again.
+  Reloaded {
+    /// How many sandboxes it prepared again.
+    sandboxes: usize,
   },
 }
 
@@ -71,22 +103,40 @@ pub fn daemon_socket_path() -> Result<PathBuf> {
   Ok(PathBuf::from(base).join("arkham").join("daemon.sock"))
 }
 
-/// Decode one register request.
+/// Encode one control request.
+///
+/// # Errors
+///
+/// Returns [`Error::ControlMessage`] when the request cannot be encoded.
+pub fn encode_request(request: &ControlRequest) -> Result<Vec<u8>> {
+  serde_json::to_vec(request).map_err(|source| Error::ControlMessage { source })
+}
+
+/// Decode one control request.
 ///
 /// # Errors
 ///
 /// Returns [`Error::ControlMessage`] when `bytes` is not the request JSON.
-pub fn decode_request(bytes: &[u8]) -> Result<RegisterRequest> {
+pub fn decode_request(bytes: &[u8]) -> Result<ControlRequest> {
   serde_json::from_slice(bytes).map_err(|source| Error::ControlMessage { source })
 }
 
-/// Encode one register response.
+/// Encode one daemon response.
 ///
 /// # Errors
 ///
 /// Returns [`Error::ControlMessage`] when the response cannot be encoded.
 pub fn encode_response(response: &RegisterResponse) -> Result<Vec<u8>> {
   serde_json::to_vec(response).map_err(|source| Error::ControlMessage { source })
+}
+
+/// Decode one daemon response.
+///
+/// # Errors
+///
+/// Returns [`Error::ControlMessage`] when `bytes` is not the response JSON.
+pub fn decode_response(bytes: &[u8]) -> Result<RegisterResponse> {
+  serde_json::from_slice(bytes).map_err(|source| Error::ControlMessage { source })
 }
 
 /// Read one line, capped at 1 MiB.
@@ -137,6 +187,42 @@ mod tests {
     assert_eq!(err.registration_detail(), "registration failed");
     assert!(!err.registration_detail().contains("MARKER_SECRET"));
     assert_eq!(Error::RuntimeDir.registration_detail(), "XDG_RUNTIME_DIR is unset or not private");
+  }
+
+  #[test]
+  fn register_and_reload_round_trip_and_an_untagged_register_line_is_refused() {
+    let requests = [
+      ControlRequest::Register(RegisterRequest {
+        cwd: PathBuf::from("/work"),
+        profile: WriteProfile::ReadOnly,
+        env: BTreeMap::from([("TERM".to_string(), "xterm".to_string())]),
+      }),
+      ControlRequest::Reload {
+        scope: ReloadScope::Project {
+          root: PathBuf::from("/work"),
+        },
+      },
+      ControlRequest::Reload {
+        scope: ReloadScope::Global,
+      },
+    ];
+    for request in requests {
+      assert_eq!(decode_request(&encode_request(&request).unwrap()).unwrap(), request);
+    }
+    assert_eq!(
+      encode_request(&ControlRequest::Reload {
+        scope: ReloadScope::Global
+      })
+      .unwrap(),
+      br#"{"type":"reload","scope":{"kind":"global"}}"#
+    );
+    let untagged = br#"{"cwd":"/work","profile":"read-only","env":{}}"#;
+    assert!(matches!(decode_request(untagged), Err(Error::ControlMessage { .. })));
+    let reloaded = RegisterResponse::Reloaded { sandboxes: 2 };
+    assert!(matches!(
+      decode_response(&encode_response(&reloaded).unwrap()).unwrap(),
+      RegisterResponse::Reloaded { sandboxes: 2 }
+    ));
   }
 
   #[tokio::test]

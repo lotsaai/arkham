@@ -20,7 +20,7 @@ use crate::Error;
 #[cfg(test)]
 use crate::cgroup::{read_cgroup, read_starttime, release_session, session_cgroup, session_cgroup_io};
 use crate::plan::bwrap_argv;
-use arkham_launch_plan::{LaunchPlan, PRIVATE_SESSION_ROOT};
+use arkham_launch_plan::{LaunchPlan, PRIVATE_SESSION_ROOT, REQUESTS_DEST};
 
 /// Path of the plan inside the sandbox. The bytes come from a memfd.
 const PLAN_DEST: &str = "/arkham/plan.json";
@@ -166,6 +166,7 @@ fn apply_landlock(plan: &LaunchPlan) -> Result<(), Error> {
     }
     FsPolicy::Unrestricted => {}
   }
+  ruleset = add_path(ruleset, Path::new(REQUESTS_DEST), all)?;
   let status = ruleset.restrict_self().map_err(|source| Error::Landlock { source })?;
   require_full_enforcement(&status.ruleset)
 }
@@ -220,6 +221,7 @@ mod tests {
       protected: Vec::new(),
       ca_host: PathBuf::from("/scratch/ca.pem"),
       ca_dest: PathBuf::from("/arkham/ca.pem"),
+      requests: PathBuf::from("/state/sandboxes/7/requests"),
       env: Vec::new(),
       workdir: PathBuf::from("/work"),
       shell: "sh".into(),
@@ -294,7 +296,7 @@ mod tests {
     let start = read_starttime(pid).unwrap();
     let slot = session_cgroup(pid, start).unwrap();
     assert!(matches!(slot.confirm(), Err(Error::SessionReused)));
-    release_session(&slot.path).await.unwrap();
+    release_session(&slot.sandbox_path).await.unwrap();
     assert_eq!(read_cgroup(pid).unwrap(), before);
   }
 
@@ -308,7 +310,7 @@ mod tests {
     let start = read_starttime(pid).unwrap();
     let slot = session_cgroup(pid, start).unwrap();
     assert!(matches!(slot.confirm(), Err(Error::SessionReused)));
-    release_session(&slot.path).await.unwrap();
+    release_session(&slot.sandbox_path).await.unwrap();
     assert_eq!(read_cgroup(pid).unwrap(), before);
     assert!(child.0.try_wait().unwrap().is_none());
   }
@@ -332,7 +334,7 @@ mod tests {
         .arg("-c")
         .arg("printf 0 > \"$1/cgroup.procs\" || exit 1; echo ready; read done")
         .arg("member")
-        .arg(&slot.path)
+        .arg(&slot.project_path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -343,7 +345,8 @@ mod tests {
       .read_line(&mut line)
       .unwrap();
     assert_eq!(line, "ready\n");
-    release_session(&slot.path).await.unwrap();
+    release_session(&slot.sandbox_path).await.unwrap();
+    assert!(!slot.sandbox_path.exists());
     assert!(!member.0.wait().unwrap().success());
     assert!(unrelated.0.try_wait().unwrap().is_none());
     assert_eq!(read_cgroup(unrelated.0.id()).unwrap(), before);

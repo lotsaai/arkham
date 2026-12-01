@@ -5,28 +5,37 @@
 
 mod error;
 mod layers;
+mod leases;
 
 pub use error::Error;
+pub use layers::chain_files;
+pub use leases::{Lease, Leases, Obtained, declare_client_credentials};
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::Path;
+use std::sync::Arc;
 
-use arkham_config::{AppConfig, IfMissing, RuleCfg};
+use arkham_config::{AppConfig, IfMissing, Origin, RuleCfg, SandboxDecoys};
 use arkham_config::{Registry, authority_of};
+use fnox_core::config::Config;
 use fnox_core::env as fnox_env;
 use secrecy::SecretString;
+
+use crate::layers::Loaders;
 
 /// Merged fnox config plus the profiles and names it declares.
 #[derive(Clone, Debug)]
 pub struct FnoxSource {
-  config: fnox_core::config::Config,
+  config: Config,
   profiles: Vec<String>,
   declared: BTreeSet<String>,
+  loaders: Arc<Loaders>,
 }
 
 /// Map a discovery failure with no config found to `None`; other errors stay.
-fn discovered_or_none(found: fnox_core::Result<fnox_core::config::Config>) -> Result<Option<fnox_core::config::Config>, Error> {
+fn discovered_or_none(found: fnox_core::Result<(Config, Loaders)>) -> Result<Option<(Config, Loaders)>, Error> {
   match found {
     Ok(config) => Ok(Some(config)),
     Err(fnox_core::FnoxError::ConfigNotFound { .. }) => Ok(None),
@@ -36,14 +45,14 @@ fn discovered_or_none(found: fnox_core::Result<fnox_core::config::Config>) -> Re
 
 /// The profile stack the chain loaded with, expanded through inheritance the
 /// way `load_with_recursion` does, so lookup sees the same stack.
-fn active_profiles(config: &fnox_core::config::Config) -> Result<Vec<String>, Error> {
+fn active_profiles(config: &Config) -> Result<Vec<String>, Error> {
   config
-    .resolve_profiles(&fnox_core::config::Config::get_profiles(&[]))
+    .resolve_profiles(&Config::get_profiles(&[]))
     .map_err(|source| Error::Profiles { source: Box::new(source) })
 }
 
 /// Names a config declares under the active profiles.
-fn declared_names(config: &fnox_core::config::Config, profiles: &[String]) -> Result<BTreeSet<String>, Error> {
+fn declared_names(config: &Config, profiles: &[String]) -> Result<BTreeSet<String>, Error> {
   // Same setting value() reads through get_secret, so the declared set and the
   // resolved value cannot disagree about whether top-level secrets count.
   let no_defaults = fnox_core::settings::Settings::get().no_defaults;
@@ -79,8 +88,8 @@ impl FnoxSource {
     Self::from_discovered(crate::layers::discover_from(start))
   }
 
-  fn from_discovered(found: fnox_core::Result<fnox_core::config::Config>) -> Result<Option<Self>, Error> {
-    let Some(config) = discovered_or_none(found)? else {
+  fn from_discovered(found: fnox_core::Result<(Config, Loaders)>) -> Result<Option<Self>, Error> {
+    let Some((config, loaders)) = discovered_or_none(found)? else {
       return Ok(None);
     };
     let profiles = active_profiles(&config)?;
@@ -89,23 +98,77 @@ impl FnoxSource {
       config,
       profiles,
       declared,
+      loaders: Arc::new(loaders),
     }))
   }
 
-  /// Open one explicit config file; test injection point.
+  /// Open one explicit config file, loaded by its own directory; test
+  /// injection point.
   #[cfg(test)]
   fn open_at(path: &Path) -> Result<Self, Error> {
-    let config = crate::layers::load(path).map_err(|source| Error::ConfigFile {
+    let failed = |source| Error::ConfigFile {
       path: path.to_path_buf(),
       source: Box::new(source),
-    })?;
+    };
+    let config = crate::layers::load(path).map_err(failed)?;
+    let mut loaders = Loaders::default();
+    loaders.record(&config, path.parent().unwrap()).map_err(failed)?;
     let profiles = active_profiles(&config)?;
     let declared = declared_names(&config, &profiles)?;
     Ok(Self {
       config,
       profiles,
       declared,
+      loaders: Arc::new(loaders),
     })
+  }
+
+  /// Discover every leaf's fnox chain before computing any file's scope.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first discovery error.
+  pub fn discover_sandbox<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Result<Vec<Option<Self>>, Error> {
+    let mut sources = roots.into_iter().map(Self::open_from).collect::<Result<Vec<_>, _>>()?;
+    let mut loaders = Loaders::default();
+    for source in sources.iter().flatten() {
+      loaders.merge(&source.loaders);
+    }
+    let loaders = Arc::new(loaders);
+    for source in sources.iter_mut().flatten() {
+      source.loaders = Arc::clone(&loaders);
+    }
+    Ok(sources)
+  }
+
+  /// Remove declarations owned by a different project before resolving values.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when fnox cannot attribute or list a secret.
+  pub fn restrict(&mut self, start: &Path, tables: &SandboxDecoys) -> Result<BTreeSet<String>, Error> {
+    let mut omitted = BTreeSet::new();
+    let mut failure = None;
+    if !tables.has_foreign_ancestor(start) {
+      return Ok(omitted);
+    }
+    // Filter before merging so another project's definition cannot hide a global one.
+    let filtered = layers::discover_with_filter(start, &mut |layer, dir| {
+      if failure.is_none()
+        && let Err(err) = restrict_layer(layer, dir, &self.loaders, tables, &mut omitted)
+      {
+        failure = Some(err);
+      }
+    });
+    if let Some(err) = failure {
+      return Err(err);
+    }
+    let (config, _) = filtered.map_err(|source| Error::Discovery { source: Box::new(source) })?;
+    self.profiles = active_profiles(&config)?;
+    self.declared = declared_names(&config, &self.profiles)?;
+    omitted.retain(|name| !self.declared.contains(name));
+    self.config = config;
+    Ok(omitted)
   }
 
   /// Names fnox declares, sorted.
@@ -114,33 +177,102 @@ impl FnoxSource {
     &self.declared
   }
 
+  /// Where fnox declares `key`: the file its value comes from and the
+  /// directories of the levels that loaded that file.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the declaration or its loading directory is unknown.
+  pub fn origin(&self, key: &str) -> Result<Origin, Error> {
+    let secret = self.config.get_secret(&self.profiles, key).map_err(|source| Error::Secret {
+      key: key.to_string(),
+      source: Box::new(source),
+    })?;
+    let Some(file) = secret.and_then(|secret| secret.source_path.clone()) else {
+      return Err(Error::SecretWithoutSource { key: key.to_string() });
+    };
+    secret_origin(&self.loaders, key, &file)
+  }
+
   /// Value for one key: `None` when fnox does not declare it, error when a
   /// declared key resolves to nothing usable (no value or an empty one).
   async fn value(&self, key: &str) -> Result<Option<String>, Error> {
     if !self.declared.contains(key) {
       return Ok(None);
     }
-    let Some(secret) = self.config.get_secret(&self.profiles, key).map_err(|source| Error::Secret {
-      key: key.to_string(),
-      source: Box::new(source),
-    })?
-    else {
-      return Err(Error::DeclaredNoValue { key: key.to_string() });
-    };
-    let resolved = fnox_core::secret_resolver::resolve_secret(&self.config, &self.profiles, key, secret)
-      .await
-      .map_err(|source| Error::Secret {
-        key: key.to_string(),
-        source: Box::new(source),
-      })?;
-    let Some(value) = resolved else {
-      return Err(Error::DeclaredNoValue { key: key.to_string() });
-    };
-    if value.is_empty() {
-      return Err(Error::DeclaredEmpty { key: key.to_string() });
-    }
-    Ok(Some(value))
+    resolve_value(&self.config, &self.profiles, key).await
   }
+}
+
+async fn resolve_value(config: &Config, profiles: &[String], key: &str) -> Result<Option<String>, Error> {
+  let failed = |source| Error::Secret {
+    key: key.to_string(),
+    source: Box::new(source),
+  };
+  let Some(secret) = config.get_secret(profiles, key).map_err(failed)? else {
+    return Ok(None);
+  };
+  let resolved = fnox_core::secret_resolver::resolve_secret(config, profiles, key, secret)
+    .await
+    .map_err(failed)?;
+  let Some(value) = resolved else {
+    return Err(Error::DeclaredNoValue { key: key.to_string() });
+  };
+  if value.is_empty() {
+    return Err(Error::DeclaredEmpty { key: key.to_string() });
+  }
+  Ok(Some(value))
+}
+
+fn restrict_layer(
+  layer: &mut Config,
+  dir: &Path,
+  loaders: &Loaders,
+  tables: &SandboxDecoys,
+  omitted: &mut BTreeSet<String>,
+) -> Result<(), Error> {
+  let origin = Origin::direct(&dir.join("fnox.toml"))?;
+  if !tables.permits(&origin)? {
+    layer.leases.clear();
+    for profile in layer.profiles.values_mut() {
+      profile.leases.clear();
+    }
+  }
+  let groups = std::iter::once((&mut layer.secrets, &mut layer.secret_sources)).chain(
+    layer
+      .profiles
+      .values_mut()
+      .map(|profile| (&mut profile.secrets, &mut profile.secret_sources)),
+  );
+  for (secrets, sources) in groups {
+    let mut foreign = Vec::new();
+    for (key, secret) in secrets.iter() {
+      let file = secret
+        .source_path
+        .as_ref()
+        .ok_or_else(|| Error::SecretWithoutSource { key: key.clone() })?;
+      if !tables.permits(&secret_origin(loaders, key, file)?)? {
+        foreign.push(key.clone());
+      }
+    }
+    for key in foreign {
+      secrets.shift_remove(&key);
+      sources.retain(|name, _| name != &key);
+      omitted.insert(key);
+    }
+  }
+  Ok(())
+}
+
+fn secret_origin(loaders: &Loaders, key: &str, file: &Path) -> Result<Origin, Error> {
+  let loaded_by = loaders.loaded_by(file).ok_or_else(|| Error::SecretWithoutLoader {
+    key: key.to_string(),
+    file: file.to_path_buf(),
+  })?;
+  Ok(Origin::Declared {
+    loaded_by: loaded_by.to_vec(),
+    file: file.to_path_buf(),
+  })
 }
 
 /// Environment variables fnox itself reads: its own configuration, and the
@@ -279,33 +411,43 @@ impl RulePass<'_> {
   }
 
   /// Derive catalog rules: the catalog comes from what fnox declares and
-  /// the registry hosts; config states overrides, not every name. An
-  /// explicit rule wins per env, and a name the registry gives no hosts
-  /// derives nothing.
-  fn derive_catalog(&self, config: &mut AppConfig) {
+  /// the registry; config states overrides, not every name. An explicit
+  /// rule wins per env, and a name the registry gives no hosts derives a
+  /// rule with no hosts. A derived rule's origin is the fnox file that
+  /// declares its secret.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when fnox records no declaring file for a derived
+  /// secret, or no level that loaded it.
+  fn derive_catalog(&self, config: &mut AppConfig) -> Result<(), Error> {
     let Some(source) = self.fnox else {
-      return;
+      return Ok(());
     };
     let covered = config.rules.values().map(|rule| rule.env.clone()).collect::<BTreeSet<_>>();
     for name in source.declared() {
-      if covered.contains(name) || self.registry.lookup(name).is_none_or(|known| known.hosts.is_empty()) {
+      if covered.contains(name) || self.registry.lookup(name).is_none() {
         continue;
       }
-      config.rules.entry(name.to_lowercase()).or_insert_with(|| RuleCfg {
-        env: name.clone(),
-        value: None,
-        real: None,
-        generated: false,
-        fnox_key: None,
-        allow: Vec::new(),
-        pattern: None,
-        oauth2: None,
-        registry: None,
-        if_missing: IfMissing::Warn,
-        tls: BTreeMap::new(),
-        ssh: BTreeMap::new(),
-      });
+      if let Entry::Vacant(slot) = config.rules.entry(name.to_lowercase()) {
+        slot.insert(RuleCfg {
+          env: name.clone(),
+          value: None,
+          real: None,
+          generated: false,
+          fnox_key: None,
+          allow: Vec::new(),
+          pattern: None,
+          oauth2: None,
+          registry: None,
+          if_missing: IfMissing::Warn,
+          tls: BTreeMap::new(),
+          ssh: BTreeMap::new(),
+          origin: source.origin(name)?,
+        });
+      }
     }
+    Ok(())
   }
 
   /// Fetch every rule's value before the map is mutated, so rules stay
@@ -388,6 +530,11 @@ impl RulePass<'_> {
         return Ok(true);
       }
     }
+    rule.pattern = rule.pattern.take().filter(|pattern| !pattern.is_empty());
+    if rule.pattern.is_none() {
+      rule.pattern = Some(self.registry.template(&rule.env, None).into_owned());
+    }
+    let source = if inline { "inline" } else { "fnox" };
     let mut hosts = self.registry.hosts_for(rule).to_vec();
     for entry in &rule.allow {
       if !hosts.contains(entry) {
@@ -395,15 +542,18 @@ impl RulePass<'_> {
       }
     }
     if hosts.is_empty() {
-      Self::skip(label, rule, "no hosts: registry has no entry and `allow` is empty")?;
-      return Ok(true);
+      // No host may receive the value; the rule stays so responses redact it.
+      tracing::info!(label, env = %rule.env, value = source, "rule resolved without hosts");
+      return Ok(false);
     }
     // Unioned once here so `grants::resolve` sees the final list.
     rule.allow = hosts;
     if rule.oauth2.is_none() {
       rule.oauth2 = self.registry.flow_for(rule);
     }
-    if let Some(flow) = &rule.oauth2 {
+    let key = Self::fnox_key(rule);
+    if let Some(flow) = &mut rule.oauth2 {
+      flow.refresh_key = Some(key);
       for url in [&Some(flow.token_url.clone()), &flow.authorize_url, &flow.refresh_url]
         .into_iter()
         .flatten()
@@ -414,11 +564,6 @@ impl RulePass<'_> {
         }
       }
     }
-    rule.pattern = rule.pattern.take().filter(|pattern| !pattern.is_empty());
-    if rule.pattern.is_none() {
-      rule.pattern = Some(self.registry.template(&rule.env, None).into_owned());
-    }
-    let source = if inline { "inline" } else { "fnox" };
     let key = Self::fnox_key(rule);
     let key = (key != rule.env).then_some(key);
     tracing::info!(label, env = %rule.env, fnox_key = key.as_deref(), hosts = rule.allow.len(), value = source, "rule resolved");
@@ -460,7 +605,7 @@ pub async fn resolve(config: &mut AppConfig, registry: &Registry, fnox: Option<F
     values: BTreeMap::new(),
     claimed,
   };
-  pass.derive_catalog(config);
+  pass.derive_catalog(config)?;
   pass.fetch_values(config).await?;
   let mut dropped = Vec::new();
   for (label, rule) in &mut config.rules {
@@ -504,12 +649,17 @@ mod tests {
     let registry = Registry::load(None).unwrap();
     let mut rule = rule("GITHUB_TOKEN");
     rule.oauth2 = Some(OAuthFlow {
-      flow: FlowKind::ClientCredentials,
+      flow: FlowKind::Refresh,
       token_url: "https://auth.example.com/oauth/token".into(),
       authorize_url: None,
       refresh_url: None,
       rotates_refresh: false,
       token_fields: Vec::new(),
+      client_id: None,
+      client_secret: None,
+      access_key: None,
+      refresh_key: None,
+      env: None,
     });
     let mut config = config_with("gh", rule);
     resolve(&mut config, &registry, None, &[]).await.unwrap();
@@ -559,29 +709,13 @@ mod tests {
     assert_eq!(config.rules["gh"].pattern.as_deref(), Some("ghp_{hex:40}"));
   }
   #[tokio::test]
-  async fn missing_hosts_error_by_default() {
+  async fn a_rule_without_hosts_is_kept_with_no_hosts() {
     let registry = Registry::load(None).unwrap();
     let mut config = config_with("unknown", rule("NO_SUCH_SERVICE_TOKEN"));
-    let err = resolve(&mut config, &registry, None, &[]).await.unwrap_err();
-    assert!(err.to_string().contains("no hosts"), "{err:?}");
-  }
-  #[tokio::test]
-  async fn missing_hosts_warn_drops_the_rule() {
-    let registry = Registry::load(None).unwrap();
-    let mut rule = rule("NO_SUCH_SERVICE_TOKEN");
-    rule.if_missing = IfMissing::Warn;
-    let mut config = config_with("unknown", rule);
     resolve(&mut config, &registry, None, &[]).await.unwrap();
-    assert!(config.rules.is_empty());
-  }
-  #[tokio::test]
-  async fn missing_hosts_ignore_drops_the_rule_silently() {
-    let registry = Registry::load(None).unwrap();
-    let mut rule = rule("NO_SUCH_SERVICE_TOKEN");
-    rule.if_missing = IfMissing::Ignore;
-    let mut config = config_with("unknown", rule);
-    resolve(&mut config, &registry, None, &[]).await.unwrap();
-    assert!(config.rules.is_empty());
+    let rule = &config.rules["unknown"];
+    assert!(rule.allow.is_empty(), "{:?}", rule.allow);
+    assert_eq!(rule.value.as_ref().unwrap().expose_secret(), "inline");
   }
 
   fn rule(env: &str) -> RuleCfg {
@@ -598,6 +732,10 @@ mod tests {
       if_missing: IfMissing::Error,
       tls: BTreeMap::new(),
       ssh: BTreeMap::new(),
+      origin: Origin::Declared {
+        file: PathBuf::from("/fixture/arkham.toml"),
+        loaded_by: vec![PathBuf::from("/fixture")],
+      },
     }
   }
 
@@ -608,10 +746,12 @@ mod tests {
         handoff_socket: None,
         handoff_uid: None,
         ca_file: None,
+        state_dir: None,
         root_certs: Vec::new(),
         ssh_host_key: None,
         ssh_known_hosts: None,
         handshake_timeout_secs: 10,
+        resolve: BTreeMap::new(),
       },
       workspace: WorkspaceCfg::default(),
       rules: BTreeMap::new(),

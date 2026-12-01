@@ -7,26 +7,22 @@ What arkham defends against, what it does not, and the edges you are choosing to
 A credential that leaves the agent is the decoy. The agent holds only a format-valid fake and works unchanged — the swap is transparent. Concretely:
 
 - **Exfiltration to a third party.** A prompt-injected tool, a curious dependency, or a log sink receives the decoy. Any host outside the allow entries gets the decoy and rejects it. The real value never travels there.
-- **Leaked environment or config.** An agent environment dump, a screenshot, or a paste of `env` carries decoys, which are deterministic and safe to commit.
-- **The token-issuance path.** When a rule's registry entry declares an OAuth2 flow, freshly issued tokens never reach the agent: the proxy rewrites the token response, the agent holds a minted decoy, and later requests swap it back. Rotating refresh tokens get one decoy per issued value.
-- **The response path.** arkham redacts real values back to decoys in responses, so even output from a granted host shows the client the fake.
+- **Leaked environment or config.** An agent environment dump, a screenshot, or a paste of `env` carries decoys, which are random and reveal nothing about the real values.
+- **The token-issuance path.** Freshly issued tokens never reach the agent. For a fnox lease, arkham answers the token request from fnox; for a rule's `oauth2` flow, the agent's own exchange goes to the issuer and arkham replaces the issued tokens in the response with decoys. Later requests swap the decoys back.
+- **The response path.** In HTTP responses arkham redacts every real value the project holds back to its decoy, whatever host its rule names, so even output from a granted host shows the client the fake. Other protocols are not rewritten on the way back: arkham only swaps the credential so the login works.
 
-## Runtime token minting
+## Leases and flows
 
-Static decoys are seeded on the env name; minted decoys are seeded on the real token value and render from the same registry pattern, so a minted decoy has the same shape as every other decoy. Minted pairs live in the proxy's memory for the process lifetime and are shared across connections, because agents reuse tokens across connections.
+An access-token decoy is random and has the issued value's length. Arkham writes the real access token to the flow's `access_key` in fnox. A refresh-token decoy is the rule's own decoy, and its real value goes into the rule's fnox secret. Issued decoys last for the life of the sandbox, including across daemon restarts, as long as fnox can provide their current values. A decoy works only on requests to hosts covered by the grant that issued it.
 
-The trigger is a grant plus a declared flow, never shape alone: a JSON body on an ungranted host that happens to contain `access_token` is untouched. On a flow-granted endpoint, a token response that cannot be parsed as a flat JSON object passes through unchanged; the proxy mints only what it can positively identify. A token body larger than the internal cap, or a chunked body whose framing does not validate, fails closed: the connection drops rather than forward a real token. Compressed token responses are opaque to the proxy and pass through; a vendor that compresses token responses reduces coverage, not safety.
-
-The proxy translates and never participates in the protocol: it does not initiate refreshes, hold expiry timers, or schedule token acquisition. What the agent does, the proxy observes and translates.
+The trigger is a granted connection to the endpoint a fnox lease or an `oauth2` flow names. A token request that asks for more than a lease gives goes to the issuer unchanged, decoy and all. If arkham cannot keep a rotated refresh token, it does not send the token request. If arkham cannot obtain a lease, inspect a token response, or write an issued token to fnox, it closes the connection.
 
 ### Edges you accept
 
 | Edge | Consequence |
 | --- | --- |
-| Proxy restart | Minted decoys are memory-only. A restarted proxy does not know the decoys the agent still holds; the next request sends an unknown decoy, the upstream rejects it, and the agent re-authenticates. |
+| Missing fnox value after restart | The old decoy no longer swaps. Obtain a new token after restoring the fnox configuration. |
 | Authorization-code browser leg | The redirect `code` reaches the agent unchanged. A human login on their own machine is outside the model. |
-| Compressed token responses | Not rewritten (opaque to the proxy). Coverage gap, not a leak direction. |
-| Mint-failure passthrough | A body that is JSON but unparseable, or a mint error, passes through with the field it could not mint. Rare and logged. |
 
 The grant list is the blast radius. `https://api.anthropic.com` means the real key reaches exactly that authority (any path on it, see below) and nowhere else.
 
@@ -47,6 +43,7 @@ The grant list is the blast radius. `https://api.anthropic.com` means the real k
 | Compromised arkham process | The daemon holds real values and the CA. Treat it and its host as trusted. |
 | Workload trusts extra CAs | A workload with its own MITM proxy in front of arkham sees pre-substitution traffic only if it holds the real credential, which it does not; but it can still see decoy traffic and everything else in the namespace. |
 | UDP | Connected UDP is relayed unchanged without substitution. Unconnected `sendto` traffic, including typical DNS, is not captured. |
+| Non-HTTP responses | On PostgreSQL, Redis, SMTP, LDAP, NATS, AMQP, and raw TCP, whatever the server sends back reaches the agent unchanged: a managed secret stored there, or the injected password echoed by a command such as Redis `MONITOR`. Keep managed secrets out of those systems. |
 
 Capture is scoped by cgroup membership, so a process that escapes the cgroup leaves capture. Normally arkham runs outside that cgroup. With `--ebpf-cgroup enclosing`, the PID check excludes arkham's own connections.
 

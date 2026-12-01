@@ -1,7 +1,10 @@
 //! One served config and the routes the protocol crates built from it.
 
+use std::sync::Arc;
+
 use arkham_config::{ConnectionRule, ResolvedConfig};
 use arkham_transport::{Protocol, Route};
+use tokio::sync::watch::Receiver;
 
 use crate::Error;
 
@@ -15,6 +18,10 @@ pub struct Snapshot {
   /// rule order.
   pub(crate) routes: Vec<Box<dyn Route>>,
 }
+
+/// A registered project's snapshot as it is now: a reload replaces the value,
+/// and the sender is dropped when the project is unregistered.
+pub type Live = Receiver<Arc<Snapshot>>;
 
 impl Snapshot {
   /// Hand each protocol crate the resolved config and every

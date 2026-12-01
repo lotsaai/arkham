@@ -239,7 +239,7 @@ mod tests {
   use std::collections::BTreeMap;
   use std::path::PathBuf;
 
-  use arkham_config::{AppConfig, GuestTlsMode, HostTlsCfg, RootCert, resolve};
+  use arkham_config::{AppConfig, GuestTlsMode, HostTlsCfg, RootCert, SandboxDecoys, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use pretty_assertions::assert_eq;
 
@@ -252,7 +252,7 @@ mod tests {
 
   /// The one rule, claimed by config the way serve resolves it, then parsed here.
   fn route(cfg: &AppConfig) -> crate::Result<AmqpRoute> {
-    let resolved = resolve(cfg, Amqp.schemes()).unwrap();
+    let resolved = resolve(cfg, Amqp.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap();
     let [rule] = resolved.connections.as_slice() else {
       panic!("one claimed rule, got {:?}", resolved.connections);
     };
@@ -299,13 +299,13 @@ mod tests {
       "amqps://agent:real@mq.internal?sslrootcert=/ca.pem", // betterleaks:allow
     );
     let mut identity = guest_row();
-    identity.client_cert = Some(PathBuf::from("/c.pem"));
-    identity.client_key = Some(PathBuf::from("/c.key"));
+    identity.client_cert = Some(PathBuf::from("/c.pem").into());
+    identity.client_key = Some(PathBuf::from("/c.key").into());
     with_row(&mut cfg, identity);
     let err = route(&cfg).unwrap_err().to_string();
     assert!(err.contains("amqp states the upstream identity"), "{err}");
     let mut trust = guest_row();
-    trust.root_cert = Some(PathBuf::from("/ca.pem"));
+    trust.root_cert = Some(PathBuf::from("/ca.pem").into());
     with_row(&mut cfg, trust);
     let err = route(&cfg).unwrap_err().to_string();
     assert!(err.contains("amqp states upstream trust"), "{err}");

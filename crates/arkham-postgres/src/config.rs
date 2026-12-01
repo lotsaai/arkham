@@ -325,7 +325,7 @@ mod tests {
   use std::path::PathBuf;
 
   use arkham_config::{AppConfig, HostTlsCfg};
-  use arkham_config::{GuestTlsMode, RootCert, resolve};
+  use arkham_config::{GuestTlsMode, RootCert, SandboxDecoys, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use secrecy::{ExposeSecret as _, SecretString};
 
@@ -346,7 +346,7 @@ mod tests {
 
   /// The one rule, claimed by config the way serve resolves it, then parsed here.
   fn route(cfg: &AppConfig) -> Result<PostgresRoute> {
-    let resolved = resolve(cfg, Postgres.schemes()).unwrap();
+    let resolved = resolve(cfg, Postgres.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap();
     let [rule] = resolved.connections.as_slice() else {
       panic!("one claimed rule, got {:?}", resolved.connections);
     };
@@ -487,7 +487,7 @@ mod tests {
       "postgres://app:real@db.internal:5432/main", // betterleaks:allow
     );
     cfg.rules.get_mut("t").unwrap().real = None;
-    let resolved = resolve(&cfg, Postgres.schemes()).unwrap();
+    let resolved = resolve(&cfg, Postgres.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap();
     assert!(resolved.connections.is_empty());
     assert!(resolved.grants.is_empty());
   }
@@ -499,7 +499,7 @@ mod tests {
       "postgres://app:real@db.internal:5432/main", // betterleaks:allow
     );
     cfg.rules.get_mut("t").unwrap().allow = vec!["https://api.github.com".to_string()];
-    resolve(&cfg, Postgres.schemes()).unwrap_err();
+    resolve(&cfg, Postgres.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap_err();
   }
 
   #[test]
@@ -509,7 +509,9 @@ mod tests {
     rule.value = Some(SecretString::from("token"));
     rule.real = None;
     rule.allow = vec!["postgres://db.internal:5432".to_string()];
-    let err = resolve(&cfg, Postgres.schemes()).unwrap_err().to_string();
+    let err = resolve(&cfg, Postgres.schemes(), &mut SandboxDecoys::new("/fixture".into()))
+      .unwrap_err()
+      .to_string();
     assert!(err.contains("database rules state no allow entries"), "{err}");
   }
 
@@ -547,8 +549,8 @@ mod tests {
     // URL already owns that (`sslcert`/`sslkey`).
     let mut tls = BTreeMap::new();
     let mut e = entry();
-    e.client_cert = Some(PathBuf::from("/c.pem"));
-    e.client_key = Some(PathBuf::from("/c.key"));
+    e.client_cert = Some(PathBuf::from("/c.pem").into());
+    e.client_key = Some(PathBuf::from("/c.key").into());
     tls.insert("DATABASE_URL".to_string(), e);
     cfg.rules.get_mut("t").unwrap().tls = tls;
     let err = route(&cfg).unwrap_err().to_string();

@@ -30,9 +30,9 @@ await retry("http", "http mitm substitutes request and redacts response", async 
   return resp.status === 200 && body === `token:${FAKE}\n`;
 });
 
-// 3. tcp:// grant, cleartext raw stream: opaque substitution both ways.
-//    Scenarios 3-5 stay on raw sockets. They speak the demo's own AUTH <token> line protocol from integration/api/server.ts, which has no client library.
-await retry("tcp", "tcp raw substitutes both directions", async () => {
+// 3. tcp:// grant, cleartext raw stream: opaque substitution toward the server.
+//    Scenarios 3 and 5 stay on raw sockets. They speak the demo's own AUTH <token> line protocol from integration/api/server.ts, which has no client library.
+await retry("tcp", "tcp raw substitutes the request", async () => {
   stage("tcp api:9000 connecting");
   const sock = await race("tcp api:9000 connect", new Promise<Socket>((resolve, reject) => {
     const s = connect(9000, "api");
@@ -40,14 +40,7 @@ await retry("tcp", "tcp raw substitutes both directions", async () => {
     s.once("error", reject);
   }));
   stage("tcp api:9000 connected");
-  return (await exchange(sock, `AUTH ${FAKE}\n`)) === `OK ${FAKE}\n`;
-});
-
-// 4. https:// grant, non-HTTP payload inside MITM TLS: raw machines on the
-//    terminated legs.
-await retry("https", "tcp over tls mitm substitutes both directions", async () => {
-  const tls = await tlsTo("api", 9443, ca);
-  return (await exchange(tls, `AUTH ${FAKE}\n`)) === `OK ${FAKE}\n`;
+  return (await exchange(sock, `AUTH ${FAKE}\n`)) === "OK\n";
 });
 
 // 5. No grant: arkham never terminates the TLS, the handshake passes through
@@ -59,17 +52,19 @@ await retry("", "grantless tls splices untouched", async () => {
   return (await exchange(tls, `AUTH ${FAKE}\n`)) === `ERR ${FAKE}\n`;
 });
 
-// 7. OAuth2 client_credentials through the token issuer: the fake client
-//    secret is swapped to the real one at /token, the returned access token
-//    is minted as a decoy (never the real value), and that decoy swaps back
-//    to the real access token on the API call. Garbage tokens stay
-//    unauthorized.
-await retry("http", "oauth2 token endpoint mints and the minted decoy substitutes", async () => {
+// 7. OAuth2 client_credentials against a fnox lease: arkham answers the
+//    token request itself with a decoy access token (never the real value),
+//    obtained by fnox with the real client secret, and that decoy swaps
+//    back to the real access token on the API call to the issuer host.
+//    Garbage tokens stay unauthorized.
+await retry("https", "oauth2 lease answers with a decoy that substitutes", async () => {
   const basic = Buffer.from(`demo-client:${OIDC_FAKE_SECRET}`).toString("base64");
-  const tokenResp = await fetch("http://api:8000/token", {
+  const tokenResp = await fetch("https://api:8443/token", {
     method: "POST",
     headers: { authorization: `Basic ${basic}`, "content-type": "application/x-www-form-urlencoded" },
     body: "grant_type=client_credentials",
+    tls: { ca },
+    protocol: "http1.1",
   });
   if (tokenResp.status !== 200) {
     stage(`token endpoint status ${tokenResp.status}`);
@@ -77,17 +72,25 @@ await retry("http", "oauth2 token endpoint mints and the minted decoy substitute
   }
   const { access_token: minted, token_type: tokenType } = (await tokenResp.json()) as { access_token: string; token_type: string };
   stage(`minted token head: ${minted.slice(0, 8)}…`);
-  // The minted decoy renders the default {hex:32} pattern; the real access
-  // token does not. A regex shape check proves minting fired without the
+  // The minted decoy is hex at the real token's length; the real access
+  // token is not hex. A shape check proves the lease answered without the
   // client ever learning the real value.
-  if (!/^[0-9a-f]{32}$/.test(minted) || tokenType !== "Bearer" || minted === OIDC_FAKE_SECRET) {
+  if (!/^[0-9a-f]+$/.test(minted) || tokenType !== "Bearer" || minted === OIDC_FAKE_SECRET) {
     return false;
   }
-  const apiResp = await fetch("http://api:8000/api", { headers: { authorization: `Bearer ${minted}` } });
+  const apiResp = await fetch("https://api:8443/api", {
+    headers: { authorization: `Bearer ${minted}` },
+    tls: { ca },
+    protocol: "http1.1",
+  });
   if (apiResp.status !== 200 || (await apiResp.text()) !== "ok\n") {
     return false;
   }
-  const badResp = await fetch("http://api:8000/api", { headers: { authorization: "Bearer not-a-token" } });
+  const badResp = await fetch("https://api:8443/api", {
+    headers: { authorization: "Bearer not-a-token" },
+    tls: { ca },
+    protocol: "http1.1",
+  });
   return badResp.status === 401;
 });
 

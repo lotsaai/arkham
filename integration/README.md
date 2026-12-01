@@ -9,7 +9,8 @@ host-confined `arkham agent` runtime. For a Docker-free demo, see the
 Topology:
 
 - `client` — `network_mode: service:arkham`; talks to `api` by plain
-  hostname:port. Holds only the deterministic fake (`arkham fake GH_TOKEN`).
+  hostname:port. Holds only decoys, read from the decoy table arkham keeps
+  in its state directory (the `arkham-state` volume, read-only here).
 - `arkham` — connected to the default bridge and the `server` network.
   It attaches eBPF programs to the shared `arkham-integration.slice` cgroup
   with the host cgroup and PID namespaces and `BPF`, `PERFMON`, `NET_ADMIN`,
@@ -18,7 +19,7 @@ Topology:
   The client keeps its private PID namespace.
 - `api` — bun server on `server` only, static IP `10.202.0.20`,
   validates only the real token.
-- `db` — real PostgreSQL 17 (Alpine) on `server` only, static IP
+- `db` — real PostgreSQL (Alpine) on `server` only, static IP
   `10.202.0.30`, TLS with a demo-CA leaf, validates only the real password.
 - `sshd` — OpenSSH on `server` only, static IP `10.202.0.40`. Its image
   installs the server during the Compose build, not at container startup.
@@ -28,20 +29,19 @@ Topology:
 | --- | ------------- | ------- | ------------- |
 | 1 | HTTPS GET `api:8443` with the fake bearer | `https://api:8443` | server saw the real bearer, response body redacted back to the fake |
 | 2 | Cleartext HTTP GET `api:8000` with the fake bearer | `http://api:8000` | same as 1 through transparent plain-HTTP capture (Host header identity) |
-| 3 | Cleartext line protocol to `api:9000` | `tcp://10.202.0.20:9000` | `AUTH fake` became `AUTH real`, `OK real` came back as `OK fake` |
-| 4 | TLS line protocol to `api:9443` | `https://api:9443` | same as 3 through terminated TLS legs |
+| 3 | Cleartext line protocol to `api:9000` | `tcp://10.202.0.20:9000` | `AUTH fake` became `AUTH real`, so the server answered `OK` |
 | 5 | TLS line protocol to `api:9444` | none | tunnel splices untouched: fake arrives as-is, server rejects |
-| 6 | `pg` connects with the guest's fake `DATABASE_URL` and `ssl: { ca, rejectUnauthorized: true }`, runs `SELECT 'ok'`, then connects again with a password that is not the decoy | `[rules.db]`: `env = "DATABASE_URL"`, `value` the fake URL; the real URL in fnox | PostgreSQL 17 accepts the decoy over SCRAM-SHA-256, so arkham authenticated upstream with the real password, and refuses any other password. The error text does not contain the real password |
-| 7 | OAuth2 `client_credentials` POST `api:8000/token` with the fake client secret, then GET with the minted token | `[rules.oidc]` + `oauth2` block | issuer saw the real client secret, the client received a minted decoy access token (never the real one), and the decoy swapped back to the real access token on the API call |
+| 6 | `pg` connects with the guest's fake `DATABASE_URL` and `ssl: { ca, rejectUnauthorized: true }`, runs `SELECT 'ok'`, then connects again with a password that is not the decoy | `[rules.db]`: `env = "DATABASE_URL"`, `value` the fake URL; the real URL in fnox | PostgreSQL accepts the decoy over SCRAM-SHA-256, so arkham authenticated upstream with the real password, and refuses any other password. The error text does not contain the real password |
+| 7 | OAuth2 `client_credentials` POST `api:8443/token` with the fake client secret, then GET with the returned token | `[rules.oidc]` `https://api:8443`; `[leases.oidc]` in fnox | arkham answered the token request from the fnox lease (the issuer saw only fnox's request, with the real client secret), the client received a decoy access token (never the real one), and the decoy swapped back to the real access token on the API call |
 | 8 | OpenSSH client with the decoy identity to `10.202.0.40` | `[rules.ssh]` `ssh://10.202.0.40:22` | `echo ssh-ok`, and `known_hosts` records arkham's host key |
 | 9 | Redis RESP via Bun's `RedisClient` to `redis:6379`: requirepass, ACL user, `HELLO 3 AUTH`, a pipeline, and `WRONGPASS` | `[rules.redis_plain]`: fake `redis://` URL; real URL rendered into fnox by `gen-secrets.sh` | official Redis accepts the swapped password; the real password is absent from the client error |
 | 10 | Same client to `redis:6380` over TLS. Bun sends no SNI | `[rules.redis_tls]`: fake `rediss://` URL; real URL carries `sslrootcert` | same swap. The guest leaf is minted for the scope host. Redis is started with `tls-auth-clients no` |
 | 11 | Python `smtplib` to `mail:587`: AUTH before STARTTLS is refused; AUTH PLAIN and `SMTP.login` after STARTTLS succeed; a wrong password fails; a one-shot on the server network dials the decoy at `mail` and is refused | `[rules.smtp]`: fake `smtp://` URL; real URL says `starttls=required` and carries `sslrootcert` | docker-mailserver accepts the swapped password and the client never sees it; the decoy is refused when the dial is outside the captured namespace |
 | 12 | Same client to `mail:465` with implicit TLS | `[rules.smtps]`: fake `smtps://` URL; real URL carries `sslrootcert` | same swap on a session that is TLS from the first byte |
-| 13 | `ldapts` simple bind to `ldap:3389` before StartTLS | `[rules.ldap_plain]`: fake `ldap://` URL | 389ds refuses the bind (`confidentialityRequired`, code 13) because `nsslapd-require-secure-binds` is on. The error text does not contain the real password. Code 13 is the same for the decoy and the real password; the in-process test `ldap_cleartext_bind_swaps_the_password` checks that the cleartext bind carries the real password |
+| 13 | `ldapts` simple bind to `ldap:3389` before StartTLS | `[rules.ldap_plain]`: fake `ldap://` URL | 389ds refuses the bind (`confidentialityRequired`, code 13) because `nsslapd-require-secure-binds` is on. Code 13 is the same for the decoy and the real password; the in-process test `ldap_cleartext_bind_swaps_the_password` checks that the cleartext bind carries the real password |
 | 14 | Same client: StartTLS, then a simple bind with the decoy password. Two more connections on the same rule: a refused cleartext bind (code 13) and then StartTLS on that socket; a root-DSE search and then StartTLS on that socket. Each continues with the decoy bind | `[rules.ldap_plain]` | the directory accepts each protected bind. Arkham swapped the decoy for the real password after the upgrade, including when StartTLS was not the first message |
 | 15 | `ldapts` simple bind to `ldap:3636` over LDAPS with the decoy password | `[rules.ldap_tls]`: fake `ldaps://` URL; real URL carries `sslrootcert` | same swap on a leg that is TLS from the first byte |
-| 16 | StartTLS and LDAPS binds with a password that is not the decoy | the same two rules | the directory returns `invalidCredentials` (code 49). The password was not swapped, and the error text does not contain the real password |
+| 16 | StartTLS and LDAPS binds with a password that is not the decoy | the same two rules | the directory returns `invalidCredentials` (code 49). The password was not swapped |
 | 17 | `nats` client to `nats:4222` with the decoy password: TLS upgrade after INFO, subscribe, publish a payload that carries the decoy, receive it | `[rules.nats]`: fake `nats://` URL; real `tls://` URL carries `sslrootcert` | nats-server accepts the swapped password, and the message comes back with the decoy unchanged |
 | 18 | Same client with a password that is not the decoy | `[rules.nats]` | nats-server returns `Authorization Violation`. The password was not swapped, and the error text does not contain the real password |
 | 19 | `nkeyAuthenticator` to `nats:4222`. The client writes the decoy seed under `~/.config/nats`, selects it from `context.txt`, and reads the `nkey` path: subscribe and publish | `[rules.nats_nkey]`: `nats://nkey:<user-seed>@nats:4222`; the real string is the same form on `tls://` | nats-server accepts the session, which is the proof the proxy signed the nonce with the real seed. The client never sends that seed |
@@ -55,9 +55,9 @@ Topology:
 | 27 | Both clients on both rules with a password that is not the decoy | the same two rules | 0-9-1 gets `ACCESS_REFUSED` and 1.0 gets a failed SASL outcome (`amqp:unauthorized-access`). The password was not swapped, and the error text does not contain the real password |
 | 28 | `amqplib` to port 5673, which has no grant. The client bytes are compared with a tcpflow recording on the broker | no AMQP grant. The witness shares the broker network namespace, drops every capability, and adds `NET_RAW`, `CHOWN`, and `DAC_OVERRIDE`. It is not mounted into the client | RabbitMQ answers `ACCESS_REFUSED` (403). Start-Ok still carries the decoy. The bytes match. `ss` shows a second established socket to 5673, so a bypass cannot pass |
 | 29 | `rhea` to `amqp:5672` with `max_frame_size` 1024. Each body repeats a prefix of the real password, shifted by one byte, so a frame boundary falls on that prefix | `[rules.amqp_plain]` | the receiver gets the exact body, and the connection stays open |
-| 32 | Same client, after a protected bind, calls `startTLS` again and then binds | `[rules.ldap_plain]` | the second `startTLS` returns `operationsError` (code 1). The error text does not contain the real password. A further decoy bind still succeeds |
+| 32 | Same client, after a protected bind, calls `startTLS` again and then binds | `[rules.ldap_plain]` | the second `startTLS` returns `operationsError` (code 1). A further decoy bind still succeeds |
 | 33 | Same client binds, then `startTLS`, then binds, on port 3390 | `[rules.ldap_upstream_tls]`: fake `ldap://` on 3390; real string is the LDAPS URL | the cleartext bind succeeds, because the upstream leg is already TLS and the decoy was swapped. `startTLS` and the next bind also succeed |
-| 34 | Same client binds, then `startTLS` with a client certificate, then binds, on port 3391. A second connection omits the certificate | `[rules.ldap_mtls]`: `guest_tls_mode = mtls`; fake `ldap://` on 3391; real string is the cleartext LDAP URL | the cleartext bind is `confidentialityRequired` (code 13). The certified handshake completes and the decoy bind succeeds. Without a certificate the protected bind does not succeed, and the error text does not contain the real password |
+| 34 | Same client binds, then `startTLS` with a client certificate, then binds, on port 3391. A second connection omits the certificate | `[rules.ldap_mtls]`: `guest_tls_mode = mtls`; fake `ldap://` on 3391; real string is the cleartext LDAP URL | the cleartext bind is `confidentialityRequired` (code 13). The certified handshake completes and the decoy bind succeeds. Without a certificate the protected bind does not succeed |
 
 Scenario 3's grant host is the literal destination IP because raw TCP
 capture has no SNI. The destination address is the identity.
@@ -76,22 +76,21 @@ for it. The server uses the image default `scram-sha-256`. The password
 is not on the wire. Arkham finishes the guest handshake with the decoy
 and the upstream handshake with the real password, then splices the
 query stream.
-Scenario 7 exercises runtime token minting
-(`crates/arkham-proxy/src/mint.rs`): the client secret is a static
-substitution (`arkham fake OIDC_CLIENT_SECRET`, pinned in
-`compose.yaml`), and the access token is minted per issue, so no real
-access token ever reaches the client container.
+Scenario 7 exercises fnox leases: the client secret is a static
+substitution (its decoy comes from arkham's decoy table like the bearer's),
+fnox obtains the access token from the issuer, and arkham
+answers the client with a decoy minted per issue, so no real access token
+ever reaches the client container.
 Scenarios 9 and 10 are the official `redis:7-alpine` image and Bun's
 `RedisClient`. The proxy is the only code we wrote on that path. A
 `tls-ca-cert-file` makes Redis require a client certificate; this demo
 authenticates with passwords and the upstream client has no certificate,
 so the server is started with `tls-auth-clients no`.
-Scenarios 11 and 12 are `mailserver/docker-mailserver` 16.0.1 (pinned by digest) and Python's `smtplib`. The proxy is the only code we wrote on that path. `SMTP_ONLY` stays unset because Dovecot answers SASL. `setup email add` runs before supervisord so the account is in Dovecot's user database at first start. The server presents a demo-CA leaf and does not ask for a client certificate; the demo authenticates with passwords. Scenarios 11 and 12 are gated on `SMTP_URL` and `SMTPS_URL`.
+Scenarios 11 and 12 are `mailserver/docker-mailserver` and Python's `smtplib`. The proxy is the only code we wrote on that path. `SMTP_ONLY` stays unset because Dovecot answers SASL. `setup email add` runs before supervisord so the account is in Dovecot's user database at first start. The server presents a demo-CA leaf and does not ask for a client certificate; the demo authenticates with passwords. Scenarios 11 and 12 are gated on `SMTP_URL` and `SMTPS_URL`.
 
 AUTH before STARTTLS being refused in scenario 11 is Postfix's own `530`. That refusal does not show which password was on the wire. The proof that AUTH before STARTTLS swaps the real password is the in-process test `smtp_auth_swaps_before_and_after_starttls`. The decoy-only failure against the real server is `smtp-direct`: a one-shot on the server network, outside the captured namespace, that runs `SMTP.login` of the decoy against `mail:587` and `mail:465`. It does not run when `SMTP_URL` is empty. The client container never holds `NET_ADMIN`. The wrong-password check in the scenario is a different password sent through the proxy, not that dial.
-Scenarios 13–16 use `quay.io/389ds/dirsrv` (the manifest list was last
-pushed June 2025; the pin is a multi-arch digest, not a Docker Hub tag)
-and `ldapts` 9.2.0. The directory listens on 3389 and 3636. After it is
+Scenarios 13–16 use `quay.io/389ds/dirsrv` and `ldapts`. The directory
+listens on 3389 and 3636. After it is
 up, `dsconf` sets `nsslapd-require-secure-binds: on`. Before the
 service waits, `ldapsearch` inside the container binds with the decoy
 password over LDAPS and again over StartTLS. Both must exit 49. Those
@@ -141,8 +140,8 @@ fixture. The client reads its decoy files before scenarios 19 and
 rewritten to the real public key. The client container does not receive the
 real nkey seed or the real user JWT. `test:nats` greps the client log for
 those values in `target/integration/nats/nats.env`.
-Scenarios 24–27 use the official `rabbitmq` 4.3.6 Alpine image (pinned
-by its manifest-list digest), `amqplib` 2.2.0, and `rhea` 3.0.5. The
+Scenarios 24–27 use the official `rabbitmq` Alpine image, `amqplib`, and
+`rhea`. The
 proxy is the only code we wrote on that path. The broker's one user is
 `svc` with the real password; the client holds the user `agent` and the
 decoy, so a pass shows that the user and the password were both swapped.
@@ -201,11 +200,3 @@ the runtime image via the repo `Dockerfile`, and runs
 
 Client exit code 0 means every scenario passed.
 
-Recomputing the fake after changing `env` in `arkham.toml`:
-
-```sh
-mise run build -- --release
-target/release/arkham fake GH_TOKEN
-```
-
-Update the value in `compose.yaml` (`client.environment.ARKHAM_FAKE`) to match.

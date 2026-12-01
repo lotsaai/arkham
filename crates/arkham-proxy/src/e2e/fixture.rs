@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
+
+use arkham_config::ProxyCfg;
 pub(super) use std::net::{IpAddr, SocketAddr};
 pub(super) use std::sync::Arc;
 pub(super) use std::time::Duration;
+use tempfile::tempdir;
 
 pub(super) use arkham_config::{Credential, EndpointScope, Grant, GuestTlsMode, ResolvedConfig, Scheme};
 pub(super) use arkham_config::{PluginDirection, ResolvedPlugin};
@@ -36,30 +40,42 @@ pub(super) fn test_state_with(grants: Vec<Grant>, ca: &CertAuthority) -> Arc<Pro
 }
 
 pub(super) fn test_state_with_plugins(grants: Vec<Grant>, plugins: Vec<ResolvedPlugin>, ca: &CertAuthority) -> Arc<ProxyState> {
-  test_state_with_budget(grants, plugins, ca, 10)
+  test_state_with_budget(grants, plugins, ca, 10, BTreeMap::new())
 }
 
-/// [`test_state_with_plugins`] with an explicit handshake budget, for the
-/// tests that pin timeout behavior.
+/// [`test_state_with`] where `name` resolves to loopback, so arkham's own
+/// dial of a name no DNS knows reaches the local stub.
+pub(super) fn test_state_resolving(grants: Vec<Grant>, ca: &CertAuthority, name: &str) -> Arc<ProxyState> {
+  let resolve = BTreeMap::from([(name.to_string(), vec![IpAddr::from([127, 0, 0, 1])])]);
+  test_state_with_budget(grants, Vec::new(), ca, 10, resolve)
+}
+
+/// [`test_state_with_plugins`] with an explicit handshake budget and
+/// resolution overrides, for the tests that pin timeout behavior.
 pub(super) fn test_state_with_budget(
   grants: Vec<Grant>,
   plugins: Vec<ResolvedPlugin>,
   ca: &CertAuthority,
   handshake_timeout_secs: u64,
+  resolve: BTreeMap<String, Vec<IpAddr>>,
 ) -> Arc<ProxyState> {
   install_crypto_provider();
+  // These states register no project, so their state directory is only read.
+  let state_dir = tempdir().unwrap();
   Arc::new(
     ProxyState::new(
       ResolvedConfig {
-        proxy: arkham_config::ProxyCfg {
+        proxy: ProxyCfg {
           listen: "127.0.0.1:0".parse().unwrap(),
           handoff_socket: None,
           handoff_uid: None,
           ca_file: None,
+          state_dir: Some(state_dir.path().to_path_buf()),
           ssh_host_key: None,
           ssh_known_hosts: None,
           root_certs: Vec::new(),
           handshake_timeout_secs,
+          resolve,
         },
         grants,
         connections: Vec::new(),
@@ -143,7 +159,11 @@ pub(super) fn stub_server_config(base: &rustls::ServerConfig, alpn: Alpn) -> rus
 
 /// Guest client config that offers `alpn`, like a real HTTPS client.
 pub(super) fn guest_client_config(roots: rustls::RootCertStore, alpn: Alpn) -> Arc<rustls::ClientConfig> {
-  let mut config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+  let mut config = rustls::ClientConfig::builder_with_provider(arkham_pki::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
   config.alpn_protocols = alpn.protocols();
   Arc::new(config)
 }
@@ -203,7 +223,7 @@ pub(super) async fn mitm_fixture_alpn(
     let Grant::Token { allow, .. } = grant else { continue };
     for scope in allow {
       if scope.scheme == Scheme::Https && scope.root_cert.is_none() {
-        scope.root_cert = Some(bundle.clone());
+        scope.root_cert = Some(bundle.clone().into());
       }
     }
   }

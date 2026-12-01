@@ -5,7 +5,7 @@ set -euo pipefail
 source integration/e2e.sh
 
 for key in NATS_NKEY_REAL_SEED NATS_JWT_REAL_ASSERT; do
-  line=$(grep -E "^${key}=" target/integration/nats/nats.env || true)
+  line=$(grep -E "^${key}=" target/integration/nats/nats.env) || { echo "missing ${key} in target/integration/nats/nats.env" >&2; exit 1; }
   value=${line#*=}
   value=${value//\'/}
   if [ -z "$value" ]; then

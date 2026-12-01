@@ -2,8 +2,8 @@
 //!
 //! The greeting, `EHLO` / `HELO`, `HELP` / `VRFY` / `EXPN`, an `AUTH` that
 //! still precedes `STARTTLS`, and `STARTTLS` plus its acceptance run
-//! lockstep. Reply bytes are redacted as they arrive. The hold-back flushes
-//! on newline or EOF. A read that passes the final newline returns those
+//! lockstep. Reply bytes pass to the guest unchanged as they arrive; only
+//! the status code is read. A read that passes the final newline returns those
 //! bytes to the next server reader. A non-`220` answer to `STARTTLS`
 //! returns to that loop. After the upgrade, or when the guest sends anything
 //! else, both sockets go to [`relay_guarded`]. Implicit guest TLS skips the
@@ -341,12 +341,11 @@ pub(crate) struct Acceptance {
 }
 
 /// One SMTP reply, including a multiline (`250-` … `250 `) continuation.
-/// Each read is fed to the upstream machine. What it emits is collected
-/// into one buffer for that read and written before the next read.
-/// `feed(&[])` runs on newline or EOF, so a password split across reads
-/// stays inside the needle hold-back, and the guest is flushed there too.
-/// The first four bytes decide whether the line is final. The line itself
-/// is not kept. Bytes after the final newline are `Acceptance::rest`.
+/// Each read is fed to the upstream machine, which passes it unchanged and
+/// tracks the `DATA` reply. One guest write per read; the guest is flushed
+/// on newline or EOF. The first four bytes decide whether the line is final.
+/// The line itself is not kept. Bytes after the final newline are
+/// `Acceptance::rest`.
 ///
 /// `lead` is a suffix returned by the previous call. It is scanned before
 /// the next read and is not appended to later reads.
@@ -368,7 +367,6 @@ where
   let mut saw = !lead.is_empty();
   let mut buf = [0u8; REPLY_READ];
   // One chunk's emit. Cleared after the write, so the next read starts empty.
-  // `Raw` is what keeps a needle prefix across reads.
   let mut emit = Vec::with_capacity(REPLY_READ);
   if !lead.is_empty()
     && let Some(rest) = finish_chunk(up, guest, &mut reply, &mut emit, lead).await?
@@ -391,8 +389,6 @@ where
           rest: Vec::new(),
         });
       }
-      append_fed(up, &mut emit, &[]).await;
-      write_emit(guest, &mut emit).await?;
       flush_guest(guest).await?;
       let code = reply.is_final().then_some(reply.code);
       return Ok(Acceptance { code, rest: Vec::new() });
@@ -442,7 +438,6 @@ where
     saw_newline = true;
     let line = bytes.get(start..i).ok_or_else(read_past_chunk)?;
     append_fed(up, emit, line).await;
-    append_fed(up, emit, &[]).await;
     if reply.ends_reply() {
       write_emit(guest, emit).await?;
       flush_guest(guest).await?;
@@ -500,8 +495,7 @@ impl ReplyHead {
   }
 }
 
-/// Append what one feed emits. An empty chunk flushes the hold-back. The
-/// caller does that on newline or EOF, then writes `emit` once.
+/// Append what one feed emits. The caller writes `emit` once per read.
 async fn append_fed(up: &mut SmtpWire, emit: &mut Vec<u8>, bytes: &[u8]) {
   let (rewritten, hits) = up.feed(bytes).await;
   log_hits(&hits);
@@ -556,17 +550,15 @@ mod tests {
   use std::sync::{Arc, Mutex, PoisonError};
   use std::task::{Context, Poll, Waker};
 
-  use arkham_transport::{Rewritten, Wire};
   use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
   use super::{REPLY_READ, acceptance_reply, is_220};
   use crate::fixture::scope;
-  use crate::machine::{MAX_COMMAND, SmtpWire};
+  use crate::machine::SmtpWire;
 
   const USER: &str = "agent@demo.test";
   const FAKE_PASS: &str = "fake-smtp-pass"; // betterleaks:allow
   const REAL_PASS: &str = "real-smtp-pass"; // betterleaks:allow
-  const LONG_REAL: &str = "real-smtp-pass-extended"; // betterleaks:allow
 
   #[derive(Default)]
   struct WriteLog {
@@ -685,32 +677,8 @@ mod tests {
     panic!("acceptance_reply stayed pending");
   }
 
-  fn upstream_with(real: &str) -> SmtpWire {
-    SmtpWire::pair(&scope(USER, USER, FAKE_PASS, real), "smtp").1
-  }
-
   fn upstream() -> SmtpWire {
-    upstream_with(REAL_PASS)
-  }
-
-  /// Feed one complete reply and flush the hold-back, the way a newline does.
-  async fn redact_reply(up: &mut SmtpWire, reply: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for chunk in [reply, &[]] {
-      if let (Rewritten::Emit(bytes), _) = up.feed(chunk).await {
-        out.extend_from_slice(&bytes);
-      }
-    }
-    out
-  }
-
-  /// The opening writes the machine's output, so a reply that echoes the
-  /// real password reaches the guest as the decoy.
-  #[tokio::test]
-  async fn opening_reply_redacts_the_real_password() {
-    let reply = format!("535 5.7.8 authentication failed for {REAL_PASS}\r\n");
-    let out = redact_reply(&mut upstream(), reply.as_bytes()).await;
-    assert_eq!(out, format!("535 5.7.8 authentication failed for {FAKE_PASS}\r\n").into_bytes());
+    SmtpWire::pair(&scope(USER, USER, FAKE_PASS, REAL_PASS), "smtp").1
   }
 
   /// The handshake record is the suffix after the final line.
@@ -771,24 +739,9 @@ mod tests {
     assert_eq!(*log.flushes.lock().unwrap_or_else(PoisonError::into_inner), 0);
   }
 
-  /// The data and the following EOF are two reads, so the hold-back flush
-  /// is the EOF read's write. The guest still receives every byte.
-  #[tokio::test]
-  async fn eof_holdback_is_the_eof_reads_write() {
-    let line = format!("535 {REAL_PASS}");
-    let bytes = line.as_bytes()[..line.len() - 4].to_vec();
-    let mut cursor = Cursor::new(bytes.clone());
-    let mut guest = WriteLog::default();
-    let reply = acceptance_reply(&mut cursor, &mut upstream(), &mut guest, &[]).await.unwrap();
-    assert_eq!(reply.code, Some(*b"535"));
-    assert_eq!(guest.writes.len(), 2, "{:?}", guest.writes);
-    assert_eq!(guest.buf, bytes);
-  }
-
-  /// A needle prefix still in the hold-back is written when the peer
-  /// closes. Dropping it would shorten the reply.
+  /// A partial line is still written when the peer closes.
   #[test]
-  fn held_prefix_is_flushed_at_eof() {
+  fn partial_line_is_written_at_eof() {
     let line = format!("535 {REAL_PASS}");
     let first = &line.as_bytes()[..line.len() - 4];
     let mut reader = PauseReader::new(first, &[]);
@@ -796,25 +749,6 @@ mod tests {
     let reply = drive(acceptance_reply(&mut reader, &mut upstream(), &mut guest, &[])).unwrap();
     assert_eq!(reply.code, Some(*b"535"));
     assert_eq!(guest.buf, first);
-  }
-
-  /// A password split across two reads is still the decoy, with or
-  /// without the closing `\r\n`. EOF flushes the hold-back.
-  #[test]
-  fn password_split_across_reads_redacts() {
-    for ending in ["\r\n", ""] {
-      let line = format!("535 {REAL_PASS}{ending}");
-      let cut = line.find(REAL_PASS).unwrap() + 4;
-      let mut reader = PauseReader::new(&line.as_bytes()[..cut], &line.as_bytes()[cut..]);
-      let mut guest = WriteLog::default();
-      let reply = drive(acceptance_reply(&mut reader, &mut upstream(), &mut guest, &[])).unwrap();
-      assert_eq!(reply.code, Some(*b"535"));
-      let text = String::from_utf8(guest.buf).unwrap();
-      assert_eq!(text, format!("535 {FAKE_PASS}{ending}"));
-      if ending.is_empty() {
-        assert_eq!(guest.writes.len(), 2, "{:?}", guest.writes);
-      }
-    }
   }
 
   /// Each read chunk is one guest write. A line longer than the read is
@@ -842,40 +776,6 @@ mod tests {
     assert_eq!(done.code, Some(*b"qqq"));
     assert_eq!(done.rest, [0x16, 0x03, 0x01]);
     assert_eq!(guest.writes, vec![REPLY_READ, 50 + 2]);
-    assert_eq!(usize::try_from(cursor.position()).unwrap(), reply_len + 3);
-  }
-
-  /// A reply that echoes a real password longer than the decoy is written
-  /// with the decoy. The status code stays the server's.
-  #[tokio::test]
-  async fn opening_reply_redacts_a_longer_real_password() {
-    let reply = format!("535 5.7.8 authentication failed for {LONG_REAL}\r\n");
-    let out = redact_reply(&mut upstream_with(LONG_REAL), reply.as_bytes()).await;
-    assert_eq!(out, format!("535 5.7.8 authentication failed for {FAKE_PASS}\r\n").into_bytes());
-  }
-
-  /// A reply longer than one command redacts the password. The handshake
-  /// is the suffix after the newline.
-  #[tokio::test]
-  async fn long_reply_redacts_the_password() {
-    let mut line = b"535 ".to_vec();
-    line.resize(MAX_COMMAND - 4, b'x');
-    line.extend_from_slice(LONG_REAL.as_bytes());
-    line.extend_from_slice(b"\r\n");
-    let reply_len = line.len();
-    let mut payload = line;
-    payload.extend_from_slice(&[0x16, 0x03, 0x01]);
-    let mut cursor = Cursor::new(payload);
-    let mut guest = Cursor::new(Vec::new());
-    let done = acceptance_reply(&mut cursor, &mut upstream_with(LONG_REAL), &mut guest, &[])
-      .await
-      .unwrap();
-    assert_eq!(done.code, Some(*b"535"));
-    assert_eq!(done.rest, [0x16, 0x03, 0x01]);
-    let text = String::from_utf8(guest.into_inner()).unwrap();
-    assert!(text.starts_with("535 "), "{text}");
-    assert!(text.ends_with(&format!("{FAKE_PASS}\r\n")), "{text}");
-    assert!(!text.contains(LONG_REAL), "{text}");
     assert_eq!(usize::try_from(cursor.position()).unwrap(), reply_len + 3);
   }
 }

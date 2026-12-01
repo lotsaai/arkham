@@ -5,9 +5,9 @@ use std::fs;
 use std::io::{ErrorKind, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::thread;
 
 use rama::crypto::pem::PemEncode as _;
@@ -17,7 +17,7 @@ use rcgen::{
   BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
 };
 use rustls::ServerConfig;
-use rustls::crypto::aws_lc_rs;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::{Duration, OffsetDateTime};
@@ -295,7 +295,9 @@ impl Debug for DomainCert {
 /// generation or signing fails, or when rustls rejects the resulting chain.
 pub fn generate_domain_cert(domain: &str, ca: &CertAuthority) -> Result<DomainCert, Error> {
   let (chain, key, expires_at) = signed_leaf(ca, domain, ExtendedKeyUsagePurpose::ServerAuth)?;
-  let server_config = ServerConfig::builder()
+  let server_config = ServerConfig::builder_with_provider(crypto_provider())
+    .with_safe_default_protocol_versions()
+    .map_err(|source| Error::ServerConfig { source })?
     .with_no_client_auth()
     .with_single_cert(chain, key)
     .map_err(|source| Error::ServerConfig { source })?;
@@ -329,42 +331,6 @@ pub fn client_pair_pem(ca: &CertAuthority, name: &str) -> Result<(String, String
     cert_pem.push_str(&leaf.to_pem());
   }
   Ok((cert_pem, private.to_pem()))
-}
-
-/// Load the guest identity `name` from `dir` (`<name>.pem` plus
-/// `<name>.key`), or mint a CA-signed client pair into those files when
-/// either is missing. Returns the two paths. An existing pair is never
-/// overwritten: minting only ever happens when a file is absent.
-///
-/// # Errors
-///
-/// Returns an error when the pair cannot be generated or written.
-pub fn load_or_generate_client_pair(ca: &CertAuthority, dir: &Path, name: &str) -> Result<(PathBuf, PathBuf), Error> {
-  let cert = dir.join(format!("{name}.pem"));
-  let key = dir.join(format!("{name}.key"));
-  if cert.is_file() && key.is_file() {
-    return Ok((cert, key));
-  }
-  let (cert_pem, key_pem) = client_pair_pem(ca, name)?;
-  fs::create_dir_all(dir).map_err(|source| Error::CreateGuestDir {
-    dir: dir.to_path_buf(),
-    source,
-  })?;
-  fs::write(&cert, cert_pem).map_err(|source| Error::WriteGuestCert {
-    path: cert.clone(),
-    source,
-  })?;
-  let mut key_file = fs::OpenOptions::new()
-    .write(true)
-    .create(true)
-    .truncate(true)
-    .mode(0o600)
-    .open(&key)
-    .map_err(|source| Error::OpenGuestKey { path: key.clone(), source })?;
-  key_file
-    .write_all(key_pem.as_bytes())
-    .map_err(|source| Error::WriteGuestKey { path: key.clone(), source })?;
-  Ok((cert, key))
 }
 
 /// Generate a server leaf signed by the CA: the certificate chain (leaf plus
@@ -408,6 +374,14 @@ fn signed_leaf(
     PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der())),
     expires_at,
   ))
+}
+
+static CRYPTO_PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| Arc::new(aws_lc_rs::default_provider()));
+
+/// The aws-lc-rs crypto provider every rustls config is built with.
+#[must_use]
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+  Arc::clone(&CRYPTO_PROVIDER)
 }
 
 /// Install the aws-lc-rs crypto provider as the process default. Idempotent;
@@ -500,7 +474,14 @@ mod tests {
 
     let mint = |name: &str| {
       let (chain, key) = generate_domain_pair(&ca, name).unwrap();
-      Arc::new(ServerConfig::builder().with_no_client_auth().with_single_cert(chain, key).unwrap())
+      Arc::new(
+        ServerConfig::builder_with_provider(crypto_provider())
+          .with_safe_default_protocol_versions()
+          .unwrap()
+          .with_no_client_auth()
+          .with_single_cert(chain, key)
+          .unwrap(),
+      )
     };
     let leaves = [mint("127.0.0.1"), mint("localhost")];
 
@@ -519,7 +500,13 @@ mod tests {
     let handshake = |label: &str| {
       let stream = TcpStream::connect(addr).unwrap();
       let conn = ClientConnection::new(
-        Arc::new(ClientConfig::builder().with_root_certificates(roots.clone()).with_no_client_auth()),
+        Arc::new(
+          ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth(),
+        ),
         ServerName::IpAddress(addr.ip().into()),
       )
       .map_err(|err| format!("{label}: connect {err}"))?;

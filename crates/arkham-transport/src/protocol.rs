@@ -4,8 +4,10 @@
 //! returns. The proxy holds `&dyn Protocol` and `Box<dyn Route>` and names
 //! no protocol crate.
 
+use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt::Debug;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -47,6 +49,8 @@ pub struct Conn<'a> {
   pub mint: &'a MintBucket,
   /// `SO_MARK` for upstream dials (`None` = unmarked).
   pub fwmark: Option<u32>,
+  /// The operator's resolution overrides every upstream dial honours.
+  pub resolve: &'a BTreeMap<String, Vec<IpAddr>>,
   /// Guest leaves and upstream trust anchors every TLS leg shares.
   pub tls: &'a TlsCache,
 }

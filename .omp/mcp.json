@@ -1,8 +1,24 @@
 {
+  "$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
   "mcpServers": {
     "rust-docs": {
-      "command": "docsrs-mcp",
-      "directTools": true
+      "command": "docsrs-mcp"
+    },
+    "quint-lsp": {
+      "type": "stdio",
+      "command": "mcp-language-server",
+      "args": [
+        "--workspace",
+        "..",
+        "--lsp",
+        "quint-language-server",
+        "--",
+        "--stdio"
+      ]
+    },
+    "beautiful-rust": {
+      "type": "http",
+      "url": "https://mcp.beautifulrust.dev/mcp"
     }
   }
 }

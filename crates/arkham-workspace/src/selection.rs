@@ -1,12 +1,11 @@
 //! Decoy selection and `arkham rules` rendering: which fnox-declared names get
 //! decoys, which still need hosts, and the env-only TOML both commands print.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use arkham_config::Registry;
-use arkham_config::RuleCfg;
+use arkham_config::{ExposeSecret as _, Origin, Registry, RuleCfg, SandboxDecoys};
 use arkham_fnox::{FNOX_ENV, FnoxSource, selected_envs};
 use arkham_tool_config::Decoy;
 
@@ -93,51 +92,85 @@ impl Selection {
   ///
   /// Returns an error when the registry or the fnox source cannot be opened.
   pub fn load_from(root: &Path) -> Result<Self> {
+    Self::with_source(root, FnoxSource::open_from(root)?)
+  }
+
+  /// Join the registry at `root` with an already discovered fnox chain.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the registry cannot be opened.
+  pub fn with_source(root: &Path, fnox: Option<FnoxSource>) -> Result<Self> {
     Ok(Self {
-      fnox: FnoxSource::open_from(root)?,
+      fnox,
       registry: generation_registry(Some(root))?,
     })
   }
 
-  /// Select every fnox-declared name the registry knows, with its decoy.
-  #[must_use]
-  pub fn select(&self) -> Vec<Decoy> {
-    selected_envs(self.fnox.as_ref(), &self.registry)
+  /// Select every fnox-declared name the registry knows, with the decoy
+  /// `decoys` holds for it. A name whose real value is known, from its token
+  /// rule or from `reals`, takes a decoy fitted to that value's length, so
+  /// every holder of the secret, the grant included, gets the one decoy.
+  /// Any other name keeps its registry shape under its rule's pattern.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when a declaration’s origin does not resolve in this sandbox.
+  pub fn select(
+    &self,
+    rules: &BTreeMap<String, RuleCfg>,
+    claimed: &[&'static str],
+    reals: &HashMap<String, String>,
+    decoys: &mut SandboxDecoys,
+  ) -> Result<Vec<Decoy>> {
+    let Some(fnox) = self.fnox.as_ref() else { return Ok(Vec::new()) };
+    selected_envs(Some(fnox), &self.registry)
       .into_iter()
       .map(|env| {
-        let value = self.registry.decoy(&env, None);
-        Decoy { env, value }
+        let rule = rules.values().find(|rule| rule.env == env);
+        let declared;
+        let origin = if let Some(rule) = rule {
+          &rule.origin
+        } else {
+          declared = fnox.origin(&env)?;
+          &declared
+        };
+        let value = self.decoy_for(&env, rule, origin, claimed, reals, decoys)?;
+        Ok(Decoy { value, env })
       })
       .collect()
   }
 
-  /// Reshape a selection with each rule's own pattern. Serve-time
-  /// substitution derives its fake from `rule.pattern`, so a decoy built
-  /// from the registry default instead would never match and the swap would
-  /// silently not happen.
-  #[must_use]
-  pub fn apply_rule_patterns(&self, decoys: Vec<Decoy>, rules: &BTreeMap<String, RuleCfg>) -> Vec<Decoy> {
-    decoys
-      .into_iter()
-      .map(|decoy| {
-        let pattern = rules
-          .values()
-          .find(|rule| rule.env == decoy.env)
-          .and_then(|rule| rule.pattern.as_deref());
-        Decoy {
-          value: self.registry.decoy(&decoy.env, pattern),
-          ..decoy
-        }
-      })
-      .collect()
+  /// The decoy [`Selection::select`] gives one name.
+  fn decoy_for(
+    &self,
+    env: &str,
+    rule: Option<&RuleCfg>,
+    origin: &Origin,
+    claimed: &[&'static str],
+    reals: &HashMap<String, String>,
+    decoys: &mut SandboxDecoys,
+  ) -> Result<String> {
+    let table = decoys.table(origin)?;
+    let pattern = rule.and_then(|rule| rule.pattern.as_deref());
+    if rule.is_some_and(|rule| rule.is_ssh() || rule.is_connection_string(claimed)) {
+      return Ok(self.registry.decoy(env, pattern, table));
+    }
+    if let Some(real) = rule.and_then(|rule| rule.value.as_ref()) {
+      return Ok(table.decoy(env, pattern.unwrap_or_default(), Some(real.expose_secret().len())));
+    }
+    Ok(match reals.get(env).filter(|real| !real.is_empty()) {
+      Some(real) => table.decoy(env, &self.registry.template(env, pattern), Some(real.len())),
+      None => self.registry.decoy(env, pattern, table),
+    })
   }
 
-  /// Split a selection by whether the registry states hosts for the name.
-  /// Active rules come first, names with no endpoint second.
-  fn split_by_hosts(&self, decoys: Vec<Decoy>) -> (Vec<Decoy>, Vec<Decoy>) {
-    decoys
+  /// Split names by whether the registry states hosts for them. Names with
+  /// hosts come first, names with no endpoint second.
+  fn split_by_hosts(&self, names: Vec<String>) -> (Vec<String>, Vec<String>) {
+    names
       .into_iter()
-      .partition(|decoy| self.registry.lookup(&decoy.env).is_some_and(|known| !known.hosts.is_empty()))
+      .partition(|name| self.registry.lookup(name).is_some_and(|known| !known.hosts.is_empty()))
   }
 
   /// Coverage warning for entering the agent: one sorted warning for
@@ -169,12 +202,13 @@ impl Selection {
   /// The report `arkham rules` prints: what derivation substitutes, what
   /// still needs a host, and what no registry entry covers.
   fn report(&self) -> Report {
-    let (active, hostless) = self.split_by_hosts(self.select());
     let known = selected_envs(self.fnox.as_ref(), &self.registry);
+    let unregistered = self.unregistered(&known);
+    let (active, hostless) = self.split_by_hosts(known);
     Report {
       active,
       hostless,
-      unregistered: self.unregistered(&known),
+      unregistered,
     }
   }
 }
@@ -182,10 +216,10 @@ impl Selection {
 /// What derivation substitutes, what still needs a host, and what no
 /// registry entry covers: the three lists `arkham rules` renders.
 struct Report {
-  /// Decoys with registry hosts: what substitutes at serve time.
-  active: Vec<Decoy>,
+  /// Names with registry hosts: what substitutes at serve time.
+  active: Vec<String>,
   /// Registry-known names with no endpoint: what still needs a host.
-  hostless: Vec<Decoy>,
+  hostless: Vec<String>,
   /// fnox declarations no registry entry covers: what never derives.
   unregistered: Vec<String>,
 }
@@ -207,8 +241,8 @@ impl Report {
     );
     if !self.active.is_empty() {
       out.push_str("#\n# derives automatically at serve time, hosts from the registry:\n");
-      for decoy in &self.active {
-        let _ = writeln!(out, "[rules.{}]\nenv = \"{}\"\n", decoy.env.to_lowercase(), decoy.env);
+      for env in &self.active {
+        let _ = writeln!(out, "[rules.{}]\nenv = \"{env}\"\n", env.to_lowercase());
       }
     }
     if !self.hostless.is_empty() {
@@ -221,12 +255,11 @@ impl Report {
          # key as a rule, or drop it from fnox to stop emitting a decoy:\n\
          #\n",
       );
-      for decoy in &self.hostless {
+      for env in &self.hostless {
         let _ = writeln!(
           out,
-          "# [rules.{}]\n# env = \"{}\"\n# allow = [\"https://<your-host>\"]\n",
-          decoy.env.to_lowercase(),
-          decoy.env
+          "# [rules.{}]\n# env = \"{env}\"\n# allow = [\"https://<your-host>\"]\n",
+          env.to_lowercase()
         );
       }
     }
@@ -257,17 +290,10 @@ pub fn rules_command(root: Option<&Path>) -> Result<String> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  fn decoys() -> Vec<Decoy> {
-    vec![
-      Decoy {
-        env: "GITHUB_TOKEN".into(),
-        value: arkham_config::fake_for("GITHUB_TOKEN", None),
-      },
-      Decoy {
-        env: "ANTHROPIC_API_KEY".into(),
-        value: "sk-ant-api03-example".into(),
-      },
-    ]
+  use arkham_config::{AppConfig, Grant, ProxyCfg, WorkspaceCfg, resolve};
+
+  fn names() -> Vec<String> {
+    vec!["GITHUB_TOKEN".into(), "ANTHROPIC_API_KEY".into()]
   }
 
   #[test]
@@ -308,7 +334,7 @@ mod tests {
   #[test]
   fn rules_toml_prints_derived_rules_as_blocks() {
     let toml = Report {
-      active: decoys(),
+      active: names(),
       hostless: Vec::new(),
       unregistered: Vec::new(),
     }
@@ -324,32 +350,16 @@ mod tests {
       fnox: None,
       registry: generation_registry(None).unwrap(),
     };
-    let decoys = vec![
-      Decoy {
-        env: "GITHUB_TOKEN".to_string(),
-        value: "decoy".to_string(),
-      },
-      Decoy {
-        env: "VAULT_TOKEN".to_string(),
-        value: "decoy".to_string(),
-      },
-    ];
-    let (with_hosts, hostless) = selection.split_by_hosts(decoys);
-    assert_eq!(with_hosts.len(), 1);
-    assert_eq!(with_hosts[0].env, "GITHUB_TOKEN");
-    assert_eq!(hostless.len(), 1);
-    assert_eq!(hostless[0].env, "VAULT_TOKEN");
+    let (with_hosts, hostless) = selection.split_by_hosts(vec!["GITHUB_TOKEN".to_string(), "VAULT_TOKEN".to_string()]);
+    assert_eq!(with_hosts, vec!["GITHUB_TOKEN".to_string()]);
+    assert_eq!(hostless, vec!["VAULT_TOKEN".to_string()]);
   }
 
   #[test]
   fn rules_toml_comments_out_names_the_registry_knows_without_hosts() {
-    let hostless = vec![Decoy {
-      env: "ARGO_CD_TOKEN".to_string(),
-      value: "decoy".to_string(),
-    }];
     let toml = Report {
-      active: decoys(),
-      hostless,
+      active: names(),
+      hostless: vec!["ARGO_CD_TOKEN".to_string()],
       unregistered: vec!["TAVILY_API_KEY".to_string()],
     }
     .render();
@@ -359,27 +369,80 @@ mod tests {
     assert!(toml.contains("# TAVILY_API_KEY"), "{toml}");
   }
 
+  fn fixture_origin() -> Origin {
+    Origin::Declared {
+      file: "/fixture/arkham.toml".into(),
+      loaded_by: vec!["/fixture".into()],
+    }
+  }
+
   #[test]
-  fn generated_decoys_follow_the_rule_pattern() {
-    let registry = arkham_config::Registry::load(None).unwrap();
-    let default = registry.decoy("ANTHROPIC_API_KEY", None);
-    let rule: arkham_config::RuleCfg =
-      toml_edit::de::from_str("env = \"ANTHROPIC_API_KEY\"\npattern = \"sk-ant-api03-{hex:8}\"\n").unwrap();
-    let rules = BTreeMap::from([("anthropic".to_string(), rule)]);
-
-    let selection = Selection { fnox: None, registry };
-    let shaped = selection.apply_rule_patterns(
-      vec![Decoy {
-        env: "ANTHROPIC_API_KEY".to_string(),
-        value: default.clone(),
-      }],
-      &rules,
-    );
-
+  fn decoy_of_a_rule_without_a_value_follows_the_rule_pattern() {
+    let mut rule: RuleCfg = toml_edit::de::from_str("env = \"ANTHROPIC_API_KEY\"\npattern = \"sk-ant-api03-{hex:8}\"\n").unwrap();
+    rule.origin = fixture_origin();
+    let selection = Selection {
+      fnox: None,
+      registry: Registry::load(None).unwrap(),
+    };
+    let mut decoys = SandboxDecoys::new("/fixture".into());
+    let shaped = selection
+      .decoy_for("ANTHROPIC_API_KEY", Some(&rule), &rule.origin, &[], &HashMap::new(), &mut decoys)
+      .unwrap();
+    assert!(shaped.starts_with("sk-ant-api03-"), "{shaped}");
+    assert_eq!(shaped.len(), "sk-ant-api03-".len() + 8, "{shaped}");
     assert_eq!(
-      shaped[0].value,
-      selection.registry.decoy("ANTHROPIC_API_KEY", Some("sk-ant-api03-{hex:8}"))
+      selection
+        .decoy_for("ANTHROPIC_API_KEY", Some(&rule), &rule.origin, &[], &HashMap::new(), &mut decoys)
+        .unwrap(),
+      shaped
     );
-    assert_ne!(shaped[0].value, default);
+  }
+
+  #[test]
+  fn environment_decoy_is_the_grant_fake_at_the_real_value_length() {
+    const REAL: &str = "sk-ant-api03-real-value"; // betterleaks:allow
+    let mut rule: RuleCfg = toml_edit::de::from_str(&format!(
+      "env = \"ANTHROPIC_API_KEY\"\nvalue = \"{REAL}\"\nallow = [\"https://api.anthropic.com\"]\npattern = \"sk-ant-api03-{{hex:8}}\"\n"
+    ))
+    .unwrap();
+    rule.origin = fixture_origin();
+    let rules = BTreeMap::from([("anthropic".to_string(), rule.clone())]);
+    let config = AppConfig {
+      proxy: ProxyCfg {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        handoff_socket: None,
+        handoff_uid: None,
+        ca_file: None,
+        state_dir: None,
+        ssh_host_key: None,
+        ssh_known_hosts: None,
+        root_certs: Vec::new(),
+        handshake_timeout_secs: 10,
+        resolve: BTreeMap::new(),
+      },
+      workspace: WorkspaceCfg::default(),
+      rules: rules.clone(),
+      plugins: BTreeMap::new(),
+      tools: BTreeMap::new(),
+    };
+    let mut decoys = SandboxDecoys::new("/fixture".into());
+    let resolved = resolve(&config, &[], &mut decoys).unwrap();
+    let grant_fake = &resolved
+      .grants
+      .iter()
+      .find_map(Grant::credential)
+      .expect("the rule resolves to a credential")
+      .fake;
+
+    let selection = Selection {
+      fnox: None,
+      registry: Registry::load(None).unwrap(),
+    };
+    let value = selection
+      .decoy_for("ANTHROPIC_API_KEY", Some(&rule), &rule.origin, &[], &HashMap::new(), &mut decoys)
+      .unwrap();
+
+    assert_eq!(&value, grant_fake);
+    assert_eq!(value.len(), REAL.len(), "{value}");
   }
 }

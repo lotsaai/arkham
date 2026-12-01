@@ -1,4 +1,5 @@
-//! Exhaustive bounded comparison of streaming redaction and batch replacement.
+//! Exhaustive bounded comparison of streaming redaction and one pass over the
+//! whole response.
 
 use arkham_transport::{CredentialPair, Raw, Rewritten, Wire};
 
@@ -14,7 +15,7 @@ async fn bounded_raw_redaction_matches_batch_replacement() {
         label: "fixture".into(),
       };
       for response in &responses {
-        let expected = response.replace(needle.as_str(), decoy);
+        let expected = batch(response.as_bytes(), needle.as_bytes(), decoy.as_bytes());
         let input = response.as_bytes();
         for cuts in 0..(1 << input.len().saturating_sub(1)) {
           let mut raw = Raw::from_pairs(vec![pair.clone()]);
@@ -28,14 +29,32 @@ async fn bounded_raw_redaction_matches_batch_replacement() {
           }
           append_emitted(&mut raw, &[], &mut output).await;
           assert_eq!(
-            output,
-            expected.as_bytes(),
+            output, expected,
             "needle={needle:?}, decoy={decoy:?}, response={response:?}, cuts={cuts:#b}"
           );
         }
       }
     }
   }
+}
+
+fn batch(response: &[u8], needle: &[u8], decoy: &[u8]) -> Vec<u8> {
+  let occurs = |start: usize| response.get(start..).is_some_and(|rest| rest.starts_with(needle));
+  let mut out = Vec::new();
+  let mut at = 0;
+  while at < response.len() {
+    if occurs(at) {
+      out.extend_from_slice(decoy);
+      at += needle.len();
+    } else if let Some(start) = (at.saturating_sub(needle.len() - 1)..at).find(|&start| occurs(start)) {
+      out.extend(decoy.get(at - start));
+      at += 1;
+    } else {
+      out.push(response[at]);
+      at += 1;
+    }
+  }
+  out
 }
 
 fn words(max_len: usize) -> impl Iterator<Item = String> {

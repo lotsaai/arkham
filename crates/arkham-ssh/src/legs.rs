@@ -6,6 +6,7 @@
 //! forward, port and agent forwarding never opens, and only the decoy
 //! public key ever authenticates.
 
+use arkham_config::Material;
 use arkham_pki::append_known_host;
 use arkham_pki::pinned_host_keys;
 use russh::Channel;
@@ -26,8 +27,10 @@ use russh::server::Config as ServerConfig;
 use russh::server::Msg as ServerMsg;
 use russh::server::Session;
 use russh::server::run_stream;
+use std::collections::BTreeMap;
 use std::future::ready;
 use std::io::Error as IoError;
+use std::net::IpAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,25 +75,28 @@ pub(crate) struct Upstream {
   pub(crate) name: String,
   /// fwmark excluding the dial from capture.
   pub(crate) fwmark: Option<u32>,
+  /// The operator's resolution overrides.
+  pub(crate) resolve: BTreeMap<String, Vec<IpAddr>>,
 }
 
-/// The four files one guest connection's legs need: the guest host key
+/// What one guest connection's legs need: the guest host key file
 /// (arkham's own), the real upstream identity, the decoy admission key, and
+/// arkham's own upstream `known_hosts`.
 #[derive(Clone, Copy)]
 pub(crate) struct SshLegsFiles<'a> {
   /// Host key the guest verifies, generated on first run.
   pub(crate) host_key: &'a Path,
   /// Identity arkham presents upstream.
-  pub(crate) identity: &'a Path,
+  pub(crate) identity: &'a Material,
   /// The only public key the guest leg admits.
-  pub(crate) guest_key: &'a Path,
+  pub(crate) guest_key: &'a Material,
   /// Arkham's own upstream `known_hosts`.
   pub(crate) known_hosts: &'a Path,
 }
 
-/// Disk-loaded keys shared across connections on the same key files: the
-/// guest host key, the decoy admission key, and the real upstream identity.
-/// Key files are config-immutable at runtime, so one load per file triple.
+/// Keys shared across connections on the same entry: the guest host key,
+/// the decoy admission key, and the real upstream identity. The material
+/// is config-immutable at runtime, so one load per key triple.
 #[derive(Clone)]
 pub(crate) struct LegKeys {
   host_key: Arc<PrivateKey>,
@@ -101,23 +107,17 @@ pub(crate) struct LegKeys {
 impl LegKeys {
   /// Load every key the two legs need: the guest host key (generated on
   /// first run, the CA's load-or-generate contract), the real identity, and
-  /// the decoy admission key from the grant's blobs.
+  /// the decoy admission key the grant holds.
   ///
   /// # Errors
   ///
   /// Returns an error when the host key cannot be generated or loaded, or
-  /// when either key file cannot be read or parsed.
+  /// when either key cannot be read or parsed.
   pub(crate) fn load(files: SshLegsFiles<'_>) -> Result<Self, Error> {
     let host_key = Arc::new(arkham_pki::load_or_generate_host_key(files.host_key)?.into_private());
-    let identity_text = std::fs::read_to_string(files.identity).map_err(|source| Error::Read {
-      path: files.identity.to_path_buf(),
-      source,
-    })?;
+    let identity_text = read_text(files.identity)?;
     let identity = Arc::new(decode_secret_key(&identity_text, None).map_err(RusshError::from)?);
-    let guest_line = std::fs::read_to_string(files.guest_key).map_err(|source| Error::Read {
-      path: files.guest_key.to_path_buf(),
-      source,
-    })?;
+    let guest_line = read_text(files.guest_key)?;
     let blob = guest_line.split(' ').nth(1).unwrap_or_default();
     let decoy = parse_public_key_base64(blob).map_err(RusshError::from)?;
     Ok(Self { host_key, decoy, identity })
@@ -135,25 +135,34 @@ impl LegKeys {
   }
 }
 
+/// The text `material` holds.
+fn read_text(material: &Material) -> Result<String, Error> {
+  let bytes = material.read().map_err(|source| Error::Read {
+    material: material.clone(),
+    source,
+  })?;
+  Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 impl SshLegs {
   /// Load every key the two legs need: the guest host key (generated on
   /// first run, the CA's load-or-generate contract), the real identity, and
-  /// the decoy admission key from the grant's blobs.
+  /// the decoy admission key the grant holds.
   ///
   /// # Errors
   ///
   /// Returns an error when the host key cannot be generated or loaded, or
-  /// when either key file cannot be read or parsed.
+  /// when either key cannot be read or parsed.
   pub(crate) fn load(files: SshLegsFiles<'_>, upstream: Upstream) -> Result<Self, Error> {
     Ok(LegKeys::load(files)?.assemble(files.known_hosts, upstream))
   }
 
-  /// Legs over already-loaded keys: the transport's per-file cache path.
+  /// Legs over already-loaded keys: the transport's per-entry cache path.
   pub(crate) fn from_keys(keys: &LegKeys, known_hosts: &Path, upstream: Upstream) -> Self {
     keys.assemble(known_hosts, upstream)
   }
 
-  /// The disk-loaded keys behind these legs, for the transport cache.
+  /// The keys behind these legs, for the transport cache.
   pub(crate) fn keys(&self) -> LegKeys {
     LegKeys {
       host_key: Arc::clone(&self.host_key),
@@ -312,9 +321,14 @@ impl Guest {
     let budget = self.budget;
     let user = self.user.clone();
     let dial = async move {
-      let stream = dial_marked(&legs.upstream.host, legs.upstream.port, legs.upstream.fwmark)
-        .await
-        .map_err(russh_io)?;
+      let stream = dial_marked(
+        &legs.upstream.host,
+        legs.upstream.port,
+        legs.upstream.fwmark,
+        &legs.upstream.resolve,
+      )
+      .await
+      .map_err(russh_io)?;
       let config = Arc::new(ClientConfig {
         inactivity_timeout: Some(budget * INACTIVITY_BUDGET_MULTIPLE),
         ..ClientConfig::default()
@@ -529,8 +543,8 @@ mod tests {
     let legs = SshLegs::load(
       SshLegsFiles {
         host_key: &dir.path().join("ssh_host"),
-        identity: &write_key(&dir, "identity", &real),
-        guest_key: &write_key(&dir, "guest", &decoy),
+        identity: &write_key(&dir, "identity", &real).into(),
+        guest_key: &write_key(&dir, "guest", &decoy).into(),
         known_hosts: &known_hosts,
       },
       Upstream {
@@ -538,6 +552,7 @@ mod tests {
         port: stub_addr.port(),
         name: "stub.local".to_string(),
         fwmark: None,
+        resolve: BTreeMap::new(),
       },
     )
     .unwrap();
@@ -626,8 +641,8 @@ mod tests {
     let legs = SshLegs::load(
       SshLegsFiles {
         host_key: &dir.path().join("ssh_host"),
-        identity: &write_key(&dir, "identity", &real),
-        guest_key: &write_key(&dir, "guest", &decoy),
+        identity: &write_key(&dir, "identity", &real).into(),
+        guest_key: &write_key(&dir, "guest", &decoy).into(),
         known_hosts: &known_hosts,
       },
       Upstream {
@@ -635,6 +650,7 @@ mod tests {
         port: stub_addr.port(),
         name: "stub.local".to_string(),
         fwmark: None,
+        resolve: BTreeMap::new(),
       },
     )
     .unwrap();
@@ -718,8 +734,8 @@ mod tests {
       let legs = SshLegs::load(
         SshLegsFiles {
           host_key: &dir.path().join("ssh_host"),
-          identity: &write_key(&dir, "identity", &real),
-          guest_key: &write_key(&dir, "guest", &decoy),
+          identity: &write_key(&dir, "identity", &real).into(),
+          guest_key: &write_key(&dir, "guest", &decoy).into(),
           known_hosts: &known_hosts,
         },
         Upstream {
@@ -727,6 +743,7 @@ mod tests {
           port: stub_addr.port(),
           name: "stub.local".to_string(),
           fwmark: None,
+          resolve: BTreeMap::new(),
         },
       )
       .unwrap();

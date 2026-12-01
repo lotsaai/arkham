@@ -16,22 +16,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 use std::path::Path;
 
-use arkham_config::{EndpointScope, GuestTlsMode, HostPat, Scheme, decoy_for_rule};
-use arkham_config::{RewriteFormat, fake_for};
+use arkham_config::{Decoys, EndpointScope, GuestTlsMode, HostPat, Origin, RewriteFormat, RuleCfg, SandboxDecoys, Scheme};
 use arkham_pki::CertAuthority;
 use arkham_tool_config::context_label;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http::{Request, Uri};
 use kube_client::client::{AuthError, ConfigExt};
 use kube_client::config::{AuthInfo, Kubeconfig};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde_yaml::{Mapping, Value, from_str};
 use tower::{ServiceBuilder, ServiceExt};
 
-use arkham_tool_config::{GrantFragment, RewriteAdapted, decode, materialize_client_tls, render_decoy, render_fragment};
-
-/// Prefix of Kubernetes-owned materialized grant blobs.
-pub const BLOB_PREFIX_KUBE: &str = "kube-";
+use arkham_tool_config::{Decoy, DerivedRule, Error as ToolError, RewriteAdapted, decode, held_client_tls, origin, render_decoy};
 
 /// Context tag of one kube user: bearer and client certificate.
 pub const USER_TAG: &str = "kube-user";
@@ -70,16 +66,24 @@ impl Error {
   }
 }
 
-/// Map a kubeconfig onto its grant fragment and decoy twin. Returns `None`
+/// Map a kubeconfig onto its derived rules and decoy twin. Returns `None`
 /// when the document is not a kubeconfig after all, leaving the caller on
-/// the raw path.
+/// the raw path. A credential whose value is a managed secret's real value
+/// in the same scope carries that secret's decoy; any
+/// other gets the decoy `decoys` holds for its own name.
 ///
 /// # Errors
 ///
 /// Returns an error when the document does not parse, names no usable
 /// current context, states a non-HTTPS server, or carries no substitutable
 /// credential.
-pub async fn adapt(source: &Path, content: &[u8], ca: &CertAuthority) -> Result<Option<RewriteAdapted>> {
+pub async fn adapt(
+  source: &Path,
+  content: &[u8],
+  ca: &CertAuthority,
+  decoys: &mut SandboxDecoys,
+  managed: &BTreeMap<&str, &Decoy>,
+) -> Result<Option<RewriteAdapted>> {
   let text = String::from_utf8_lossy(content);
   let Some(config) = read_doc(source, &text)? else {
     return Ok(None);
@@ -87,25 +91,24 @@ pub async fn adapt(source: &Path, content: &[u8], ca: &CertAuthority) -> Result<
   let opened = open_all(&config, source).await?;
   let users = subjects(source, USER_TAG, opened.iter().map(|item| item.user.as_str()))?;
   let clusters = subjects(source, CLUSTER_TAG, opened.iter().map(|item| item.cluster.as_str()))?;
-  let decoys = decoys(&opened, &users);
-  let (fragment, materialized) = render(source, &opened, &users, &clusters)?;
-  let decoy = decoy_doc(&text, source, ca, &decoys)?;
+  let origin = origin(source)?;
+  let table = decoys.table(&origin).map_err(|source| ToolError::Origin(Box::new(source)))?;
+  let tokens = user_decoys(&opened, &users, table, managed);
+  let rules = render(source, &origin, &opened, &users, &clusters)?;
+  let decoy = decoy_doc(&text, source, ca, &tokens, table)?;
   Ok(Some(RewriteAdapted {
-    fragment,
+    rules,
     decoy,
-    materialized,
     decoy_files: Vec::new(),
   }))
 }
 
 type ClientPair = (Vec<u8>, Vec<u8>);
-type Materialized = Vec<(String, Vec<u8>)>;
 
 struct Opened {
   user: String,
   cluster: String,
   server: String,
-  scope: EndpointScope,
   token: Option<String>,
   pair: Option<ClientPair>,
   ca: Option<Vec<u8>>,
@@ -187,7 +190,6 @@ async fn open_one(entry: &kube_client::config::NamedContext, config: &Kubeconfig
     user: user_name.to_owned(),
     cluster: cluster.name.clone(),
     server: server.to_owned(),
-    scope,
     token,
     pair,
     ca,
@@ -349,23 +351,27 @@ fn subjects<'a>(file: &Path, tag: &str, names: impl Iterator<Item = &'a str>) ->
     .collect()
 }
 
-fn decoys(opened: &[Opened], users: &[Subject]) -> BTreeMap<String, String> {
-  let mut decoys = BTreeMap::new();
+/// The decoy bearer of each granted user: the managed secret's decoy when
+/// the user's credential is that secret, else its own from the table. A
+/// shared decoy is stored under the user's name too, so the grant the
+/// fragment resolves to carries it.
+fn user_decoys(opened: &[Opened], users: &[Subject], decoys: &mut Decoys, managed: &BTreeMap<&str, &Decoy>) -> BTreeMap<String, String> {
+  let mut tokens = BTreeMap::new();
   for id in users {
     let Some(first) = opened.iter().find(|item| item.user == id.name) else {
       continue;
     };
-    let mut allow = Vec::new();
-    for item in opened.iter().filter(|item| item.user == id.name) {
-      if allow.iter().any(|scope: &EndpointScope| scope == &item.scope) {
-        continue;
+    let real = grant_value(first);
+    let token = match managed.get(real.as_str()) {
+      Some(decoy) if decoys.get(&decoy.env) == Some(decoy.value.as_str()) => {
+        decoys.share(&id.env(), &decoy.value);
+        decoy.value.clone()
       }
-      allow.push(item.scope.clone());
-    }
-    let (token, _) = decoy_for_rule(&id.env(), None, &allow, grant_value(first).len());
-    decoys.insert(id.name.clone(), token);
+      _ => decoys.decoy(&id.env(), "", Some(real.len())),
+    };
+    tokens.insert(id.name.clone(), token);
   }
-  decoys
+  tokens
 }
 
 fn grant_value(item: &Opened) -> String {
@@ -388,17 +394,17 @@ fn single_line(value: &str) -> String {
     .to_owned()
 }
 
-fn render(file: &Path, opened: &[Opened], users: &[Subject], clusters: &[Subject]) -> Result<(String, Materialized)> {
-  let mut fragment = String::new();
-  let mut materialized = Vec::new();
+/// One derived rule per user, holding its real token or client pair and
+/// each cluster's CA in memory.
+fn render(file: &Path, origin: &Origin, opened: &[Opened], users: &[Subject], clusters: &[Subject]) -> Result<Vec<(String, RuleCfg)>> {
+  let mut rules = Vec::new();
   for id in users {
     let peers: Vec<&Opened> = opened.iter().filter(|item| item.user == id.name).collect();
     let Some(first) = peers.first() else {
       continue;
     };
-    let (mut base, pair_files) = materialize_client_tls(&id.label, first.pair.clone(), None);
+    let mut base = held_client_tls(&id.label, first.pair.clone(), None);
     base.guest_tls_mode = GuestTlsMode::Tls;
-    materialized.extend(pair_files);
     let mut allow = Vec::new();
     let mut tls = BTreeMap::new();
     for peer in &peers {
@@ -408,35 +414,32 @@ fn render(file: &Path, opened: &[Opened], users: &[Subject], clusters: &[Subject
       let Some(cluster_id) = clusters.iter().find(|cluster| cluster.name == peer.cluster) else {
         return Err(invalid(file, format!("cluster `{}` has no identity", peer.cluster)));
       };
-      let (ca_tls, ca_files) = materialize_client_tls(&cluster_id.label, None, peer.ca.clone());
       let mut entry = base.clone();
-      entry.root_cert = ca_tls.root_cert;
+      entry.root_cert = held_client_tls(&cluster_id.label, None, peer.ca.clone()).root_cert;
       allow.push(peer.server.clone());
       tls.insert(peer.server.clone(), entry);
-      materialized.extend(ca_files);
     }
-    fragment.push_str(&render_fragment(
-      file,
-      &id.label,
-      &GrantFragment {
-        env: id.env(),
-        registry: false,
-        allow,
-        value: Some(grant_value(first)),
-        real: None,
-        generated: false,
-        if_missing: None,
-        tls,
-        ssh: BTreeMap::new(),
-      },
-    )?);
+    let rule = DerivedRule {
+      env: id.env(),
+      registry: false,
+      allow,
+      value: Some(SecretString::from(grant_value(first))),
+      real: None,
+      generated: false,
+      if_missing: None,
+      tls,
+      ssh: BTreeMap::new(),
+      origin: origin.clone(),
+    };
+    rules.push((id.label.clone(), rule.into()));
   }
-  Ok((fragment, materialized))
+  Ok(rules)
 }
 
 /// Edits the source YAML in place so unmodeled fields round-trip. An existing
-/// `certificate-authority-data` becomes arkham's CA. A granted user gets a decoy bearer.
-fn decoy_doc(text: &str, source: &Path, ca: &CertAuthority, decoys: &BTreeMap<String, String>) -> Result<String> {
+/// `certificate-authority-data` becomes arkham's CA. A granted user gets a decoy
+/// bearer; an ungranted token or password gets a placeholder from `table`.
+fn decoy_doc(text: &str, source: &Path, ca: &CertAuthority, decoys: &BTreeMap<String, String>, table: &mut Decoys) -> Result<String> {
   let mut root: Value = from_str(text).map_err(|err| Error::RewriteYaml {
     file: source.to_path_buf(),
     source: err,
@@ -464,11 +467,21 @@ fn decoy_doc(text: &str, source: &Path, ca: &CertAuthority, decoys: &BTreeMap<St
     let Some(inner) = user.get_mut(Value::String("user".to_string())).and_then(Value::as_mapping_mut) else {
       continue;
     };
-    let placeholder = || fake_for(&format!("KUBE_{}", name.to_uppercase().replace(['-', '.'], "_")), None);
+    let user_env = name.to_uppercase().replace(['-', '.'], "_");
+    // One placeholder per field, fitted to the length of the value it hides.
+    let mut placeholder = |inner: &Mapping, field: &str| {
+      let len = inner.get(Value::String(field.to_string())).and_then(Value::as_str).map(str::len);
+      table.decoy(
+        &format!("KUBE_{user_env}_{}", field.to_uppercase()),
+        "",
+        len.filter(|len| *len != 0),
+      )
+    };
     if let Some(decoy) = decoys.get(&name) {
       inner.insert(Value::String("token".to_string()), Value::String(decoy.clone()));
     } else if inner.contains_key(Value::String("token".to_string())) {
-      inner.insert(Value::String("token".to_string()), Value::String(placeholder()));
+      let token = placeholder(inner, "token");
+      inner.insert(Value::String("token".to_string()), Value::String(token));
     }
     inner.remove(Value::String("client-certificate-data".to_string()));
     inner.remove(Value::String("client-key-data".to_string()));
@@ -477,7 +490,8 @@ fn decoy_doc(text: &str, source: &Path, ca: &CertAuthority, decoys: &BTreeMap<St
     inner.remove(Value::String("tokenFile".to_string()));
     inner.remove(Value::String("auth-provider".to_string()));
     if inner.contains_key(Value::String("password".to_string())) {
-      inner.insert(Value::String("password".to_string()), Value::String(placeholder()));
+      let password = placeholder(inner, "password");
+      inner.insert(Value::String("password".to_string()), Value::String(password));
     }
     inner.remove(Value::String("exec".to_string()));
   }
@@ -510,8 +524,7 @@ mod tests {
   use std::sync::{Arc, Mutex};
 
   use super::*;
-  use arkham_config::RuleCfg;
-  use serde::Deserialize;
+  use arkham_config::Material;
 
   const BEARER_DOC: &str = r"apiVersion: v1
 kind: Config
@@ -527,26 +540,32 @@ users:
   user: {token: k3s-token, client-certificate-data: Q0VSVA==, client-key-data: S0VZ}
 ";
 
-  const SOURCE: &str = "/home/ivan/.kube/k3s.yaml";
+  const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/kubeconfig");
 
   fn test_ca() -> CertAuthority {
     CertAuthority::generate().unwrap()
   }
 
   async fn adapt_doc(doc: &str) -> RewriteAdapted {
-    adapt(Path::new(SOURCE), doc.as_bytes(), &test_ca())
-      .await
-      .expect("adapt parses")
-      .expect("bearer doc is a kubeconfig")
+    adapt(
+      Path::new(SOURCE),
+      doc.as_bytes(),
+      &test_ca(),
+      &mut SandboxDecoys::new("/fixture".into()),
+      &BTreeMap::new(),
+    )
+    .await
+    .expect("adapt parses")
+    .expect("bearer doc is a kubeconfig")
   }
 
-  #[derive(Debug, Deserialize)]
-  struct RulesDoc {
-    rules: BTreeMap<String, RuleCfg>,
+  fn rules_of(adapted: &RewriteAdapted) -> BTreeMap<String, RuleCfg> {
+    adapted.rules.iter().cloned().collect()
   }
 
-  fn rules_from(fragment: &str) -> BTreeMap<String, RuleCfg> {
-    toml_edit::de::from_str::<RulesDoc>(fragment).expect("fragment parses").rules
+  /// Whether `material` is held in memory under a name ending in `suffix`.
+  fn held(material: Option<&Material>, suffix: &str) -> bool {
+    matches!(material, Some(Material::Held(held)) if held.name().ends_with(suffix))
   }
 
   fn user_id(name: &str) -> Subject {
@@ -559,9 +578,15 @@ users:
   #[tokio::test]
   async fn foreign_content_is_not_a_kubeconfig() {
     let npmrc = "//registry.npmjs.org/:_authToken=secret";
-    let err = adapt(Path::new(SOURCE), npmrc.as_bytes(), &test_ca())
-      .await
-      .expect_err("plain text fails closed");
+    let err = adapt(
+      Path::new(SOURCE),
+      npmrc.as_bytes(),
+      &test_ca(),
+      &mut SandboxDecoys::new("/fixture".into()),
+      &BTreeMap::new(),
+    )
+    .await
+    .expect_err("plain text fails closed");
     assert!(err.to_string().contains("does not parse as YAML"), "{err}");
   }
 
@@ -569,34 +594,24 @@ users:
   async fn label_comes_from_the_user_identity() {
     let label = user_id("admin").label;
     let adapted = adapt_doc(BEARER_DOC).await;
-    assert!(adapted.fragment.contains(&format!("[rules.{label}]")), "{}", adapted.fragment);
+    assert!(rules_of(&adapted).contains_key(&label), "{:?}", adapted.rules);
   }
 
   #[tokio::test]
-  async fn fragment_holds_the_grant_and_parses_as_a_rule() {
+  async fn the_rule_holds_the_grant_in_memory() {
     let adapted = adapt_doc(BEARER_DOC).await;
-    let rules = rules_from(&adapted.fragment);
+    let rules = rules_of(&adapted);
     let rule = rules.get(&user_id("admin").label).expect("rule present");
     assert_eq!(rule.env, user_id("admin").env());
     assert_eq!(rule.allow, vec!["https://10.0.0.1:6443".to_string()]);
     assert_eq!(rule.registry, Some(false));
     assert!(rule.value.is_some(), "bearer token is the inline real value");
     let tls = rule.tls.get("https://10.0.0.1:6443").expect("tls keyed by the allow entry");
-    assert!(
-      tls
-        .client_cert
-        .as_ref()
-        .is_some_and(|path| path.to_string_lossy().ends_with(".client.crt"))
-    );
-    assert!(
-      tls
-        .root_cert
-        .as_ref()
-        .is_some_and(|path| path.to_string_lossy().ends_with(".ca.crt"))
-    );
+    assert!(held(tls.client_cert.as_ref(), ".client.crt"));
+    assert!(held(tls.client_key.as_ref(), ".client.key"));
+    assert!(held(tls.root_cert.as_ref(), ".ca.crt"));
     assert_eq!(tls.guest_tls_mode, GuestTlsMode::Tls);
     assert!(tls.guest_cert.is_none(), "the guest presents no client certificate");
-    assert_eq!(adapted.materialized.len(), 3, "pair plus CA materialize beside the fragment");
   }
 
   #[tokio::test]
@@ -670,7 +685,7 @@ users:
     );
     assert!(!decoy.contains("exec:"), "{decoy}");
     assert!(!decoy.contains("auth-provider:"), "{decoy}");
-    let rules = rules_from(&adapted.fragment);
+    let rules = rules_of(&adapted);
     assert_eq!(rules.len(), 2, "each granted user is its own rule");
     for rule in rules.values() {
       for tls in rule.tls.values() {
@@ -694,7 +709,7 @@ users:
     // Only unmasked fixture text is touched here, so the bearer value never
     // appears in this test.
     let token_doc = BEARER_DOC.replace(", client-certificate-data: Q0VSVA==, client-key-data: S0VZ", "");
-    let token_rules = rules_from(&adapt_doc(&token_doc).await.fragment);
+    let token_rules = rules_of(&adapt_doc(&token_doc).await);
     let token_rule = token_rules.get(&user_id("admin").label).expect("rule present");
     let token_tls = token_rule.tls.get("https://10.0.0.1:6443").expect("tls keyed by the allow entry");
     assert_eq!(
@@ -707,7 +722,7 @@ users:
     let pair_at = BEARER_DOC[fields_at..].find(", client-certificate-data").expect("pair fields") + fields_at + 2;
     let mut pair_doc = BEARER_DOC.to_string();
     pair_doc.replace_range(fields_at..pair_at, "");
-    let pair_rules = rules_from(&adapt_doc(&pair_doc).await.fragment);
+    let pair_rules = rules_of(&adapt_doc(&pair_doc).await);
     let pair_rule = pair_rules.get(&user_id("admin").label).expect("rule present");
     let pair_tls = pair_rule.tls.get("https://10.0.0.1:6443").expect("tls keyed by the allow entry");
     assert_eq!(
@@ -732,7 +747,7 @@ users:
       adapted.decoy
     );
     assert!(!adapted.decoy.contains("client-certificate-data:"), "{}", adapted.decoy);
-    let rules = rules_from(&adapted.fragment);
+    let rules = rules_of(&adapted);
     let value = rules[&user_id("admin").label]
       .value
       .as_ref()
@@ -745,9 +760,15 @@ users:
   #[tokio::test]
   async fn file_refs_are_an_error() {
     let doc = BEARER_DOC.replace("certificate-authority-data: Q0E=", "certificate-authority: ca.crt");
-    let err = adapt(Path::new(SOURCE), doc.as_bytes(), &test_ca())
-      .await
-      .expect_err("file refs fail closed");
+    let err = adapt(
+      Path::new(SOURCE),
+      doc.as_bytes(),
+      &test_ca(),
+      &mut SandboxDecoys::new("/fixture".into()),
+      &BTreeMap::new(),
+    )
+    .await
+    .expect_err("file refs fail closed");
     assert!(err.to_string().contains("inline them first"), "{err}");
   }
 
@@ -765,8 +786,17 @@ users:
       "apiVersion: v1\nkind: Config\ncurrent-context: k3s-local\ncontexts:\n- name: k3s-local\n  context: {{cluster: k3s, user: admin}}\nclusters:\n- name: k3s\n  cluster: {{server: https://10.0.0.1:6443}}\nusers:\n- name: admin\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: {}\n      interactiveMode: Never\n",
       plugin.display(),
     );
-    let adapted = adapt(Path::new(SOURCE), doc.as_bytes(), &test_ca()).await.unwrap().unwrap();
-    let rules = rules_from(&adapted.fragment);
+    let adapted = adapt(
+      Path::new(SOURCE),
+      doc.as_bytes(),
+      &test_ca(),
+      &mut SandboxDecoys::new("/fixture".into()),
+      &BTreeMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let rules = rules_of(&adapted);
     let value = rules[&user_id("admin").label].value.as_ref().unwrap();
     assert_eq!(value.expose_secret(), "plugin-token");
     assert!(!adapted.decoy.contains("plugin-token"), "{}", adapted.decoy);
@@ -792,7 +822,15 @@ users:
       "apiVersion: v1\nkind: Config\ncurrent-context: k3s-local\ncontexts:\n- name: k3s-local\n  context: {{cluster: k3s, user: admin}}\nclusters:\n- name: k3s\n  cluster: {{server: https://10.0.0.1:6443}}\nusers:\n- name: admin\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: {}\n      interactiveMode: Never\n",
       plugin.display(),
     );
-    let err = adapt(Path::new(SOURCE), doc.as_bytes(), &test_ca()).await.unwrap_err();
+    let err = adapt(
+      Path::new(SOURCE),
+      doc.as_bytes(),
+      &test_ca(),
+      &mut SandboxDecoys::new("/fixture".into()),
+      &BTreeMap::new(),
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("client certificate"), "{err}");
   }
 
@@ -814,9 +852,15 @@ users:
       .with_max_level(tracing::Level::WARN)
       .finish();
     let guard = tracing::subscriber::set_default(subscriber);
-    let err = adapt(Path::new(SOURCE), doc.as_bytes(), &test_ca())
-      .await
-      .expect_err("failing exec plugin");
+    let err = adapt(
+      Path::new(SOURCE),
+      doc.as_bytes(),
+      &test_ca(),
+      &mut SandboxDecoys::new("/fixture".into()),
+      &BTreeMap::new(),
+    )
+    .await
+    .expect_err("failing exec plugin");
     drop(guard);
     let logged = String::from_utf8(std::mem::take(&mut *buf.lock().unwrap())).unwrap();
     assert!(logged.contains("skipped"), "skipped context was not logged: {logged}");
@@ -847,8 +891,17 @@ users:
       "user: {token: k3s-token, client-certificate-data: Q0VSVA==, client-key-data: S0VZ}",
       "user: {auth-provider: {name: oidc, config: {id-token: provider-token}}}",
     );
-    let adapted = adapt(Path::new(SOURCE), doc.as_bytes(), &test_ca()).await.unwrap().unwrap();
-    let rules = rules_from(&adapted.fragment);
+    let adapted = adapt(
+      Path::new(SOURCE),
+      doc.as_bytes(),
+      &test_ca(),
+      &mut SandboxDecoys::new("/fixture".into()),
+      &BTreeMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let rules = rules_of(&adapted);
     let value = rules[&user_id("admin").label].value.as_ref().unwrap();
     assert_eq!(value.expose_secret(), "provider-token");
     assert!(!adapted.decoy.contains("provider-token"), "{}", adapted.decoy);
@@ -859,9 +912,15 @@ users:
   #[tokio::test]
   async fn unknown_context_is_an_error() {
     let doc = BEARER_DOC.replace("current-context: k3s-local", "current-context: nope");
-    let err = adapt(Path::new(SOURCE), doc.as_bytes(), &test_ca())
-      .await
-      .expect_err("unknown context fails closed");
+    let err = adapt(
+      Path::new(SOURCE),
+      doc.as_bytes(),
+      &test_ca(),
+      &mut SandboxDecoys::new("/fixture".into()),
+      &BTreeMap::new(),
+    )
+    .await
+    .expect_err("unknown context fails closed");
     assert!(err.to_string().contains("unknown context"), "{err}");
   }
 
@@ -871,18 +930,30 @@ users:
       "user: {token: k3s-token, client-certificate-data: Q0VSVA==, client-key-data: S0VZ}",
       "user: {token: k3s-token, client-certificate-data: Q0VSVA==}",
     );
-    let err = adapt(Path::new(SOURCE), doc.as_bytes(), &test_ca())
-      .await
-      .expect_err("half pair fails closed");
+    let err = adapt(
+      Path::new(SOURCE),
+      doc.as_bytes(),
+      &test_ca(),
+      &mut SandboxDecoys::new("/fixture".into()),
+      &BTreeMap::new(),
+    )
+    .await
+    .expect_err("half pair fails closed");
     assert!(err.to_string().contains("half of the client pair"), "{err}");
   }
 
   #[tokio::test]
   async fn plain_http_server_is_an_error() {
     let doc = BEARER_DOC.replace("https://10.0.0.1:6443", "http://10.0.0.1:8080");
-    let err = adapt(Path::new(SOURCE), doc.as_bytes(), &test_ca())
-      .await
-      .expect_err("plain HTTP fails closed");
+    let err = adapt(
+      Path::new(SOURCE),
+      doc.as_bytes(),
+      &test_ca(),
+      &mut SandboxDecoys::new("/fixture".into()),
+      &BTreeMap::new(),
+    )
+    .await
+    .expect_err("plain HTTP fails closed");
     assert!(err.to_string().contains("plain HTTP"), "{err}");
   }
 
@@ -892,9 +963,15 @@ users:
       "user: {token: k3s-token, client-certificate-data: Q0VSVA==, client-key-data: S0VZ}",
       "user: {}",
     );
-    let err = adapt(Path::new(SOURCE), doc.as_bytes(), &test_ca())
-      .await
-      .expect_err("nothing to swap fails closed");
+    let err = adapt(
+      Path::new(SOURCE),
+      doc.as_bytes(),
+      &test_ca(),
+      &mut SandboxDecoys::new("/fixture".into()),
+      &BTreeMap::new(),
+    )
+    .await
+    .expect_err("nothing to swap fails closed");
     assert!(err.to_string().contains("nothing to substitute"), "{err}");
   }
 
@@ -917,7 +994,7 @@ users:
 - name: admin
   user: {token: k3s-token}
 ";
-    let rules = rules_from(&adapt_doc(doc).await.fragment);
+    let rules = rules_of(&adapt_doc(doc).await);
     assert_eq!(rules.len(), 1);
     let mut allow = rules[&user_id("admin").label].allow.clone();
     allow.sort();
@@ -931,7 +1008,7 @@ users:
   async fn inactive_context_failure_is_skipped() {
     let doc = BEARER_DOC.replace("clusters:", "- name: gone\n  context: {cluster: missing, user: ghost}\nclusters:");
     let adapted = adapt_doc(&doc).await;
-    let rules = rules_from(&adapted.fragment);
+    let rules = rules_of(&adapted);
     assert_eq!(rules.len(), 1);
     assert!(rules.contains_key(&user_id("admin").label));
   }

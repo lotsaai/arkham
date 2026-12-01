@@ -3,7 +3,9 @@
 
 compose="docker compose -f integration/compose.yaml --env-file integration/.env"
 client=arkham-integration-client-1
-client_log=/tmp/arkham-client.log
+client_log=target/integration/client.log
+# Inside the checkout, so it outlives the machine the task ran in.
+compose_log=target/integration/compose.log
 
 # Prepare a clean stack for one protocol client (integration/client/<name>.ts).
 e2e_init() {
@@ -51,16 +53,17 @@ e2e_up() {
 
 # Run the client to completion and print its log.
 e2e_client() {
-  local state code
+  local state code logs=0
   $compose up -d --no-deps client
   for _ in $(seq 1 300); do
     state=$(docker inspect -f '{{.State.Status}}' "$client" 2>/dev/null || echo missing)
     [ "$state" = exited ] || [ "$state" = missing ] && break
     sleep 1
   done
-  docker logs "$client" >"$client_log" 2>&1 || true
+  docker logs "$client" &>"$client_log" || logs=$?
   cat "$client_log"
   [ "$state" = exited ] || { echo "client did not finish (${state})"; return 124; }
+  [ "$logs" = 0 ] || { echo "docker logs ${client} failed (exit ${logs})"; return "$logs"; }
   code=$(docker inspect -f '{{.State.ExitCode}}' "$client")
   [ "$code" = 0 ] || { echo "client exited ${code}"; return "$code"; }
 }
@@ -83,9 +86,11 @@ e2e_teardown() {
   if [ "$code" != 0 ]; then
     {
       echo "=== compose logs (test:${ARKHAM_CLIENT}, exit ${code}) ==="
-      $compose logs --no-color || true
-    } >>/tmp/arkham-integration-compose.log
-    echo "=== test:${ARKHAM_CLIENT} FAILED (exit ${code}); logs in /tmp/arkham-integration-compose.log ==="
+      $compose logs --no-color || echo "compose logs failed (exit $?)" >&2
+    } >>"$compose_log"
+    echo "=== test:${ARKHAM_CLIENT} FAILED (exit ${code}); logs in ${compose_log} ==="
+    echo "=== arkham container log (last 150 lines) ==="
+    $compose logs --no-color --tail 150 arkham || echo "compose logs arkham failed (exit $?)" >&2
   fi
   $compose down --remove-orphans -v --timeout 3
   find target/integration/nats-discovery -mindepth 1 -delete

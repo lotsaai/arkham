@@ -29,9 +29,9 @@ enum DaemonCommand {
   Install,
   /// Start the installed user service.
   Start,
-  /// Stop the user service and its agent sessions.
+  /// Stop the user service and pause its agent sessions.
   Stop,
-  /// Restart the user service, terminating its current agent sessions.
+  /// Restart the user service and resume its agent sessions.
   Restart,
   /// Show the service status; inactive services return systemctl's exit code.
   Status,
@@ -41,15 +41,18 @@ enum DaemonCommand {
   Disable,
   /// Follow service logs in the user journal.
   Logs,
+  /// Pause sandboxes after the systemd service stops.
+  #[command(hide = true)]
+  Freeze,
 }
 
 impl CliCommand for DaemonArgs {
   type Error = eyre::Report;
 
   #[cfg(target_os = "linux")]
-  async fn run(self, _cli: &Cli, arkham_version: &str) -> Result<(), Self::Error> {
+  async fn run(self, _cli: &Cli, _arkham_version: &str) -> Result<(), Self::Error> {
     match self.command {
-      DaemonCommand::Run { background: false } => crate::host::run(arkham_version).await,
+      DaemonCommand::Run { background: false } => crate::host::run().await,
       DaemonCommand::Run { background: true } | DaemonCommand::Start => systemd::UserService::systemctl("start").await,
       DaemonCommand::Unit => systemd::UserService::print_unit(),
       DaemonCommand::Install => systemd::UserService::install().await,
@@ -59,6 +62,7 @@ impl CliCommand for DaemonArgs {
       DaemonCommand::Enable => systemd::UserService::systemctl("enable").await,
       DaemonCommand::Disable => systemd::UserService::systemctl("disable").await,
       DaemonCommand::Logs => systemd::UserService::logs().await,
+      DaemonCommand::Freeze => arkham_sandbox::freeze_unit_sandboxes().map_err(Into::into),
     }
   }
 

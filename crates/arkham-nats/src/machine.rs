@@ -46,12 +46,11 @@
 //! `tls_required` does not close the session. The nonce is ready when the
 //! line piece includes LF.
 //!
-//! Upstream, delimited lines (INFO, -ERR, +OK, PING, PONG) redact the real
-//! value back to the decoy. MSG and HMSG payloads are counted down and never
-//! rewritten: a payload that carries the real value closes the leg.
+//! Upstream, the framer only watches for the opening INFO so its nonce can
+//! sign. Server bytes are never rewritten, and once that INFO line ends the
+//! leg passes every byte through unframed.
 
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 #[cfg(test)]
@@ -66,7 +65,7 @@ use secrecy::ExposeSecret as _;
 use serde_json::{Map, Value};
 use strum::{EnumIter, EnumString, IntoEnumIterator as _, IntoStaticStr};
 
-use arkham_transport::{CredentialPair, Hit, Location, NeedleFound, Raw, Rewritten, Wire, scan_close_hold};
+use arkham_transport::{Hit, Location, Rewritten, Wire};
 
 /// Longest CONNECT line a TLS downstream leg buffers before forwarding the
 /// rest of that line unchanged.
@@ -289,8 +288,8 @@ enum FramePhase {
 enum Piece<'a> {
   /// Command-line bytes. `end` once the LF is included.
   Line { framing: Framing, bytes: Cow<'a, [u8]>, end: bool },
-  /// Payload or trailer bytes of a counted command. `end` once the trailer is complete.
-  Body { bytes: &'a [u8], end: bool },
+  /// Payload or trailer bytes of a counted command.
+  Body(&'a [u8]),
 }
 
 #[derive(Debug)]
@@ -405,7 +404,7 @@ impl Framer {
     } else {
       FramePhase::Body(left)
     };
-    Next::Piece(Piece::Body { bytes, end: false })
+    Next::Piece(Piece::Body(bytes))
   }
 
   fn trailer<'a>(&mut self, want: &'static [u8], input: &mut &'a [u8]) -> Next<'a> {
@@ -417,11 +416,10 @@ impl Framer {
       return Next::Malformed;
     }
     *input = rest;
-    let end = more.is_empty();
-    if !end {
+    if !more.is_empty() {
       self.phase = FramePhase::Trailer(more);
     }
-    Next::Piece(Piece::Body { bytes: got, end })
+    Next::Piece(Piece::Body(got))
   }
 
   fn at_boundary(&self) -> bool {
@@ -436,7 +434,7 @@ impl Framer {
   }
 }
 
-/// The leg must close: a malformed frame, or the real value inside a payload.
+/// The leg must close: a malformed frame.
 #[derive(Debug)]
 struct CloseLeg;
 
@@ -455,10 +453,13 @@ impl Nats {
     Self::shared_downstream(&[(label, &scope.auth)], swap)
   }
 
-  /// Server-to-guest leg for one rule's scope.
-  #[cfg(test)]
-  pub(crate) fn upstream(scope: &NatsScope, label: &str) -> Self {
-    Self::shared_upstream(&[(label, &scope.auth)])
+  /// Server-to-guest leg. It reads the opening INFO nonce and forwards
+  /// every server byte unchanged.
+  pub(crate) fn upstream() -> Self {
+    Self::Up(Box::new(Up {
+      framer: Framer::new(Side::Server),
+      info: InfoWatch::default(),
+    }))
   }
 
   /// Guest-to-server leg for every rule served on one endpoint. `swap`
@@ -480,37 +481,24 @@ impl Nats {
       nonce: NonceSlot::Pending,
     }))
   }
-
-  /// Server-to-guest leg for every rule served on one endpoint. Lines redact
-  /// each rule's real auth fields. Payloads close on them.
-  pub(crate) fn shared_upstream(rules: &[(&str, &NatsAuth)]) -> Self {
-    let mut pairs: Vec<CredentialPair> = rules.iter().flat_map(|(label, auth)| upstream_pairs(auth, label)).collect();
-    pairs.sort_by_key(|pair| Reverse(pair.needle.len()));
-    Self::Up(Box::new(Up {
-      framer: Framer::new(Side::Server),
-      lines: Raw::from_pairs(pairs.clone()),
-      guard: Guard { pairs, held: Vec::new() },
-      info: InfoWatch::default(),
-    }))
-  }
 }
 
 impl Wire for Nats {
-  async fn feed<'a>(&mut self, chunk: &'a [u8]) -> (Rewritten<'a>, Vec<Hit>) {
+  fn feed<'a>(&mut self, chunk: &'a [u8]) -> impl Future<Output = (Rewritten<'a>, Vec<Hit>)> + Send {
     let mut hits = Vec::new();
     let result = match self {
       Self::Down(down) => down.feed(chunk, &mut hits),
-      Self::Up(up) => up.feed(chunk, &mut hits).await,
+      Self::Up(up) => up.feed(chunk),
       Self::Closed => Err(CloseLeg),
     };
-    match result {
+    std::future::ready(match result {
       Ok(out) if out.is_empty() => (Rewritten::Hold, hits),
       Ok(out) => (Rewritten::Emit(Cow::Owned(out)), hits),
       Err(CloseLeg) => {
         *self = Self::Closed;
         (Rewritten::Close, hits)
       }
-    }
+    })
   }
 }
 
@@ -562,37 +550,6 @@ pub(crate) fn arm_opening(up: &mut Nats, down: &mut Nats) {
     Some(nonce) => NonceSlot::Ready(nonce),
     None => NonceSlot::Absent,
   };
-}
-
-/// Real values to hide from the guest: every mapped auth field whose fake
-/// and real differ. An unchanged username is not a needle, so a payload
-/// that names it stays open.
-fn upstream_pairs(auth: &NatsAuth, label: &str) -> Vec<CredentialPair> {
-  redaction_pairs(auth)
-    .into_iter()
-    .map(|(fake, real)| CredentialPair {
-      needle: real.into_bytes(),
-      replacement: fake.into_bytes(),
-      label: label.to_string(),
-    })
-    .collect()
-}
-
-/// Real values a server line may echo, paired with the decoy. Longer real
-/// values come first, so a user JWT is replaced before the public key it
-/// contains.
-fn redaction_pairs(auth: &NatsAuth) -> Vec<(String, String)> {
-  let mut pairs: Vec<(String, String)> = auth
-    .fields()
-    .into_iter()
-    .map(|field| (field.pair.fake.clone(), field.pair.real.expose_secret().to_string()))
-    .collect();
-  if let Some((fake, real)) = auth.concealed() {
-    pairs.push((fake.to_string(), real.to_string()));
-  }
-  pairs.retain(|(fake, real)| !fake.is_empty() && !real.is_empty() && fake != real);
-  pairs.sort_by_key(|pair| Reverse(pair.1.len()));
-  pairs
 }
 
 /// `line` with the real values, when its JSON parses and every auth field
@@ -723,7 +680,7 @@ impl Down {
           bytes,
           ..
         }) => out.extend_from_slice(&bytes),
-        Next::Piece(Piece::Body { bytes, .. }) => out.extend_from_slice(bytes),
+        Next::Piece(Piece::Body(bytes)) => out.extend_from_slice(bytes),
       }
     }
   }
@@ -994,85 +951,38 @@ fn is_info_verb(bytes: &[u8]) -> bool {
 /// Server-to-guest state.
 pub(crate) struct Up {
   framer: Framer,
-  /// Delimited lines, flushed at each LF.
-  lines: Raw,
-  /// Counted heads and payloads.
-  guard: Guard,
-  /// Nonce from the INFO line, filled as its pieces arrive.
+  /// Nonce from the opening INFO line, filled as its pieces arrive. The
+  /// framer runs only until that line ends.
   info: InfoWatch,
 }
 
 impl Up {
   /// Empty input is end of stream: nothing is held at a frame boundary, and
   /// a stream that ends mid-frame closes.
-  async fn feed(&mut self, chunk: &[u8], hits: &mut Vec<Hit>) -> Result<Vec<u8>, CloseLeg> {
+  fn feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, CloseLeg> {
+    if self.info.opening_done {
+      return Ok(chunk.to_vec());
+    }
     if chunk.is_empty() {
       return if self.framer.at_boundary() { Ok(Vec::new()) } else { Err(CloseLeg) };
     }
     let mut input = chunk;
     let mut out = Vec::new();
     loop {
+      if self.info.opening_done {
+        out.extend_from_slice(input);
+        return Ok(out);
+      }
       match self.framer.next_piece(&mut input) {
         Next::Spent => return Ok(out),
         Next::Malformed => return Err(CloseLeg),
-        Next::Piece(Piece::Line { framing, bytes, end }) => {
+        Next::Piece(Piece::Line { bytes, end, .. }) => {
           self.info.note(&bytes, end);
-          match framing {
-            Framing::Counted => self.guard.push(&bytes, &mut out)?,
-            Framing::Line | Framing::Credential => {
-              if !bytes.is_empty() {
-                redact(&mut self.lines, &bytes, &mut out, hits).await?;
-              }
-              if end {
-                redact(&mut self.lines, &[], &mut out, hits).await?;
-              }
-            }
-          }
+          out.extend_from_slice(&bytes);
         }
-        Next::Piece(Piece::Body { bytes, end }) => {
-          self.guard.push(bytes, &mut out)?;
-          if end {
-            self.guard.release(&mut out);
-          }
-        }
+        Next::Piece(Piece::Body(bytes)) => out.extend_from_slice(bytes),
       }
     }
-  }
-}
-
-/// Feed one line piece through the redactor. Empty `bytes` flushes it.
-async fn redact(lines: &mut Raw, bytes: &[u8], out: &mut Vec<u8>, hits: &mut Vec<Hit>) -> Result<(), CloseLeg> {
-  let (rewritten, found) = lines.feed(bytes).await;
-  hits.extend(found);
-  match rewritten {
-    Rewritten::Emit(emitted) => {
-      out.extend_from_slice(&emitted);
-      Ok(())
-    }
-    Rewritten::Hold => Ok(()),
-    Rewritten::Close => Err(CloseLeg),
-  }
-}
-
-/// Needle scan over counted bytes. A payload is the publisher's data, so it
-/// is never rewritten: the real value there closes the leg.
-struct Guard {
-  pairs: Vec<CredentialPair>,
-  /// Suffix that could still grow into a real value.
-  held: Vec<u8>,
-}
-
-impl Guard {
-  fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), CloseLeg> {
-    if data.is_empty() {
-      return Ok(());
-    }
-    scan_close_hold(&mut self.held, data, out, &self.pairs).map_err(|NeedleFound| CloseLeg)
-  }
-
-  /// The frame ended, so its held suffix cannot grow.
-  fn release(&mut self, out: &mut Vec<u8>) {
-    out.append(&mut self.held);
   }
 }
 
@@ -1121,10 +1031,6 @@ mod tests {
 
   fn down(scope: &NatsScope, swap: bool) -> Nats {
     Nats::downstream(scope, "nats", swap)
-  }
-
-  fn up(scope: &NatsScope) -> Nats {
-    Nats::upstream(scope, "nats")
   }
 
   #[derive(Debug, PartialEq, Eq)]
@@ -1255,62 +1161,15 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn message_holding_the_real_password_closes_the_server_leg() {
-    let grants = user_pass();
-    let mut machine = up(&grants);
-    let head = format!("MSG orders 1 {}\r\n", REAL_PASS.len());
-    let (first, rest) = REAL_PASS.split_at(9);
-    assert_eq!(feed(&mut machine, format!("{head}{first}").as_bytes()).await, (emit(&head), 0));
-    assert_eq!(feed(&mut machine, format!("{rest}\r\n").as_bytes()).await, (Out::Close, 0));
-    assert_eq!(feed(&mut machine, b"PING\r\n").await, (Out::Close, 0));
-    let mut machine = up(&grants);
-    let hmsg = format!("HMSG orders 1 12 {}\r\nNATS/1.0\r\n\r\n{REAL_PASS}\r\n", 12 + REAL_PASS.len());
-    assert_eq!(feed(&mut machine, hmsg.as_bytes()).await, (Out::Close, 0));
-  }
-
-  #[tokio::test]
-  async fn real_username_is_redacted_on_lines_and_closes_a_payload() {
-    let grants = nats_scope(
-      "nats://agent:arkham_fake_nats_pass@nats.internal:4222", // betterleaks:allow
-      "tls://real-nats-user:real-nats-pass-is-longer@nats.upstream:4222", // betterleaks:allow
-    );
-    let mut machine = up(&grants);
-    let err = "-ERR 'user real-nats-user'\r\n";
-    assert_eq!(feed(&mut machine, err.as_bytes()).await, (emit("-ERR 'user agent'\r\n"), 1));
-    let mut machine = up(&grants);
-    let body = "real-nats-user";
-    let msg = format!("MSG orders 1 {}\r\n{body}\r\n", body.len());
-    assert_eq!(feed(&mut machine, msg.as_bytes()).await, (Out::Close, 0));
-    let mut machine = up(&user_pass());
-    let same = format!("MSG orders 1 {}\r\nagent\r\n", "agent".len());
-    assert_eq!(feed(&mut machine, same.as_bytes()).await, (emit(&same), 0));
-  }
-
-  #[tokio::test]
-  async fn server_lines_redact_the_real_password_and_messages_pass() {
-    let grants = user_pass();
-    let mut machine = up(&grants);
-    let info = "INFO {\"server_id\":\"N1\",\"tls_required\":true}\r\n";
-    assert_eq!(feed(&mut machine, info.as_bytes()).await, (emit(info), 0));
-    let err = format!("-ERR 'bad pass {REAL_PASS}'\r\n");
-    assert_eq!(
-      feed(&mut machine, err.as_bytes()).await,
-      (emit(&format!("-ERR 'bad pass {FAKE_PASS}'\r\n")), 1)
-    );
-    let msg = format!("MSG orders 1 {}\r\n{FAKE_PASS}\r\n+OK\r\n", FAKE_PASS.len());
-    assert_eq!(feed(&mut machine, msg.as_bytes()).await, (emit(&msg), 0));
-  }
-
-  #[tokio::test]
   async fn eof_flushes_a_held_head_downstream_and_closes_mid_frame_upstream() {
     let grants = user_pass();
     let mut machine = down(&grants, true);
     assert_eq!(feed(&mut machine, b"PU").await, (Out::Hold, 0));
     assert_eq!(feed(&mut machine, &[]).await, (emit("PU"), 0));
-    let mut machine = up(&grants);
+    let mut machine = Nats::upstream();
     assert_eq!(feed(&mut machine, b"+OK\r\n").await, (emit("+OK\r\n"), 0));
     assert_eq!(feed(&mut machine, &[]).await, (Out::Hold, 0));
-    let mut machine = up(&grants);
+    let mut machine = Nats::upstream();
     assert_eq!(feed(&mut machine, b"MSG orders 1 5\r\nhe").await, (emit("MSG orders 1 5\r\nhe"), 0));
     assert_eq!(feed(&mut machine, &[]).await, (Out::Close, 0));
   }
@@ -1321,7 +1180,7 @@ mod tests {
     let mut machine = down(&grants, true);
     let smuggled = format!("PUB orders 2\r\n{}", user_connect("agent", FAKE_PASS));
     assert_eq!(feed(&mut machine, smuggled.as_bytes()).await, (Out::Close, 0));
-    let mut machine = up(&grants);
+    let mut machine = Nats::upstream();
     assert_eq!(feed(&mut machine, b"MSG orders 1 2\r\nokXX").await, (Out::Close, 0));
     let mut machine = down(&grants, true);
     assert_eq!(feed(&mut machine, b"PUB orders\r\n").await, (Out::Close, 0));
@@ -1467,7 +1326,7 @@ mod tests {
     for nkey in ["1", "{}"] {
       let line = format!("CONNECT {{\"jwt\":\"{fake_jwt}\",\"nkey\":{nkey},\"sig\":\"{sig}\"}}\r\n");
       let mut down = down(&grants, true);
-      let mut up = up(&grants);
+      let mut up = Nats::upstream();
       arm_info(&mut up, &mut down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
       let (out, hits) = feed(&mut down, line.as_bytes()).await;
       assert_eq!(hits, 0, "{nkey}");
@@ -1475,7 +1334,7 @@ mod tests {
     }
     let line = format!("CONNECT {{\"jwt\":\"{fake_jwt}\",\"sig\":\"{sig}\"}}\r\n");
     let mut down = down(&grants, true);
-    let mut up = up(&grants);
+    let mut up = Nats::upstream();
     arm_info(&mut up, &mut down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
     let (out, hits) = feed(&mut down, line.as_bytes()).await;
     assert_eq!(hits, 1);
@@ -1492,7 +1351,7 @@ mod tests {
     let sig = sig_of(&fake.seed, b"N0NCE");
     let line = format!("CONNECT {{\"jwt\":\"{fake_jwt}\",\"nkey\":null,\"sig\":\"{sig}\"}}\r\n");
     let mut down = down(&grants, true);
-    let mut up = up(&grants);
+    let mut up = Nats::upstream();
     arm_info(&mut up, &mut down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
     let (out, hits) = feed(&mut down, line.as_bytes()).await;
     assert_eq!(hits, 1);
@@ -1509,7 +1368,7 @@ mod tests {
     let grants = nkey_grants(&fake, &real);
     let nonce = b"N0NCE";
     let mut down = down(&grants, true);
-    let mut up = up(&grants);
+    let mut up = Nats::upstream();
     arm_info(&mut up, &mut down, "INFO {\"nonce\":\"N0NCE\",\"server_id\":\"N1\"}\r\n").await;
     arm_info(&mut up, &mut down, "INFO {\"nonce\":\"OTHER\"}\r\n").await;
     let line = nkey_line(fake.seed.public.as_str(), &sig_of(&fake.seed, nonce));
@@ -1538,7 +1397,7 @@ mod tests {
     let grants = nkey_grants(&fake, &real);
     let nonce = b"N0NCE";
     let mut guest_down = down(&grants, true);
-    let mut guest_up = up(&grants);
+    let mut guest_up = Nats::upstream();
     arm_info(&mut guest_up, &mut guest_down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
     let raw = fake.seed.pair.sign(nonce).expect("fake seed signs");
     let sig = base64::engine::general_purpose::STANDARD.encode(&raw);
@@ -1577,7 +1436,7 @@ mod tests {
     ];
     for line in cases {
       let mut down = down(&grants, true);
-      let mut up = up(&grants);
+      let mut up = Nats::upstream();
       arm_info(&mut up, &mut down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
       let (out, hits) = feed(&mut down, line.as_bytes()).await;
       assert_eq!(hits, 0, "{line}");
@@ -1589,7 +1448,7 @@ mod tests {
     assert_eq!(hits, 0);
     assert_original(&text_of(out), &line, real.seed.public.as_str(), &real_sig);
     let mut absent_down = down(&grants, true);
-    let mut absent_up = up(&grants);
+    let mut absent_up = Nats::upstream();
     arm_info(&mut absent_up, &mut absent_down, "INFO {\"server_id\":\"N1\"}\r\n").await;
     let (out, hits) = feed(&mut absent_down, line.as_bytes()).await;
     assert_eq!(hits, 0);
@@ -1607,7 +1466,7 @@ mod tests {
     let grants = jwt_grants(&fake, &real, &fake_jwt, &real_jwt);
     let nonce = b"N0NCE";
     let mut guest_down = down(&grants, true);
-    let mut guest_up = up(&grants);
+    let mut guest_up = Nats::upstream();
     arm_info(&mut guest_up, &mut guest_down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
     let line = jwt_line(&fake_jwt, &sig_of(&fake.seed, nonce));
     let (out, hits) = feed(&mut guest_down, line.as_bytes()).await;
@@ -1626,7 +1485,7 @@ mod tests {
       sig_of(&fake.seed, nonce)
     );
     let mut matching_down = down(&grants, true);
-    let mut matching_up = up(&grants);
+    let mut matching_up = Nats::upstream();
     arm_info(&mut matching_up, &mut matching_down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
     let (out, hits) = feed(&mut matching_down, matching.as_bytes()).await;
     let out = text_of(out);
@@ -1647,7 +1506,7 @@ mod tests {
       sig_of(&fake.seed, nonce)
     );
     let mut foreign_down = down(&grants, true);
-    let mut foreign_up = up(&grants);
+    let mut foreign_up = Nats::upstream();
     arm_info(&mut foreign_up, &mut foreign_down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
     let (out, hits) = feed(&mut foreign_down, foreign.as_bytes()).await;
     assert_eq!(hits, 0);
@@ -1667,7 +1526,7 @@ mod tests {
       sig_of(&fake.seed, nonce)
     );
     let mut down = down(&grants, true);
-    let mut up = up(&grants);
+    let mut up = Nats::upstream();
     arm_info(&mut up, &mut down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
     let (out, hits) = feed(&mut down, line.as_bytes()).await;
     assert_eq!(hits, 0);
@@ -1681,68 +1540,12 @@ mod tests {
     let grants = nkey_grants(&fake, &real);
     let line = nkey_line(fake.seed.public.as_str(), &sig_of(&fake.seed, b"N0NCE"));
     let mut down = down(&grants, false);
-    let mut up = up(&grants);
+    let mut up = Nats::upstream();
     arm_info(&mut up, &mut down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
     let (out, hits) = feed(&mut down, line.as_bytes()).await;
     assert_eq!(hits, 0);
     assert_eq!(text_of(out), line);
     assert!(!line.contains(real.seed.public.as_str()));
-  }
-
-  #[tokio::test]
-  async fn server_lines_redact_the_real_public_key_jwt_and_seed() {
-    let fake = minted();
-    let real = minted();
-    let nkey = nkey_grants(&fake, &real);
-    let mut machine = up(&nkey);
-    let err = format!("-ERR '{}'\r\n", real.seed.public.as_str());
-    let (out, hits) = feed(&mut machine, err.as_bytes()).await;
-    assert_eq!(hits, 1);
-    assert_eq!(text_of(out), format!("-ERR '{}'\r\n", fake.seed.public.as_str()));
-    let fake_jwt = user_jwt(fake.seed.public.as_str());
-    let real_jwt = user_jwt(real.seed.public.as_str());
-    let jwt = jwt_grants(&fake, &real, &fake_jwt, &real_jwt);
-    let mut machine = up(&jwt);
-    let err = format!("-ERR '{real_jwt}'\r\n");
-    let (out, hits) = feed(&mut machine, err.as_bytes()).await;
-    assert_eq!(hits, 1);
-    assert_eq!(text_of(out), format!("-ERR '{fake_jwt}'\r\n"));
-    let mut machine = up(&nkey);
-    let err = format!("-ERR '{}'\r\n", real.raw);
-    let (out, hits) = feed(&mut machine, err.as_bytes()).await;
-    assert_eq!(hits, 1);
-    assert_eq!(text_of(out), format!("-ERR '{}'\r\n", fake.raw));
-    let mut machine = up(&jwt);
-    let err = format!("-ERR '{}'\r\n", real.raw);
-    let (out, hits) = feed(&mut machine, err.as_bytes()).await;
-    assert_eq!(hits, 1);
-    assert_eq!(text_of(out), format!("-ERR '{}'\r\n", fake.raw));
-  }
-
-  #[tokio::test]
-  async fn payload_with_the_real_jwt_or_seed_closes() {
-    let fake = minted();
-    let real = minted();
-    let fake_jwt = user_jwt(fake.seed.public.as_str());
-    let real_jwt = user_jwt(real.seed.public.as_str());
-    let jwt = jwt_grants(&fake, &real, &fake_jwt, &real_jwt);
-    let nkey = nkey_grants(&fake, &real);
-    let mut machine = up(&jwt);
-    let msg = format!("MSG orders 1 {}\r\n{real_jwt}\r\n", real_jwt.len());
-    assert_eq!(feed(&mut machine, msg.as_bytes()).await.0, Out::Close);
-    let mut machine = up(&jwt);
-    let msg = format!(
-      "MSG orders 1 {}\r\n{}\r\n",
-      real.seed.public.as_str().len(),
-      real.seed.public.as_str()
-    );
-    assert_eq!(feed(&mut machine, msg.as_bytes()).await.0, Out::Close);
-    let mut machine = up(&jwt);
-    let msg = format!("MSG orders 1 {}\r\n{}\r\n", real.raw.len(), real.raw);
-    assert_eq!(feed(&mut machine, msg.as_bytes()).await.0, Out::Close);
-    let mut machine = up(&nkey);
-    let msg = format!("MSG orders 1 {}\r\n{}\r\n", real.raw.len(), real.raw);
-    assert_eq!(feed(&mut machine, msg.as_bytes()).await.0, Out::Close);
   }
 
   #[tokio::test]
@@ -1760,7 +1563,7 @@ mod tests {
     assert!(line.len() > MAX_COMMAND);
     let follow = nkey_line(fake.seed.public.as_str(), &sig);
     let mut down = down(&grants, true);
-    let mut up = up(&grants);
+    let mut up = Nats::upstream();
     arm_info(&mut up, &mut down, "INFO {\"nonce\":\"N0NCE\"}\r\n").await;
     let (out, hits) = feed(&mut down, format!("{line}{follow}").as_bytes()).await;
     let out = text_of(out);

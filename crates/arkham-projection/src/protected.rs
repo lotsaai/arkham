@@ -13,10 +13,10 @@ use arkham_paths::Mount;
 /// # Errors
 ///
 /// Returns an error if protected files or mount information cannot be read.
-pub fn protected_config_paths(workspace: &Path, binds: &[Bind], ca_source: &Path) -> Result<Vec<PathBuf>, Error> {
+pub fn protected_config_paths(workspace: &Path, config_root: &Path, binds: &[Bind], ca_source: &Path) -> Result<Vec<PathBuf>, Error> {
   let mut candidates = vec![
-    workspace.join(".config/arkham"),
-    workspace.join(".config/arkham.toml"),
+    config_root.join(".config/arkham"),
+    config_root.join(".config/arkham.toml"),
     ca_source.to_path_buf(),
     ca_source.with_extension("key"),
   ];
@@ -394,7 +394,7 @@ mod tests {
       dest: dest.clone(),
       read_only: false,
     }];
-    let protected = protected_config_paths(&workspace, &binds, &workspace.join("missing-ca")).unwrap();
+    let protected = protected_config_paths(&workspace, &workspace, &binds, &workspace.join("missing-ca")).unwrap();
     assert!(protected.contains(&workspace.join("real-config")));
     assert!(protected.contains(&config));
     assert!(protected.contains(&dest.join("alias")));
@@ -420,7 +420,9 @@ mod tests {
       dest: dest.clone(),
       read_only: true,
     }];
-    let protected = protected_config_paths(&workspace, &binds, &bundle).unwrap();
+    let protected = protected_config_paths(&workspace, &workspace, &binds, &bundle).unwrap();
+    let requests = base.path().join("requests");
+    std::fs::create_dir(&requests).unwrap();
     let plan = LaunchPlan {
       profile: WriteProfile::ReadOnly,
       workspace: workspace.clone(),
@@ -428,6 +430,7 @@ mod tests {
       protected,
       ca_host: cert,
       ca_dest: PathBuf::from(CA_DEST),
+      requests,
       env: Vec::new(),
       workdir: workspace,
       shell: "sh".into(),

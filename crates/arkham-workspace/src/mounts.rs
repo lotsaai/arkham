@@ -5,11 +5,14 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use arkham_config::GuestTlsMode;
-use arkham_config::{HostTlsCfg, RuleCfg};
-use arkham_pki::{CertAuthority, load_or_generate_client_pair};
+use arkham_config::{HostTlsCfg, RuleCfg, SandboxDecoys};
+use arkham_pki::{CertAuthority, client_pair_pem};
 
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -147,23 +150,40 @@ impl Layout {
   }
 
   /// The agent-side mounts carrying each mtls rule's guest identity: one pair
-  /// minted per rule (`<guests-dir>/<label>.pem` plus `.key`,
-  /// load-or-generate), mounted read-only at the container paths the rule's
-  /// entries declare, or `{home}/.config/arkham/guest/<label>.pem` and `.key`
-  /// when an entry states none. Compose is a placement consumer only:
-  /// arkham-proxy reads the mode, the agent holds the identity files.
+  /// per rule, kept in the sandbox's decoy table `decoys` and written into
+  /// `guests_dir` (`<label>.pem` plus `.key`) on each preparation, mounted
+  /// read-only at the container paths the rule's entries declare, or
+  /// `{home}/.config/arkham/guest/<label>.pem` and `.key` when an entry
+  /// states none. Compose is a placement consumer only: arkham-proxy reads
+  /// the mode, the agent holds the identity files.
   ///
   /// # Errors
   ///
   /// Returns an error when a pair cannot be minted or written.
-  pub fn guest_identity_mounts(&self, rules: &BTreeMap<String, RuleCfg>, ca: &CertAuthority, guests_dir: &Path) -> Result<Vec<Mount>> {
+  pub fn guest_identity_mounts(
+    &self,
+    rules: &BTreeMap<String, RuleCfg>,
+    ca: &CertAuthority,
+    guests_dir: &Path,
+    decoys: &mut SandboxDecoys,
+  ) -> Result<Vec<Mount>> {
     let mut mounts = Vec::new();
     for (label, rule) in rules {
       let mtls: Vec<&HostTlsCfg> = rule.tls.values().filter(|tls| tls.guest_tls_mode == GuestTlsMode::Mtls).collect();
       if mtls.is_empty() {
         continue;
       }
-      let (cert, key) = load_or_generate_client_pair(ca, guests_dir, label)?;
+      let (cert_pem, key_pem) = decoys.table(&rule.origin)?.pair(label, || client_pair_pem(ca, label))?;
+      fs::create_dir_all(guests_dir)?;
+      let (cert, key) = (guests_dir.join(format!("{label}.pem")), guests_dir.join(format!("{label}.key")));
+      fs::write(&cert, cert_pem)?;
+      fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&key)?
+        .write_all(key_pem.as_bytes())?;
       for tls in mtls {
         let cert_container = tls
           .guest_cert

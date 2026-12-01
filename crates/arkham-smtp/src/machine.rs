@@ -10,10 +10,8 @@
 //! `503` leaves the next command in command mode. The body then passes bytes
 //! until the terminating dot, holding back only the suffix that might still
 //! grow into `\r\n.\r\n`. `BDAT n` passes the next `n` octets and nothing
-//! more. Every other command is forwarded as it arrives. Upstream redacts
-//! through [`Raw`], including a real password longer than its decoy. A `334`
-//! challenge is not rewritten. Replies stay on [`Raw`]: smtp-proto parses
-//! them only through a receiver that buffers.
+//! more. Every other command is forwarded as it arrives. Upstream replies
+//! pass unchanged; the leg only reads each status code to open `DATA`.
 //!
 //! `AUTH CRAM-MD5` and `AUTH DIGEST-MD5` are challenge-response mechanisms
 //! and are relayed unchanged.
@@ -26,7 +24,7 @@ use base64::Engine as _;
 use secrecy::ExposeSecret as _;
 use smtp_proto::{AUTH_LOGIN, AUTH_OAUTHBEARER, AUTH_PLAIN, AUTH_XOAUTH2, Request};
 
-use arkham_transport::{CredentialPair, Hit, Location, Raw, Rewritten, Wire};
+use arkham_transport::{Hit, Location, Rewritten, Wire};
 
 use crate::config::SmtpScope;
 
@@ -47,10 +45,8 @@ const SASL_SEP: u8 = 0x01;
 
 /// One SMTP direction leg.
 pub(crate) struct SmtpWire {
-  /// Parse state. `None` on the response leg.
+  /// Parse state. `None` on the response leg, which passes replies unchanged.
   down: Option<Down>,
-  /// Reply redaction. `None` on the request leg.
-  raw: Option<Raw>,
   /// Command and `DATA` reply accounting, shared by the two legs.
   gate: Arc<DataGate>,
   /// Upstream reply-line cursor. The request leg leaves it at rest.
@@ -189,8 +185,7 @@ struct Creds {
 
 impl SmtpWire {
   /// Both legs of one rule. They share one [`DataGate`]: the downstream leg
-  /// counts commands, and the upstream leg reads the reply that answers
-  /// `DATA` and redacts the real password through [`Raw`] at any length.
+  /// counts commands, and the upstream leg reads the reply that answers `DATA`.
   pub(crate) fn pair(scope: &SmtpScope, label: &str) -> (Self, Self) {
     let fake_pass = scope.downstream.password.expose_secret().as_bytes();
     let real_pass = scope.upstream.password.expose_secret().as_bytes();
@@ -211,18 +206,11 @@ impl SmtpWire {
         closed: false,
         gate: Arc::clone(&gate),
       }),
-      raw: None,
       gate: Arc::clone(&gate),
       scan: ReplyScan::default(),
     };
-    let redact = CredentialPair {
-      needle: real_pass.to_vec(),
-      replacement: fake_pass.to_vec(),
-      label: label.to_string(),
-    };
     let up = Self {
       down: None,
-      raw: Some(Raw::from_pairs(vec![redact])),
       gate,
       scan: ReplyScan::default(),
     };
@@ -278,8 +266,8 @@ impl SmtpWire {
 }
 
 impl Wire for SmtpWire {
-  async fn feed<'a>(&mut self, chunk: &'a [u8]) -> (Rewritten<'a>, Vec<Hit>) {
-    if self.down.is_some() {
+  fn feed<'a>(&mut self, chunk: &'a [u8]) -> impl Future<Output = (Rewritten<'a>, Vec<Hit>)> + Send {
+    let result = if self.down.is_some() {
       let (out, hits) = self.feed_down(chunk);
       let closed = self.down.as_ref().is_some_and(|down| down.closed);
       let rewritten = if closed {
@@ -289,15 +277,14 @@ impl Wire for SmtpWire {
       } else {
         Rewritten::Emit(Cow::Owned(out))
       };
-      return (rewritten, hits);
-    }
-    if self.raw.is_some() && !chunk.is_empty() {
-      observe_chunk(&mut self.scan, &self.gate, chunk);
-    }
-    if let Some(raw) = self.raw.as_mut() {
-      return raw.feed(chunk).await;
-    }
-    (Rewritten::Emit(Cow::Borrowed(chunk)), Vec::new())
+      (rewritten, hits)
+    } else {
+      if !chunk.is_empty() {
+        observe_chunk(&mut self.scan, &self.gate, chunk);
+      }
+      (Rewritten::Emit(Cow::Borrowed(chunk)), Vec::new())
+    };
+    std::future::ready(result)
   }
 
   fn take_reply(&mut self) -> Option<Vec<u8>> {
@@ -321,8 +308,8 @@ fn arm_data(down: &mut Down) {
   down.phase = Phase::Data { at_start: true };
 }
 
-/// Walk one upstream chunk. The status code is the first bytes of a
-/// line; the password, if any, is later and is not what this records.
+/// Walk one upstream chunk for reply status codes, the first bytes of each
+/// line.
 fn observe_chunk(scan: &mut ReplyScan, gate: &DataGate, chunk: &[u8]) {
   for byte in chunk {
     observe_byte(scan, gate, *byte);
@@ -909,8 +896,7 @@ mod tests {
     }
   }
 
-  /// Downstream tests use [`emit`]. Upstream [`Raw`] may hold a suffix; this
-  /// flushes it so a complete reply is asserted whole.
+  /// Feed, then the empty EOF feed, so a complete reply is asserted whole.
   async fn emit_flushed(machine: &mut SmtpWire, chunk: &[u8]) -> (Vec<u8>, usize) {
     let (mut out, hits) = emit(machine, chunk).await;
     let (rest, more) = emit(machine, &[]).await;
@@ -1036,28 +1022,6 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn response_redacts_the_real_password() {
-    let mut machine = up();
-    let line = format!("535 5.7.8 authentication failed for {REAL_PASS}\r\n");
-    let (out, hits) = emit_flushed(&mut machine, line.as_bytes()).await;
-    assert_eq!(hits, 1);
-    assert_eq!(out, format!("535 5.7.8 authentication failed for {FAKE_PASS}\r\n").into_bytes());
-    assert!(!out.windows(REAL_PASS.len()).any(|window| window == REAL_PASS.as_bytes()));
-  }
-
-  #[tokio::test]
-  async fn response_redacts_the_password_and_leaves_the_username() {
-    let mut machine = legs("guest@demo.test", "a", FAKE_PASS, REAL_PASS).1;
-    let line = format!("535 5.7.8 a rejected {REAL_PASS}\r\n");
-    let (out, hits) = emit_flushed(&mut machine, line.as_bytes()).await;
-    assert_eq!(hits, 1);
-    let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("535 5.7.8 a rejected"), "{text}");
-    assert!(text.contains(FAKE_PASS), "{text}");
-    assert!(!text.contains(REAL_PASS), "{text}");
-  }
-
-  #[tokio::test]
   async fn ehlo_reply_keeps_chunking() {
     let mut machine = up();
     let reply = b"250-mail.demo.test\r\n250-PIPELINING\r\n250 CHUNKING\r\n";
@@ -1148,23 +1112,6 @@ mod tests {
     let _ = emit(&mut up_leg, b"354-go\r\n354 go ahead\r\n").await;
     let (head, _) = emit(&mut down_leg, b"hello\r\n.").await;
     assert_eq!(head, b"hello");
-  }
-
-  #[tokio::test]
-  async fn response_redacts_a_longer_real_password() {
-    const LONG_REAL: &str = "real-smtp-pass-extended"; // betterleaks:allow
-    let mut machine = legs(FAKE_USER, REAL_USER, FAKE_PASS, LONG_REAL).1;
-    let line = format!("535 5.7.8 authentication failed for {LONG_REAL}\r\n");
-    let split = line.find(LONG_REAL).unwrap().saturating_add(4);
-    let (head, head_hits) = emit(&mut machine, line.as_bytes().get(..split).unwrap_or(&[])).await;
-    let (tail, tail_hits) = emit_flushed(&mut machine, line.as_bytes().get(split..).unwrap_or(&[])).await;
-    let mut out = head;
-    out.extend_from_slice(&tail);
-    let text = String::from_utf8(out).unwrap();
-    assert!(head_hits.saturating_add(tail_hits) >= 1, "{text}");
-    assert!(text.contains(FAKE_PASS), "{text}");
-    assert!(!text.contains(LONG_REAL), "{text}");
-    assert!(text.starts_with("535 "), "{text}");
   }
 
   #[tokio::test]

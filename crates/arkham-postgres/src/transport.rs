@@ -97,7 +97,9 @@ impl TlsHalves for PostgresLegs<'_> {
       provider: Arc::clone(&self.provider),
     };
     Ok(
-      ClientConfig::builder()
+      ClientConfig::builder_with_provider(Arc::clone(&self.provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|source| TransportError::TlsVersions { source })?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier)),
     )
@@ -133,7 +135,7 @@ impl PostgresRoute {
 
     // The real string states the far end: the dial follows its host and
     // port, not the destination the guest aimed at.
-    let mut upstream = dial_marked(&scope.upstream.host, scope.upstream.port, conn.fwmark).await?;
+    let mut upstream = dial_marked(&scope.upstream.host, scope.upstream.port, conn.fwmark, conn.resolve).await?;
     // `disable` never asks. `allow` mimics libpq statelessly: the guest's
     // own escalation decides the upstream leg. A cleartext guest gets
     // cleartext upstream — a hostssl-only refusal is relayed honestly, and
@@ -251,6 +253,7 @@ impl ServerCertVerifier for EgressCertVerifier {
 
 #[cfg(test)]
 mod tests {
+  use std::collections::BTreeMap;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Duration;
@@ -330,6 +333,7 @@ mod tests {
           budget: Duration::from_secs(1),
           mint: &mint,
           fwmark: None,
+          resolve: &BTreeMap::new(),
           tls: &tls,
         },
       )

@@ -212,8 +212,10 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ssh_host_ed25519");
     let first = load_or_generate_host_key(&path).unwrap();
+    let written = fs::read_to_string(&path).unwrap();
     let second = load_or_generate_host_key(&path).unwrap();
-    assert_eq!(first.public(), second.public(), "the second call reloads");
+    assert_eq!(second.to_openssh().unwrap(), written, "the second call reloads the same bytes");
+    assert_eq!(first.public(), second.public());
     let mode = fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o077, 0, "key mode was {mode:o}");
   }

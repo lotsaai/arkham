@@ -29,5 +29,5 @@ code=$(docker inspect -f '{{.State.ExitCode}}' "$client" 2>/dev/null || echo 1)
 if [ "$state" != exited ]; then
   code=124
 fi
-docker logs "$client" || true
+docker logs "$client"
 exit "$code"

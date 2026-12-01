@@ -4,11 +4,16 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use arkham_config::{Registry, SandboxDecoys};
+use arkham_pki::CertAuthority;
+use arkham_tool_config::RewriteAdapted;
+use arkham_workspace::build_expander;
+use secrecy::ExposeSecret as _;
+use std::collections::HashMap;
 use tempfile::tempdir;
 
 use crate::ambient::{DeriveInputs, derive_sources};
 use crate::rewrites::RewriteOutputs;
-use arkham_workspace::build_expander;
 
 /// Test-only env write and removal, so the unsafe call lives in one place.
 pub(crate) fn set_env(key: &str, value: impl AsRef<std::ffi::OsStr>) {
@@ -97,13 +102,10 @@ pub(crate) struct DerivedHome {
 }
 
 pub(crate) async fn derive_home(host: &Path) -> DerivedHome {
-  use arkham_config::Registry;
-  use std::collections::HashMap;
-
   let work = tempdir().unwrap();
   let xdg = tempdir().unwrap();
   let env = AmbientEnv::isolate(host, xdg.path());
-  let outputs = derive_sources(&DeriveInputs {
+  let outputs = derive_sources(DeriveInputs {
     files_dir: &work.path().join("files"),
     root: work.path(),
     registry: &Registry::load(None).unwrap(),
@@ -111,8 +113,10 @@ pub(crate) async fn derive_home(host: &Path) -> DerivedHome {
     expander: &build_expander(HashMap::new()),
     home: "/home/eng",
     host_home: Some(host),
-    guests_dir: &work.path().join("guests"),
     rewrites: &[],
+    env: &HashMap::new(),
+    ca: &CertAuthority::generate().unwrap(),
+    table: &mut SandboxDecoys::new(work.path().to_path_buf()),
   })
   .await
   .unwrap();
@@ -131,4 +135,16 @@ pub(crate) fn mounted_text(outputs: &RewriteOutputs, suffix: &str) -> String {
     .find(|mount| mount.container.to_string_lossy().ends_with(suffix))
     .unwrap_or_else(|| panic!("{suffix} missing"));
   fs::read_to_string(&mount.host).unwrap()
+}
+
+/// Whether a derived rule in `grants` names `needle` in an allow entry or
+/// holds it in its value or real string.
+pub(crate) fn grants_hold(grants: &[RewriteAdapted], needle: &str) -> bool {
+  grants.iter().flat_map(|grant| &grant.rules).any(|(_, rule)| {
+    rule.allow.iter().any(|entry| entry.contains(needle))
+      || [&rule.value, &rule.real]
+        .into_iter()
+        .flatten()
+        .any(|secret| secret.expose_secret().contains(needle))
+  })
 }

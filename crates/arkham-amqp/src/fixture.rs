@@ -1,8 +1,9 @@
 //! Test fixture: one connection-string rule configured the way serve loads it.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
-use arkham_config::{AppConfig, IfMissing, ProxyCfg, RuleCfg, WorkspaceCfg};
+use arkham_config::{AppConfig, IfMissing, Origin, ProxyCfg, RuleCfg, WorkspaceCfg};
 use secrecy::SecretString;
 
 /// One connection-string rule labelled `t` with env `DATABASE_URL`: the
@@ -24,6 +25,10 @@ pub(crate) fn cfg_with_db(fake: &str, real: &str) -> AppConfig {
       tls: BTreeMap::new(),
       ssh: BTreeMap::new(),
       if_missing: IfMissing::default(),
+      origin: Origin::Declared {
+        file: PathBuf::from("/fixture/arkham.toml"),
+        loaded_by: vec![PathBuf::from("/fixture")],
+      },
     },
   );
   AppConfig {
@@ -32,8 +37,10 @@ pub(crate) fn cfg_with_db(fake: &str, real: &str) -> AppConfig {
       handoff_socket: None,
       handoff_uid: None,
       ca_file: None,
+      state_dir: None,
       root_certs: Vec::new(),
       handshake_timeout_secs: 10,
+      resolve: BTreeMap::new(),
       ssh_host_key: None,
       ssh_known_hosts: None,
     },

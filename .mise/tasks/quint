@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+
+#MISE description="Run quint with the given arguments in the arkham-dev machine"
+#MISE dir="{{config_root}}"
+
+set -euo pipefail
+source "$MISE_CONFIG_ROOT/.mise/sandbox.sh"
+
+quint "$@"

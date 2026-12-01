@@ -9,3 +9,8 @@ rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 [target.aarch64-unknown-linux-gnu]
 linker = "clang-23"
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+# quint-connect reads its verbosity when it is compiled. At 1, a failing model
+# replay prints the steps of the trace it failed on and the state diff.
+[env]
+QUINT_VERBOSE = "1"

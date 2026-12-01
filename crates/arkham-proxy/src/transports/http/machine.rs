@@ -1,17 +1,27 @@
 //! HTTP/1-family wire format: framing plus credential rewrite.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use base64::Engine as _;
 
 use arkham_config::{Grant, Scheme};
+use arkham_fnox::Leases;
 use arkham_plugin::{Head as PluginHead, Header as PluginHeader, RewriteHook, Verdict};
 
 use arkham_transport::MintStore;
 use arkham_transport::{
-  CredentialPair, Direction, Hit, Location, MAX_MINT_BODY, MintPlan, PeerFact, Rewritten, Wire, eligible_pairs, max_tail_size,
-  mint_and_redact, mint_plan_for, minted_pairs, needle_safe_emit_len, replace_bytes, replace_in, response_has_no_body, scan_with_tail,
+  CloseNeedles, CloseWindow, CredentialPair, Direction, Hit, Location, MAX_MINT_BODY, MintPlan, PeerFact, Rewritten, Window, Wire,
+  eligible_pairs, granted_labels, max_tail_size, mint_plan_for, minted_pairs, redaction_pairs, replace_in, response_has_no_body,
+  scan_with_tail,
 };
+use tracing::warn;
+
+use super::lease::{Decision, LeaseTarget, MAX_LEASE_BODY, refresh_keepable};
+use super::mint::mint_and_redact;
+use super::reload::Reload;
+use crate::projects::Known;
+use crate::snapshot::Live;
 
 /// Max buffered header block before degrading to opaque scan-only.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -35,9 +45,12 @@ enum State {
   Opaque,
   /// Close-delimited response body: streams like Raw, flushes at EOF.
   CloseDelimited,
-  /// Flow-granted token response: buffering the body whole to mint decoys;
-  /// the head is held so `Content-Length` can be rewritten to the decoyed
-  /// body's true length.
+  /// Request a declared lease may answer: buffering it whole, nothing sent
+  /// toward the server until the lease answers or declines it.
+  LeaseBody,
+  /// Token response of a flow grant's endpoint: buffering the body whole to
+  /// mint decoys; the head is held so `Content-Length` can be rewritten to
+  /// the decoyed body's length.
   MintBody,
 }
 
@@ -77,18 +90,20 @@ enum Step<'r> {
 /// Per-connection, per-direction substitution machine.
 ///
 /// Request direction substitutes eligible fakes→values; response direction
-/// substitutes values→fakes for the same eligible set (redaction). Anything
+/// redacts every grant's real value back to its fake. Anything
 /// unframable is forwarded unchanged with hits logged — never blocked.
 /// Call [`Http::substitute`] with an empty chunk at stream EOF to
 /// flush held bytes.
 pub struct Http {
   pairs: Vec<CredentialPair>,
+  close_needles: CloseNeedles,
+  output_guard: CloseWindow,
   dir: Direction,
   state: State,
   head_buf: Vec<u8>,
-  /// Cross-arrival needle hold-back window, shared by the mutually
-  /// exclusive Fixed / Chunked / `CloseDelimited` / Raw body states.
-  raw_held: Vec<u8>,
+  /// Cross-arrival substitution window, shared by the mutually exclusive
+  /// Fixed / Chunked / `CloseDelimited` body states.
+  window: Window,
   /// Partial chunk-size line (chunked framing).
   line_buf: Vec<u8>,
   /// Accumulated trailer block (chunked framing).
@@ -112,21 +127,45 @@ pub struct Http {
   must_close: bool,
   /// Stage-1 plugin hook; `None` keeps today's value-swap-only behavior.
   hook: Option<Box<dyn RewriteHook>>,
-  /// Static grant pairs from construction; `pairs` rebuilds from these
-  /// whenever minted pairs refresh.
+  /// Grant pairs; `pairs` rebuilds from these, `known` and the minted pairs
+  /// whenever minted pairs refresh, the project is reloaded or another
+  /// project changes.
   static_pairs: Vec<CredentialPair>,
+  /// Labels of the grants matching this endpoint: requests swap back only
+  /// the minted decoys of those grants.
+  granted: Vec<String>,
+  /// Other projects' real values this response leg also redacts.
+  known: Option<Known>,
+  /// The project's live snapshot, when the machine follows its reloads.
+  reload: Option<Reload>,
   /// Runtime mint store; `None` keeps value-swap-only behavior.
   mint: Option<MintStore>,
-  /// Response side: the flow-granted grant's expectations, when this
-  /// endpoint is a token issuer and this machine mints.
+  /// Request side: the project's leases and the endpoint this connection
+  /// reaches, when the project declares leases.
+  lease_target: Option<LeaseTarget>,
+  /// Original head of the request held in `State::LeaseBody`.
+  lease_head: Vec<u8>,
+  /// Raw body bytes of that request, framing included.
+  lease_body: Vec<u8>,
+  /// Body bytes still expected (fixed framing); `None` for chunked.
+  lease_remaining: Option<usize>,
+  /// Request path of that request.
+  lease_path: String,
+  /// Guest-bound reply queued for the relay.
+  reply: Option<Vec<u8>>,
+  /// What a flow grant's token response mints, when this endpoint is the
+  /// grant's token issuer. The request side checks it once, before the first
+  /// request goes out.
   mint_plan: Option<MintPlan>,
-  /// Held head awaiting a minted body (`State::MintBody`).
+  /// Head held while the token-response body arrives (`State::MintBody`).
   mint_head: Vec<u8>,
-  /// Accumulated token-response body (`State::MintBody`).
+  /// Token-response body so far, framing included (`State::MintBody`).
   mint_body: Vec<u8>,
-  /// Bytes still expected into `mint_body` (fixed framing); `None` for
-  /// chunked accumulation.
+  /// Body bytes still expected (fixed framing); `None` for chunked.
   mint_remaining: Option<usize>,
+  /// The project's fnox handle: the response side keeps a refresh token the
+  /// agent's flow issued; the request side checks it can.
+  store: Option<Arc<Leases>>,
 }
 
 impl Http {
@@ -142,18 +181,19 @@ impl Http {
     hook: Option<Box<dyn RewriteHook>>,
     mint: Option<MintStore>,
   ) -> Self {
-    let static_pairs = eligible_pairs(grants, scheme, host, port, dir);
+    let static_pairs = match dir {
+      Direction::Downstream => eligible_pairs(grants, scheme, host, port),
+      Direction::Upstream => redaction_pairs(grants),
+    };
     let tail_size = max_tail_size(&static_pairs);
-    // Response machines mint when a flow-granted grant matches this endpoint.
-    let mint_plan = (dir == Direction::Upstream)
-      .then(|| mint_plan_for(grants, scheme, host, port))
-      .flatten();
     let mut wire = Self {
       pairs: static_pairs.clone(),
+      close_needles: CloseNeedles::default(),
+      output_guard: CloseWindow::default(),
       dir,
       state: State::Head,
       head_buf: Vec::new(),
-      raw_held: Vec::new(),
+      window: Window::default(),
       line_buf: Vec::new(),
       trailer_buf: Vec::new(),
       chunk_phase: ChunkPhase::SizeLine,
@@ -168,31 +208,95 @@ impl Http {
       must_close: false,
       hook,
       static_pairs,
+      granted: granted_labels(grants, scheme, host, port),
+      known: None,
+      reload: None,
       mint,
-      mint_plan,
+      lease_target: None,
+      lease_head: Vec::new(),
+      lease_body: Vec::new(),
+      lease_remaining: None,
+      lease_path: String::new(),
+      reply: None,
+      mint_plan: mint_plan_for(grants, scheme, host, port),
       mint_head: Vec::new(),
       mint_body: Vec::new(),
       mint_remaining: None,
+      store: None,
     };
     // Both directions union the minted decoys at construction, so a decoy
     // minted on any connection substitutes or redacts on this one too.
-    wire.refresh_minted_pairs();
+    wire.refresh_pairs();
     wire
   }
 
-  /// Rebuild the active pair set: static grants plus every minted decoy.
-  /// Called at construction and at each message head, so pairs minted
-  /// mid-connection go live immediately.
-  fn refresh_minted_pairs(&mut self) {
-    if self.mint.is_none() {
-      return;
+  /// Rebuild the active pair set: grant pairs, other projects' values and
+  /// every minted decoy. Called at construction and at each message head,
+  /// so pairs minted mid-connection, and the values a reload of any project
+  /// brought, go live at the next message.
+  fn refresh_pairs(&mut self) {
+    let dir = self.dir;
+    let reloaded = match self.reload.as_mut().and_then(|reload| reload.reloaded(dir)) {
+      Some(pairs) => {
+        self.static_pairs = pairs;
+        true
+      }
+      None => false,
+    };
+    let learned = self.known.as_mut().is_some_and(Known::refresh);
+    if reloaded || learned || self.mint.is_some() {
+      self.rebuild_pairs();
     }
+  }
+
+  fn rebuild_pairs(&mut self) {
     let mut pairs = self.static_pairs.clone();
+    if let Some(known) = &self.known {
+      pairs.extend_from_slice(known.pairs());
+    }
     if let Some(mint) = &self.mint {
-      pairs.extend(minted_pairs(mint, self.dir));
+      pairs.extend(minted_pairs(mint, self.dir, &self.granted));
+    }
+    if let Some(known) = &self.known {
+      self.close_needles = known.close_needles(&pairs);
     }
     self.tail_size = max_tail_size(&pairs);
     self.pairs = pairs;
+  }
+
+  /// Also redact `known`, other projects' real values, on this response leg.
+  #[must_use]
+  pub fn redacting(mut self, known: Known) -> Self {
+    self.known = Some(known);
+    self.rebuild_pairs();
+    self
+  }
+
+  /// Take the grant pairs of `scheme://host:port` again from `live` at the
+  /// next message after each reload of the project.
+  #[must_use]
+  pub fn following(mut self, live: Option<Live>, scheme: Scheme, host: &str, port: u16) -> Self {
+    self.reload = live.map(|live| Reload::new(live, scheme, host, port, self.granted.clone()));
+    self
+  }
+
+  /// Answer requests for `leases` on this request leg, reaching
+  /// `scheme://host:port`.
+  #[must_use]
+  pub fn leasing(mut self, leases: Option<Arc<Leases>>, scheme: Scheme, host: &str, port: u16) -> Self {
+    if self.dir == Direction::Downstream {
+      self.lease_target = LeaseTarget::new(leases, scheme, host, port);
+    }
+    self
+  }
+
+  /// Keep a refresh token a flow grant's token response issues in the
+  /// project's fnox, through `store`. The request leg refuses to send a
+  /// request to the token endpoint unless it can.
+  #[must_use]
+  pub fn storing(mut self, store: Option<Arc<Leases>>) -> Self {
+    self.store = store;
+    self
   }
 
   /// Scan-only variant for tests: framing unknowable from the start.
@@ -224,7 +328,7 @@ impl Http {
     // pipelined messages per chunk are attacker-controlled.
     let mut owned: Vec<u8>;
     let mut rest = chunk;
-    while !rest.is_empty() {
+    while !rest.is_empty() && !self.must_close {
       let step = match self.state {
         State::Head => self.step_head(rest, &mut out, &mut hits).await,
         State::Fixed => self.step_fixed(rest, &mut out, &mut hits).await,
@@ -242,7 +346,8 @@ impl Http {
           Step::Rest(&[])
         }
         State::CloseDelimited => self.step_close(rest, &mut out, &mut hits).await,
-        State::MintBody => self.step_mint(rest, &mut out, &mut hits),
+        State::LeaseBody => self.step_lease(rest, &mut out).await,
+        State::MintBody => self.step_mint(rest, &mut out, &mut hits).await,
       };
       match step {
         Step::Rest(remaining) => rest = remaining,
@@ -271,10 +376,8 @@ impl Http {
     let rest = &rest[take..];
     if let Some(end) = find_header_boundary(&self.head_buf) {
       // A new message starts: pairs minted since the last message (on this
-      // or any connection) go live now.
-      if self.mint.is_some() {
-        self.refresh_minted_pairs();
-      }
+      // or any connection) and the values of a reload go live now.
+      self.refresh_pairs();
       let mut owned = std::mem::take(&mut self.head_buf);
       let mut combined = owned.split_off(end);
       let (head_out, head_hits) = self.process_head(owned).await;
@@ -282,6 +385,14 @@ impl Http {
       hits.extend(head_hits);
       combined.extend_from_slice(rest);
       return Step::Spill(combined);
+    }
+    if !head_prefix(&self.head_buf, self.dir) {
+      // Bytes that cannot open an HTTP message pass unchanged, inspected.
+      let buffered = std::mem::take(&mut self.head_buf);
+      self.forward_scanned(&buffered, out, hits);
+      self.state = State::Opaque;
+      self.fail_closed_on_degrade();
+      return Step::Rest(rest);
     }
     if self.head_buf.len() > MAX_HEAD_BYTES {
       // Oversize head: emit buffered bytes unchanged, drain to boundary.
@@ -357,20 +468,18 @@ impl Http {
                   if self.body_mode == BodyMode::ScanOnly {
                     out.extend_from_slice(&line);
                     out.extend_from_slice(b"\r\n");
-                    out.extend_from_slice(b"\r\n"); // empty trailer line
-                    self.finish_chunked_message();
-                    return Step::Rest(rest);
+                  } else {
+                    // Terminal chunk: flush the held window (eof region),
+                    // then the terminator.
+                    let Some((_, region)) = self.swap_region(&[], true, hits).await else {
+                      return Step::Rest(&[]);
+                    };
+                    Self::emit_data_chunk(out, &region);
+                    out.extend_from_slice(b"0\r\n");
                   }
-                  // Terminal chunk: flush the held window (eof region),
-                  // then the terminator.
-                  match self.swap_region(&[], true, hits).await {
-                    None => return Step::Rest(&[]),
-                    Some((_, region)) => {
-                      Self::emit_data_chunk(out, &region);
-                      out.extend_from_slice(b"0\r\n");
-                      self.chunk_phase = ChunkPhase::Trailers;
-                    }
-                  }
+                  // The trailer block and its closing empty line still
+                  // belong to this message.
+                  self.chunk_phase = ChunkPhase::Trailers;
                 }
                 Some(size) => {
                   if self.body_mode == BodyMode::ScanOnly {
@@ -389,15 +498,14 @@ impl Http {
             }
             ChunkPhase::Trailers => {
               if line.is_empty() {
+                let mut block = std::mem::take(&mut self.trailer_buf);
                 if self.body_mode == BodyMode::ScanOnly {
+                  self.forward_scanned(&block, out, hits);
                   out.extend_from_slice(b"\r\n");
+                } else if let Some(trailers) = self.rewrite_trailer_block(&mut block, hits).await {
+                  out.extend_from_slice(&trailers);
                 } else {
-                  let mut block = std::mem::take(&mut self.trailer_buf);
-                  if let Some(trailers) = self.rewrite_trailer_block(&mut block, hits).await {
-                    out.extend_from_slice(&trailers);
-                  } else {
-                    return Step::Rest(&[]);
-                  }
+                  return Step::Rest(&[]);
                 }
                 self.finish_chunked_message();
                 return Step::Rest(rest);
@@ -528,19 +636,19 @@ impl Http {
   /// final call, even with an empty region, so plugins holding guest
   /// memory release it.
   async fn swap_region(&mut self, data: &[u8], eof: bool, hits: &mut Vec<Hit>) -> Option<(usize, Vec<u8>)> {
-    let mut combined = std::mem::take(&mut self.raw_held);
-    combined.extend_from_slice(data);
-    let emit_len = if eof {
-      combined.len()
-    } else {
-      needle_safe_emit_len(&combined, &self.pairs, self.tail_size)
+    let held = self.window.held_len();
+    let (region, mut region_hits) = self
+      .window
+      .rewrite_guarded(&self.pairs, &self.close_needles, data, eof, Location::Body);
+    let Rewritten::Emit(region) = region else {
+      self.must_close = true;
+      return None;
     };
-    let (region, mut region_hits) = replace_in(&combined[..emit_len], &self.pairs, Location::Body);
     let mut region = region.into_owned();
     hits.append(&mut region_hits);
-    self.raw_held = combined.split_off(emit_len);
+    let consumed = held.saturating_add(data.len()).saturating_sub(self.window.held_len());
     if region.is_empty() && !eof {
-      return Some((emit_len, region));
+      return Some((consumed, region));
     }
     if let Some(hook) = self.hook.as_mut()
       && hook.rewrite_chunk(&mut region, eof).await == Verdict::Close
@@ -548,7 +656,7 @@ impl Http {
       self.must_close = true;
       return None;
     }
-    Some((emit_len, region))
+    Some((consumed, region))
   }
 
   /// Wrap one emitted payload region in chunked framing. Empty regions
@@ -566,6 +674,10 @@ impl Http {
   /// Returns the serialized block (final CRLF included) or `None` when
   /// the hook voted `Close`.
   async fn rewrite_trailer_block(&mut self, block: &mut [u8], hits: &mut Vec<Hit>) -> Option<Vec<u8>> {
+    if self.close_needles.matches(block) {
+      self.must_close = true;
+      return None;
+    }
     let (swapped, trailer_hits) = replace_in(block, &self.pairs, Location::Body);
     hits.extend(trailer_hits);
     let mut headers = parse_trailer_block(&swapped);
@@ -630,78 +742,176 @@ impl Http {
     }
     Step::Rest(&[])
   }
+  /// Lease-body state: accumulate the request whole, then let the lease
+  /// answer or decline it.
+  async fn step_lease<'r>(&mut self, rest: &'r [u8], out: &mut Vec<u8>) -> Step<'r> {
+    let Some(remaining) = self.lease_remaining else {
+      self.lease_body.extend_from_slice(rest);
+      if self.lease_body.len() > MAX_LEASE_BODY + 4096 {
+        self.must_close = true;
+        return Step::Rest(&[]);
+      }
+      let Some(end) = chunked_end(&self.lease_body) else {
+        return Step::Rest(&[]);
+      };
+      let after = self.lease_body.split_off(end);
+      out.extend_from_slice(&self.finish_lease().await);
+      return Step::Spill(after);
+    };
+    let take = remaining.min(rest.len());
+    self.lease_body.extend_from_slice(&rest[..take]);
+    self.lease_remaining = Some(remaining - take);
+    if self.lease_remaining == Some(0) {
+      out.extend_from_slice(&self.finish_lease().await);
+    }
+    Step::Rest(&rest[take..])
+  }
 
-  /// Mint-body state: accumulate the token response, then mint. The head is
-  /// held in `mint_head`; both emit together once the body is complete so
-  /// `Content-Length` can tell the truth about the decoyed body.
-  fn step_mint<'r>(&mut self, rest: &'r [u8], out: &mut Vec<u8>, hits: &mut Vec<Hit>) -> Step<'r> {
+  /// Mint-body state: accumulate the token response, then mint. The head
+  /// waits in `mint_head`; both go out together once the body is whole, so
+  /// `Content-Length` tells the truth about the decoyed body.
+  async fn step_mint<'r>(&mut self, rest: &'r [u8], out: &mut Vec<u8>, hits: &mut Vec<Hit>) -> Step<'r> {
     let Some(remaining) = self.mint_remaining else {
-      // Chunked: accumulate raw framing bytes until the terminator.
       self.mint_body.extend_from_slice(rest);
       if self.mint_body.len() > MAX_MINT_BODY + 4096 {
         self.must_close = true;
         return Step::Rest(&[]);
       }
-      if find_chunked_terminator(&self.mint_body) {
-        let head = std::mem::take(&mut self.mint_head);
-        let body = std::mem::take(&mut self.mint_body);
-        let (emitted, mint_hits) = self.finish_mint_chunked(&head, &body);
-        hits.extend(mint_hits);
-        out.extend_from_slice(&emitted);
-        self.state = State::Head;
-      }
-      return Step::Rest(&[]);
+      let Some(end) = chunked_end(&self.mint_body) else {
+        return Step::Rest(&[]);
+      };
+      let after = self.mint_body.split_off(end);
+      out.extend_from_slice(&self.finish_mint(hits).await);
+      return Step::Spill(after);
     };
     let take = remaining.min(rest.len());
     self.mint_body.extend_from_slice(&rest[..take]);
     self.mint_remaining = Some(remaining - take);
-    let rest = &rest[take..];
     if self.mint_remaining == Some(0) {
-      self.mint_remaining = None;
-      let head = std::mem::take(&mut self.mint_head);
-      let body = std::mem::take(&mut self.mint_body);
-      let (emitted, mint_hits) = self.finish_mint_fixed(&head, &body);
-      hits.extend(mint_hits);
-      out.extend_from_slice(&emitted);
-      self.state = State::Head;
+      out.extend_from_slice(&self.finish_mint(hits).await);
     }
-    Step::Rest(rest)
+    Step::Rest(&rest[take..])
   }
 
-  /// Mint the buffered fixed-length body, rewrite the head's
-  /// `Content-Length`, and emit head + body.
-  fn finish_mint_fixed(&mut self, head: &[u8], body: &[u8]) -> (Vec<u8>, Vec<Hit>) {
-    let (body, hits) = self.mint_and_redact(body);
-    let mut out = rewrite_content_length(head, body.len());
-    out.extend_from_slice(&body);
-    (out, hits)
-  }
-
-  /// De-chunk the buffered body, mint, re-emit as a single chunk plus the
-  /// terminator. The terminator was validated by [`find_chunked_terminator`].
-  fn finish_mint_chunked(&mut self, head: &[u8], body: &[u8]) -> (Vec<u8>, Vec<Hit>) {
-    let Some(payload) = dechunk(body) else {
-      // Framing violated after all: fail closed rather than emit a lie.
-      self.must_close = true;
-      return (Vec::new(), Vec::new());
-    };
-    let (payload, hits) = self.mint_and_redact(&payload);
-    let mut out = head.to_vec();
-    out.extend_from_slice(format!("{:X}\r\n", payload.len()).as_bytes());
-    out.extend_from_slice(&payload);
-    out.extend_from_slice(b"\r\n0\r\n\r\n");
-    (out, hits)
-  }
-
-  /// Mint + redact through the shared body walk; when the plan or handle
-  /// went missing mid-stream the pair redaction still applies.
-  fn mint_and_redact(&mut self, body: &[u8]) -> (Vec<u8>, Vec<Hit>) {
-    if let (Some(plan), Some(mint)) = (&self.mint_plan, &self.mint) {
-      mint_and_redact(plan, mint, body, &self.pairs)
+  /// Mint the whole token response and frame it: a fixed body with its
+  /// `Content-Length` rewritten, a chunked one as a single chunk. A refresh
+  /// token it issued is kept in the project's fnox first; a failure there
+  /// closes the connection rather than hand out a decoy nothing backs.
+  async fn finish_mint(&mut self, hits: &mut Vec<Hit>) -> Vec<u8> {
+    self.state = State::Head;
+    let head = std::mem::take(&mut self.mint_head);
+    let raw = std::mem::take(&mut self.mint_body);
+    let chunked = self.mint_remaining.take().is_none();
+    let body = if chunked {
+      let Some(body) = dechunk(&raw) else {
+        self.must_close = true;
+        return Vec::new();
+      };
+      Cow::Owned(body)
     } else {
-      let (redacted, hits) = replace_in(body, &self.pairs, Location::Body);
-      (redacted.into_owned(), hits)
+      Cow::Borrowed(raw.as_slice())
+    };
+    let (Some(plan), Some(mint)) = (&self.mint_plan, &self.mint) else {
+      self.must_close = true;
+      return Vec::new();
+    };
+    let (minted, mint_hits) = match mint_and_redact(plan, mint, self.store.as_deref(), &body, &self.pairs).await {
+      Ok(minted) => minted,
+      Err(err) => {
+        warn!(label = %plan.label, %err, "token response not minted; closing the connection");
+        self.must_close = true;
+        return Vec::new();
+      }
+    };
+    hits.extend(mint_hits);
+    if self.close_needles.matches(&minted) {
+      self.must_close = true;
+      return Vec::new();
     }
+    self.refresh_pairs();
+    if chunked {
+      let mut out = head;
+      out.extend_from_slice(format!("{:X}\r\n", minted.len()).as_bytes());
+      out.extend_from_slice(&minted);
+      out.extend_from_slice(b"\r\n0\r\n\r\n");
+      return out;
+    }
+    let mut out = rewrite_content_length(&head, minted.len());
+    out.extend_from_slice(&minted);
+    out
+  }
+
+  /// Hold a request a lease may answer. A bodyless request is decided at
+  /// once.
+  async fn hold_for_lease(&mut self, head: Vec<u8>, path: String, body: HeldBody, hits: Vec<Hit>) -> (Vec<u8>, Vec<Hit>) {
+    self.lease_head = head;
+    self.lease_body.clear();
+    self.lease_remaining = match body {
+      HeldBody::Fixed(len) => Some(len),
+      HeldBody::Chunked => None,
+    };
+    self.lease_path = path;
+    self.state = State::LeaseBody;
+    if self.lease_remaining == Some(0) {
+      return (self.finish_lease().await, hits);
+    }
+    (Vec::new(), hits)
+  }
+
+  /// Decide the held request. A request asking for what its lease gives is
+  /// answered here, with decoys minted for the issued values; any other is
+  /// forwarded unchanged, decoy and all. Returns the bytes to send on.
+  async fn finish_lease(&mut self) -> Vec<u8> {
+    self.state = State::Head;
+    let head = std::mem::take(&mut self.lease_head);
+    let raw = std::mem::take(&mut self.lease_body);
+    let path = std::mem::take(&mut self.lease_path);
+    let body = if self.lease_remaining.is_none() {
+      let Some(body) = dechunk(&raw) else {
+        self.must_close = true;
+        return Vec::new();
+      };
+      Cow::Owned(body)
+    } else {
+      Cow::Borrowed(raw.as_slice())
+    };
+    let (Some(target), Some(label), Some(mint)) = (&self.lease_target, self.granted.first(), &self.mint) else {
+      self.must_close = true;
+      return Vec::new();
+    };
+    match target.decide(&path, &body, label, mint).await {
+      Decision::Forward => {
+        let mut forwarded = head;
+        forwarded.extend_from_slice(&raw);
+        forwarded
+      }
+      Decision::Close => {
+        self.must_close = true;
+        Vec::new()
+      }
+      Decision::Answer(reply) => {
+        let mut response = format!(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n",
+          reply.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&reply);
+        // shortcut: the reply goes out when the relay hands it over, ahead of
+        // any response still owed to a request pipelined before this one;
+        // order it behind those once a client pipelines token requests.
+        self.reply = Some(response);
+        Vec::new()
+      }
+    }
+  }
+
+  /// Path of a request target when a declared lease is issued there and a
+  /// grant covers this endpoint.
+  fn lease_path(&self, target: Option<&str>) -> Option<String> {
+    if self.granted.is_empty() {
+      return None;
+    }
+    self.lease_target.as_ref()?.issued_at(target?)
   }
 
   /// Substitute a complete head block (ending exactly at the boundary) and
@@ -710,12 +920,24 @@ impl Http {
   /// swapped head (stage 1). Without a hook the swapped bytes flow through
   /// the same arms as before.
   async fn process_head(&mut self, head: Vec<u8>) -> (Vec<u8>, Vec<Hit>) {
+    if self.close_needles.matches(&head) {
+      self.must_close = true;
+      return (Vec::new(), Vec::new());
+    }
     let Ok(head_str) = std::str::from_utf8(&head) else {
       let hits = self.scan_chunk(&head, Location::Header);
       self.state = State::Opaque;
       self.fail_closed_on_degrade();
       return (head, hits);
     };
+    if !self.close_needles.is_empty()
+      && head_str.split("\r\n").filter_map(|line| line.split_once(':')).any(|(name, value)| {
+        name.eq_ignore_ascii_case("authorization") && decode_basic(value).is_some_and(|decoded| self.close_needles.matches(&decoded))
+      })
+    {
+      self.must_close = true;
+      return (Vec::new(), Vec::new());
+    }
     if parse_head_fields(&head, self.dir).is_err() {
       // Unparseable head: still substitute header lines (fully buffered),
       // then opaque — the body boundary is unknowable.
@@ -751,6 +973,16 @@ impl Http {
     if framable && self.dir == Direction::Downstream && is_head_request {
       self.head_requests += 1;
     }
+    let lease_path = if framable && self.dir == Direction::Downstream {
+      self.lease_path(final_head.path)
+    } else {
+      None
+    };
+    if let Some(path) = lease_path
+      && let Some(remaining) = lease_body_len(framing, content_swapped)
+    {
+      return self.hold_for_lease(head, path, remaining, hits).await;
+    }
     if framable && self.dir == Direction::Upstream {
       // 1xx/204/304 never carry a body, whatever the framing claims.
       // HEAD responses never carry a body either (signalled per-request).
@@ -773,8 +1005,9 @@ impl Http {
   }
 
   /// Set the body state from the (possibly hooked) head's framing class.
-  /// The head is always emitted immediately: every body state streams, so
-  /// nothing is ever parked waiting for a length rewrite.
+  /// The head is emitted immediately, every body state streaming, except
+  /// for a flow grant's token response: it is held with its body so minting
+  /// can rewrite `Content-Length`.
   fn enter_framing_state(
     &mut self,
     new_head: Vec<u8>,
@@ -783,24 +1016,12 @@ impl Http {
     content_swapped: bool,
     status: Option<u16>,
   ) -> (Vec<u8>, Vec<Hit>) {
-    // Flow-granted token responses buffer whole for minting, on the
-    // framings that carry a decodable body. Compressed bodies are opaque
-    // to us: fall through to today's scan-only behavior. This is the one
-    // deliberate exception to "the head is always emitted immediately":
-    // minting rewrites `Content-Length`, so head and body emit together.
-    let mint_fixed = matches!(framing, Framing::Fixed { len } if len <= MAX_MINT_BODY);
-    let mint_chunked = matches!(framing, Framing::Chunked);
-    if self.dir == Direction::Upstream
-      && self.mint.is_some()
-      && self.mint_plan.is_some()
-      && !content_swapped
-      && (mint_fixed || mint_chunked)
-    {
-      if let Framing::Fixed { len } = framing {
-        self.mint_remaining = Some(len);
-      } else {
-        self.mint_remaining = None;
-      }
+    let mintable = matches!(framing, Framing::Chunked) || matches!(framing, Framing::Fixed { len } if len <= MAX_MINT_BODY);
+    if self.dir == Direction::Upstream && self.mint.is_some() && self.mint_plan.is_some() && !content_swapped && mintable {
+      self.mint_remaining = match framing {
+        Framing::Fixed { len } => Some(len),
+        _ => None,
+      };
       self.mint_head = new_head;
       self.mint_body.clear();
       self.state = State::MintBody;
@@ -919,30 +1140,19 @@ impl Http {
           out.extend_from_slice(&region);
         }
       }
+      State::LeaseBody => {
+        // EOF mid-request: the lease cannot decide it, and nothing of it
+        // went toward the server.
+        self.lease_head.clear();
+        self.lease_body.clear();
+        self.must_close = true;
+      }
       State::MintBody => {
-        // EOF mid-token-response: mint what arrived. A truncated body
-        // emits with its true rewritten length; the connection is
-        // closing, so the framing lie does not outlive it.
-        let head = std::mem::take(&mut self.mint_head);
-        let body = std::mem::take(&mut self.mint_body);
-        if self.mint_remaining.is_some() {
-          self.must_close = true;
-          let (emitted, mint_hits) = self.mint_and_redact(&body);
-          hits.extend(mint_hits);
-          let mut all = rewrite_content_length(&head, emitted.len());
-          all.extend_from_slice(&emitted);
-          out.extend_from_slice(&all);
-        } else if let Some(payload) = dechunk(&body) {
-          let (emitted, mint_hits) = self.mint_and_redact(&payload);
-          hits.extend(mint_hits);
-          let mut all = head;
-          all.extend_from_slice(format!("{:X}\r\n", emitted.len()).as_bytes());
-          all.extend_from_slice(&emitted);
-          out.extend_from_slice(&all);
-        } else {
-          self.must_close = true;
-          out.extend_from_slice(&body);
-        }
+        // EOF mid-token-response: what arrived may hold an issued value
+        // that was never minted, so none of it goes to the guest.
+        self.mint_head.clear();
+        self.mint_body.clear();
+        self.must_close = true;
       }
       _ => {}
     }
@@ -971,6 +1181,40 @@ enum Framing {
   Fixed { len: usize },
   None,
 }
+
+/// The body of a request held for a lease.
+#[derive(Clone, Copy)]
+enum HeldBody {
+  /// This many bytes; zero for no body.
+  Fixed(usize),
+  /// Chunked, length unknown until the terminator.
+  Chunked,
+}
+
+/// How a request a lease may answer is held, or `None` when it cannot be
+/// (oversize or compressed).
+fn lease_body_len(framing: Framing, content_swapped: bool) -> Option<HeldBody> {
+  match framing {
+    _ if content_swapped => None,
+    Framing::Fixed { len } if len <= MAX_LEASE_BODY => Some(HeldBody::Fixed(len)),
+    Framing::Chunked => Some(HeldBody::Chunked),
+    Framing::None => Some(HeldBody::Fixed(0)),
+    Framing::Fixed { .. } | Framing::Broken => None,
+  }
+}
+
+/// End of a buffered chunked body (past its terminator), when it is there.
+fn chunked_end(data: &[u8]) -> Option<usize> {
+  const TERMINATOR: &[u8] = b"\r\n0\r\n\r\n";
+  if data.starts_with(b"0\r\n\r\n") {
+    return Some(5);
+  }
+  data
+    .windows(TERMINATOR.len())
+    .position(|window| window == TERMINATOR)
+    .map(|at| at + TERMINATOR.len())
+}
+
 /// A parsed head block: fields plus direction-specific extras.
 struct ParsedHead<'h> {
   headers: Vec<httparse::Header<'h>>,
@@ -984,6 +1228,15 @@ struct ParsedHead<'h> {
   version: Option<u8>,
   /// Response reason phrase (`None` for requests).
   reason: Option<&'h str>,
+}
+
+/// Whether `buf` can still become an HTTP head in direction `dir`.
+fn head_prefix(buf: &[u8], dir: Direction) -> bool {
+  let mut scratch = [httparse::EMPTY_HEADER; MAX_HEADERS];
+  match dir {
+    Direction::Downstream => httparse::Request::new(&mut scratch).parse(buf).is_ok(),
+    Direction::Upstream => httparse::Response::new(&mut scratch).parse(buf).is_ok(),
+  }
 }
 
 /// Parse a complete head block with httparse (request or response per `dir`).
@@ -1113,8 +1366,8 @@ fn substitute_head(head_str: &str, pairs: &[CredentialPair]) -> (Vec<u8>, Vec<Hi
     }
   }
   // `current` derives from `&str`, so per-line buffers stay UTF-8: needles
-  // and replacements are config strings, never arbitrary bytes.
-  let mut replaced = vec![false; pairs.len()];
+  // and replacements are config strings, never arbitrary bytes. Each line
+  // takes one pass, so overlapping occurrences are all replaced.
   let mut out = String::with_capacity(current.len());
   for (i, line) in current.split("\r\n").enumerate() {
     if i > 0 {
@@ -1124,21 +1377,12 @@ fn substitute_head(head_str: &str, pairs: &[CredentialPair]) -> (Vec<u8>, Vec<Hi
       out.push_str(line);
       continue;
     }
-    let mut buf = line.as_bytes().to_vec();
-    for (pi, pair) in pairs.iter().enumerate() {
-      if let Some(next) = replace_bytes(&buf, &pair.needle, &pair.replacement) {
-        buf = next;
-        replaced[pi] = true;
-      }
-    }
+    let (buf, line_hits) = replace_in(line.as_bytes(), pairs, Location::Header);
     out.push_str(&String::from_utf8_lossy(&buf));
-  }
-  for (pi, pair) in pairs.iter().enumerate() {
-    if replaced[pi] {
-      hits.push(Hit {
-        label: pair.label.clone(),
-        location: Location::Header,
-      });
+    for hit in line_hits {
+      if !hits.contains(&hit) {
+        hits.push(hit);
+      }
     }
   }
   (out.into_bytes(), hits)
@@ -1161,17 +1405,7 @@ fn substitute_basic_lines(head: &mut String, needle: &str, replacement: &str) ->
       out.push_str(line);
       continue;
     }
-    let value = value.trim_start();
-    let Some(split_at) = value.find(char::is_whitespace) else {
-      out.push_str(line);
-      continue;
-    };
-    let (scheme, encoded) = value.split_at(split_at);
-    if !scheme.eq_ignore_ascii_case("basic") {
-      out.push_str(line);
-      continue;
-    }
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
+    let Some(decoded) = decode_basic(value) else {
       out.push_str(line);
       continue;
     };
@@ -1193,20 +1427,24 @@ fn substitute_basic_lines(head: &mut String, needle: &str, replacement: &str) ->
   changed
 }
 
+/// Decode the bytes carried in a Basic authorization field.
+pub fn decode_basic(value: &str) -> Option<Vec<u8>> {
+  let (scheme, encoded) = value.trim_start().split_once(char::is_whitespace)?;
+  if !scheme.eq_ignore_ascii_case("basic") {
+    return None;
+  }
+  base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()
+}
+
 fn find_header_boundary(data: &[u8]) -> Option<usize> {
   data.windows(4).position(|w| w == b"\r\n\r\n").map(|pos| pos + 4)
 }
 
-/// Rewrite (or append) `Content-Length` in a response head to the minted
-/// body's true length. The head ends exactly at the `\r\n\r\n` boundary.
+/// The response head with `Content-Length` set to `len`. The head ends at
+/// its `\r\n\r\n` boundary and came from fixed framing, so it has one.
 fn rewrite_content_length(head: &[u8], len: usize) -> Vec<u8> {
-  use std::fmt::Write as _;
-
-  let boundary = find_header_boundary(head).unwrap_or(head.len());
-  let (head_end, _) = head.split_at(boundary);
-  let text = String::from_utf8_lossy(head_end);
-  let mut replaced = false;
-  let mut out = String::with_capacity(head_end.len());
+  let text = String::from_utf8_lossy(head);
+  let mut out = String::with_capacity(head.len());
   for (i, line) in text.split("\r\n").enumerate() {
     if i > 0 {
       out.push_str("\r\n");
@@ -1215,29 +1453,13 @@ fn rewrite_content_length(head: &[u8], len: usize) -> Vec<u8> {
       .split_once(':')
       .is_some_and(|(name, _)| name.eq_ignore_ascii_case("content-length"))
     {
-      let _ = write!(out, "Content-Length: {len}");
-      replaced = true;
+      out.push_str("Content-Length: ");
+      out.push_str(&len.to_string());
     } else {
       out.push_str(line);
     }
   }
-  if !replaced {
-    // No Content-Length to rewrite: the mint path is only entered from a
-    // Fixed framing, which requires one. Defensive: re-add it.
-    let insert = out.len() - 2;
-    let line = format!("Content-Length: {len}\r\n");
-    out.insert_str(insert, &line);
-  }
   out.into_bytes()
-}
-
-/// True when a buffered chunked body reaches its terminator (`0\r\n\r\n`).
-/// A payload byte sequence that mimics the terminator makes `dechunk`
-/// fail validation and fail closed, so an early match is safe.
-fn find_chunked_terminator(data: &[u8]) -> bool {
-  const NEEDLE_A: &[u8] = b"\r\n0\r\n\r\n";
-  const NEEDLE_B: &[u8] = b"0\r\n\r\n";
-  data.windows(NEEDLE_A.len()).any(|w| w == NEEDLE_A) || data.starts_with(NEEDLE_B)
 }
 
 /// Decode a complete buffered chunked body to its payload.
@@ -1438,15 +1660,31 @@ impl Http {
 
 impl Wire for Http {
   async fn feed<'a>(&mut self, chunk: &'a [u8]) -> (Rewritten<'a>, Vec<Hit>) {
+    if self.dir == Direction::Downstream
+      && let Some(plan) = self.mint_plan.take()
+      && !refresh_keepable(&plan, self.store.as_deref()).await
+    {
+      return (Rewritten::Close, Vec::new());
+    }
+    if self.known.as_mut().is_some_and(Known::refresh) {
+      self.rebuild_pairs();
+    }
     let (out, hits) = Http::substitute(self, chunk).await;
     let rewritten = if self.must_close {
       Rewritten::Close
+    } else if self.known.is_some() {
+      self
+        .output_guard
+        .guard(&self.close_needles, out, chunk.is_empty() || self.state == State::Head)
     } else if out.is_empty() {
       Rewritten::Hold
     } else {
       Rewritten::Emit(out)
     };
     (rewritten, hits)
+  }
+  fn take_reply(&mut self) -> Option<Vec<u8>> {
+    self.reply.take()
   }
   fn take_peer_note(&mut self) -> Option<PeerFact> {
     let n = std::mem::take(&mut self.head_requests);
@@ -1463,6 +1701,7 @@ impl Wire for Http {
 mod tests {
   use super::*;
   use arkham_config::Credential;
+  use secrecy::SecretString;
 
   const FAKE: &str = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const VALUE: &str = "ghp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1488,38 +1727,26 @@ mod tests {
     Http::new(&grants(), Scheme::Https, "api.github.com", 443, Direction::Upstream, None, None)
   }
 
-  /// A flow-granted endpoint: the grant matches `auth.example.com` and
-  /// declares a client-credentials flow.
-  fn flow_grants() -> Vec<Grant> {
+  /// A grant matching `auth.example.com`, the endpoint the minted pairs in
+  /// these tests belong to.
+  fn issuer_grants() -> Vec<Grant> {
     vec![Grant::Token {
       credential: Credential {
         label: "issuer".into(),
         fake: FAKE.into(),
-        value: secrecy::SecretString::from(VALUE),
+        value: SecretString::from(VALUE),
       },
       allow: vec!["https://auth.example.com".parse().unwrap()],
       pattern: None,
-      oauth2: Some(arkham_config::OAuthFlow {
-        flow: arkham_config::FlowKind::ClientCredentials,
-        token_url: "https://auth.example.com/oauth/token".into(),
-        authorize_url: None,
-        refresh_url: None,
-        rotates_refresh: false,
-        token_fields: Vec::new(),
-      }),
+      oauth2: None,
     }]
   }
 
-  fn mint_machine(store: MintStore) -> Http {
-    Http::new(
-      &flow_grants(),
-      Scheme::Https,
-      "auth.example.com",
-      443,
-      Direction::Upstream,
-      None,
-      Some(store),
-    )
+  /// A store holding one minted pair for the `issuer` grant.
+  fn minted_store() -> (MintStore, String) {
+    let store = MintStore::default();
+    let decoy = store.mint("issuer", None, "access_token", "real-token-value", "ACCESS").unwrap();
+    (store, decoy)
   }
 
   #[tokio::test]
@@ -1896,6 +2123,44 @@ mod tests {
     assert_eq!(text, format!("tok-{FAKE}-end"), "{text}");
     assert_eq!(body_hits.len(), 1);
   }
+
+  /// A response machine for a real value that overlaps itself: `ababa`
+  /// holds two occurrences of `aba`.
+  fn overlap_resp_machine() -> Http {
+    let grants = vec![Grant::Token {
+      credential: Credential {
+        label: "overlap".into(),
+        fake: "XYZ".into(),
+        value: SecretString::from("aba"),
+      },
+      allow: vec!["https://api.github.com".parse().unwrap()],
+      pattern: None,
+      oauth2: None,
+    }];
+    Http::new(&grants, Scheme::Https, "api.github.com", 443, Direction::Upstream, None, None)
+  }
+
+  #[tokio::test]
+  async fn close_delimited_overlapping_real_value_split_across_writes_is_fully_redacted() {
+    let mut resp = overlap_resp_machine();
+    let mut text = Vec::new();
+    for chunk in [&b"HTTP/1.1 200 OK\r\n\r\n"[..], &b"<aba"[..], &b"ba>"[..], &b""[..]] {
+      let (out, _) = resp.substitute(chunk).await;
+      text.extend_from_slice(&out);
+    }
+    assert_eq!(text, b"HTTP/1.1 200 OK\r\n\r\n<XYZYZ>", "{}", text.escape_ascii());
+  }
+
+  #[tokio::test]
+  async fn response_header_overlapping_real_value_is_fully_redacted() {
+    let mut resp = overlap_resp_machine();
+    let (out, _) = resp
+      .substitute(b"HTTP/1.1 200 OK\r\nX-Echo: <ababa>\r\nContent-Length: 0\r\n\r\n")
+      .await;
+    let text = String::from_utf8(out.into_owned()).unwrap();
+    assert!(text.contains("X-Echo: <XYZYZ>\r\n"), "{text}");
+  }
+
   #[tokio::test]
   async fn close_delimited_response_redacts_at_eof() {
     let mut resp = resp_machine();
@@ -1953,6 +2218,25 @@ mod tests {
     let (_out, hits) = req.substitute(body.as_bytes()).await;
     assert_eq!(hits.len(), 1);
     assert!(!req.must_close());
+  }
+
+  /// A compressed chunked response is forwarded verbatim, trailers and
+  /// closing line included, so the next response on the connection starts
+  /// at its status line wherever the arrivals split.
+  #[tokio::test]
+  async fn compressed_chunked_keepalive_responses_pass_byte_identical() {
+    let first = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+    let trailed = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0;x=1\r\nX-Sum: 7\r\n\r\n";
+    let last = "HTTP/1.1 204 No Content\r\n\r\n";
+    let input = format!("{first}{trailed}{last}");
+    for split in 1..input.len() {
+      let mut resp = resp_machine();
+      let mut out = Vec::new();
+      for chunk in [&input.as_bytes()[..split], &input.as_bytes()[split..]] {
+        out.extend_from_slice(&resp.substitute(chunk).await.0);
+      }
+      assert_eq!(out, input.as_bytes(), "split at {split}: {}", out.escape_ascii());
+    }
   }
 
   #[tokio::test]
@@ -2154,46 +2438,16 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn token_response_mints_decoy_and_rewrites_length() {
-    let store = MintStore::default();
-    let mut resp = mint_machine(store.clone());
-    let body = r#"{"access_token":"real-token-value","token_type":"Bearer","expires_in":3600}"#;
-    let input = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-    let (out, hits) = resp.substitute(input.as_bytes()).await;
-    let out = String::from_utf8(out.into_owned()).unwrap();
-    assert!(!out.contains("real-token-value"), "{out}");
-    assert!(out.contains("access_token"), "{out}");
-    let decoy = store.snapshot_pairs()[0].0.clone();
-    assert!(out.contains(&decoy), "{out}");
-    // Content-Length rewritten to the decoyed body's true length.
-    let minted_body = out.split("\r\n\r\n").nth(1).unwrap();
-    assert!(out.contains(&format!("Content-Length: {}", minted_body.len())), "{out}");
-    assert_eq!(
-      hits,
-      vec![Hit {
-        label: "issuer".into(),
-        location: Location::Body
-      }]
-    );
-  }
-
-  #[tokio::test]
   async fn minted_decoy_substitutes_on_a_later_connection() {
-    let store = MintStore::default();
-    let mut resp = mint_machine(store.clone());
-    let body = r#"{"access_token":"real-token-value","token_type":"Bearer"}"#;
-    let input = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-    resp.substitute(input.as_bytes()).await;
-    let decoy = store.snapshot_pairs()[0].0.clone();
-    // A fresh request machine on a new connection unions the minted pair.
+    let (store, decoy) = minted_store();
     let mut req = Http::new(
-      &flow_grants(),
+      &issuer_grants(),
       Scheme::Https,
       "auth.example.com",
       443,
       Direction::Downstream,
       None,
-      Some(store.clone()),
+      Some(store),
     );
     let input = format!("GET /x HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer {decoy}\r\n\r\n");
     let (out, hits) = req.substitute(input.as_bytes()).await;
@@ -2212,15 +2466,10 @@ mod tests {
   #[tokio::test]
   async fn keepalive_request_sees_fresh_mint_at_next_head() {
     // The request machine is constructed before anything mints; the decoy
-    // minted on the response leg must go live at the next request head.
+    // minted elsewhere must go live at the next request head.
     let store = MintStore::default();
-    let mut resp = mint_machine(store.clone());
-    let body = r#"{"access_token":"real-token-value"}"#;
-    let input = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-    resp.substitute(input.as_bytes()).await;
-    let decoy = store.snapshot_pairs()[0].0.clone();
     let mut req = Http::new(
-      &flow_grants(),
+      &issuer_grants(),
       Scheme::Https,
       "auth.example.com",
       443,
@@ -2230,6 +2479,7 @@ mod tests {
     );
     let first = "GET /a HTTP/1.1\r\nHost: a\r\n\r\n";
     let _ = req.substitute(first.as_bytes()).await;
+    let decoy = store.mint("issuer", None, "access_token", "real-token-value", "ACCESS").unwrap();
     let second = format!("GET /b HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer {decoy}\r\n\r\n");
     let (out, hits) = req.substitute(second.as_bytes()).await;
     let out = String::from_utf8(out.into_owned()).unwrap();
@@ -2239,57 +2489,28 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn chunked_token_response_mints_and_rechunks() {
-    let store = MintStore::default();
-    let mut resp = mint_machine(store.clone());
-    let input = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n23\r\n{\"access_token\":\"real-token-value\"}\r\n0\r\n\r\n";
-    let (out, _hits) = resp.substitute(input.as_bytes()).await;
-    let out = String::from_utf8(out.into_owned()).unwrap();
-    assert!(!out.contains("real-token-value"), "{out}");
-    let decoy = store.snapshot_pairs()[0].0.clone();
-    assert!(out.contains(&decoy), "{out}");
-    assert!(out.contains("0\r\n\r\n"), "{out}");
-  }
-
-  #[tokio::test]
-  async fn non_json_token_response_passes_through() {
-    let store = MintStore::default();
-    let mut resp = mint_machine(store.clone());
-    let body = "not json at all";
-    let input = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-    let (out, hits) = resp.substitute(input.as_bytes()).await;
-    let out = String::from_utf8(out.into_owned()).unwrap();
-    assert_eq!(out, input, "unparseable body is untouched");
-    assert_eq!(hits, [] as [Hit; 0]);
-    assert!(store.snapshot_pairs().is_empty());
-  }
-
-  #[tokio::test]
-  async fn rotation_mints_a_pair_per_value() {
-    let store = MintStore::default();
-    let mut grants = flow_grants();
-    let Grant::Token { oauth2: Some(flow), .. } = &mut grants[0] else {
-      panic!("a flow grant");
-    };
-    flow.rotates_refresh = true;
+  async fn minted_real_value_is_redacted_from_responses() {
+    let (store, decoy) = minted_store();
     let mut resp = Http::new(
-      &grants,
+      &issuer_grants(),
       Scheme::Https,
       "auth.example.com",
       443,
       Direction::Upstream,
       None,
-      Some(store.clone()),
+      Some(store),
     );
-    let first = r#"{"access_token":"token-one","refresh_token":"refresh-one"}"#;
-    let input = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{first}", first.len());
-    resp.substitute(input.as_bytes()).await;
-    let second = r#"{"access_token":"token-two","refresh_token":"refresh-two"}"#;
-    let input = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{second}", second.len());
-    let (out, _hits) = resp.substitute(input.as_bytes()).await;
+    let body = "token=real-token-value";
+    let input = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let (out, _) = resp.substitute(input.as_bytes()).await;
     let out = String::from_utf8(out.into_owned()).unwrap();
-    assert!(!out.contains("token-two"), "{out}");
-    assert!(!out.contains("refresh-two"), "{out}");
-    assert_eq!(store.snapshot_pairs().len(), 4, "one pair per minted value");
+    assert!(!out.contains("real-token-value") && out.contains(&decoy), "{out}");
+  }
+
+  #[tokio::test]
+  async fn bytes_that_cannot_open_a_request_pass_unchanged_at_once() {
+    let mut req = Http::new(&[], Scheme::Https, "h", 443, Direction::Downstream, None, None);
+    let (out, _) = req.substitute(b"AUTH token\n").await;
+    assert_eq!(out.as_ref(), b"AUTH token\n");
   }
 }

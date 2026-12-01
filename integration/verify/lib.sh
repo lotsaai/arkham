@@ -22,18 +22,27 @@ verify_init() {
   trap verify_cleanup EXIT
 }
 
+# Every step runs; a failed step is reported and fails a drive that had passed.
 verify_cleanup() {
-  local pid cmd
+  local status=$? failed=0 pid cmd code
   for cmd in "${CLEANUPS[@]}"; do
-    eval "$cmd" || true
+    eval "$cmd" || { echo "cleanup '${cmd}' failed (exit $?)" >&2; failed=1; }
   done
   for pid in "${PIDS[@]}"; do
     if kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
+      code=0
+      kill "$pid" || { echo "stopping pid ${pid} failed (exit $?)" >&2; failed=1; continue; }
+      wait "$pid" || code=$?
+      if [ "$code" -ne 0 ] && [ "$code" -ne 143 ]; then
+        echo "pid ${pid} exited with status ${code}" >&2
+        failed=1
+      fi
     fi
   done
   rm -rf "$WORK"
+  if [ "$status" -eq 0 ] && [ "$failed" -ne 0 ]; then
+    exit 1
+  fi
 }
 
 # No port is chosen ahead of time. Upstreams run as containers and docker

@@ -10,7 +10,7 @@ Time needed: about ten minutes. You need a shell, `curl`, `python3`, and a arkha
   curl (holds the decoy) ---> arkham :8080 ---> upstream :8000 (receives the real value)
 ```
 
-arkham sits between a client and an upstream. The client holds a fake but format-valid token. When the destination matches a rule's allow entry, arkham swaps the fake for the real value on the way out, and swaps it back on the way in.
+arkham sits between a client and an upstream. The client holds a fake but format-valid token. When the destination matches a rule's allow entry, arkham swaps the fake for the real value on the way out, and on HTTP swaps it back on the way in.
 
 ## 1. Write the config
 
@@ -27,7 +27,7 @@ value = "real-secret-value-xyz"
 allow = ["http://127.0.0.1:8000"]
 ```
 
-The rule says: the token seeded from `DEMO_TOKEN` may be swapped in only for `http://127.0.0.1:8000`. Anywhere else, the decoy travels as-is and the upstream rejects it. That is the whole idea.
+The rule says: the decoy arkham gives `DEMO_TOKEN` may be swapped for the real value only toward `http://127.0.0.1:8000`. Anywhere else, the decoy travels as-is and the upstream rejects it. That is the whole idea.
 
 ## 2. Get the decoy
 
@@ -35,11 +35,7 @@ The rule says: the token seeded from `DEMO_TOKEN` may be swapped in only for `ht
 arkham fake DEMO_TOKEN
 ```
 
-```
-f92b2afa339693227aa209aac3eb48f9
-```
-
-A decoy is deterministic for its env name, so the same name always yields the same value. Keep this one handy; you will paste it into a request in a moment.
+A decoy is random, and arkham keeps it in its state directory, so this name keeps the same decoy until the real value's length changes. Keep this one handy; you will paste it into a request in a moment.
 
 ## 3. Start an upstream
 
@@ -124,7 +120,7 @@ curl -x http://127.0.0.1:8080 http://127.0.0.1:8001/ \
   -H 'Authorization: Bearer f92b2afa339693227aa209aac3eb48f9'
 ```
 
-The proxy log records a splice, not a substitution, and the request carries the decoy untouched. A token exfiltrated this way is the decoy, useless outside the granted host.
+The proxy log records no substitution, and the request carries the decoy untouched. A token exfiltrated this way is the decoy, useless outside the granted host.
 
 ## 7. Do it over HTTPS
 

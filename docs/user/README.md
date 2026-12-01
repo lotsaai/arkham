@@ -20,6 +20,7 @@ Directions for a working practitioner, one goal each:
 - [Get values from fnox](how-to/get-values-from-fnox.md) — keep real secrets out of arkham's config entirely.
 - [Extend the known-host registry](how-to/extend-the-registry.md) — teach arkham a private endpoint or token shape.
 - [Trust the arkham CA](how-to/trust-the-ca.md) — make clients and containers accept the intercepting certificate.
+- [Let an agent ask for a resolve override](how-to/approve-a-resolve-override.md) — approve an agent's request to point a granted host at a test server.
 
 ## Reference
 

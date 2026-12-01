@@ -1,32 +1,43 @@
 //! Export host-prepared mounts for the container-backed protocol fixture.
+//!
+//! Its decoys land under the process's own sandbox and project in `scratch`.
+//! Run `arkham serve` with `ARKHAM_STATE_DIR` set to it and `ARKHAM_CA_FILE`
+//! naming the same CA to use the same decoys.
 
 use std::collections::BTreeMap;
+use std::env::args_os;
+use std::fs::{create_dir_all, write};
 use std::path::PathBuf;
 
-use arkham_config::WriteProfile;
-use arkham_session::{CaPaths, prepare_session};
+use arkham_config::{SandboxStore, WriteProfile};
+use arkham_pki::load_or_generate;
+use arkham_session::{SessionCa, prepare_session};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-  let mut args = std::env::args_os().skip(1);
+  let mut args = args_os().skip(1);
   let root = PathBuf::from(args.next().ok_or("missing workspace")?);
   let scratch = PathBuf::from(args.next().ok_or("missing scratch directory")?);
-  let cert = PathBuf::from(args.next().ok_or("missing CA certificate")?);
-  std::fs::create_dir_all(&scratch)?;
+  let ca_file = PathBuf::from(args.next().ok_or("missing CA file")?);
+  create_dir_all(&scratch)?;
+  let authority = load_or_generate(&ca_file)?;
+  let cert = scratch.join("ca.pem");
+  write(&cert, authority.cert_pem())?;
   let session = prepare_session(
     &root,
     &scratch,
+    &SandboxStore::at(&scratch).process_project()?,
     WriteProfile::WorkspaceWrite,
-    CaPaths {
+    SessionCa {
+      authority: &authority,
       cert: &cert,
-      source: &cert,
+      source: &ca_file,
     },
-    env!("CARGO_PKG_VERSION"),
     &BTreeMap::new(),
     // The fixtures read the plan's mounts; no rule reaches a proxy here.
     &[],
   )
   .await?;
-  std::fs::write(scratch.join("plan.json"), serde_json::to_vec(&session.plan)?)?;
+  write(scratch.join("plan.json"), serde_json::to_vec(&session.plan)?)?;
   Ok(())
 }

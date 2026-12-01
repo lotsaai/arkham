@@ -334,7 +334,10 @@ enum Ldap3Open<'a> {
 fn guest_config(ca: &CertAuthority, present: bool) -> ClientConfig {
   let mut roots = RootCertStore::empty();
   roots.add(ca.cert_der().clone()).unwrap();
-  let builder = ClientConfig::builder().with_root_certificates(roots);
+  let builder = ClientConfig::builder_with_provider(arkham_pki::crypto_provider())
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots);
   if present {
     let (chain, key) = generate_client_pair(ca, "guest").unwrap();
     builder.with_client_auth_cert(chain, key).unwrap()

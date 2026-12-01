@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+
+#MISE description="Check every model in specs/: typecheck, exhaustive TLC, witnesses, requirement accounting"
+#MISE sources=["specs/**", "docs/engineering/requirements.md", ".mise/tasks/test/specs"]
+#MISE dir="{{config_root}}"
+
+set -euo pipefail
+source "$MISE_CONFIG_ROOT/.mise/sandbox.sh"
+
+models=(connection session files)
+# Requirements that are properties of one message, stream, codec, handshake or
+# derived configuration, not of a state machine: the test that owns each.
+declare -A tested=()
+for id in INV-4 CONN-1 CONN-4 CONN-5 CONN-6 CONN-7 CONN-8 SEC-10 SEC-11 SEC-13 SEC-14 CONN-3 BOX-8; do
+  tested[$id]="unit tests"
+done
+for id in INV-2 INV-3 GRANT-3 GRANT-7 SEC-16 WIRE-2 WIRE-3 WIRE-5 WIRE-14 AUTH-1 AUTH-2 AUTH-3 AUTH-4 STAGE-2; do
+  tested[$id]="property tests of the wire machines"
+done
+for id in WIRE-6 WIRE-7 WIRE-9; do
+  tested[$id]="property tests of the streaming matcher"
+done
+tested[SEC-6]="property tests of decoy generation"
+for id in REP-1 REP-3 REP-4 REP-5 REP-6 WIRE-8 WIRE-15 CODEC-1 CODEC-2 CODEC-3 CODEC-4 CODEC-5 CODEC-8 SEC-5 FS-8; do
+  tested[$id]="the codec acceptance suite"
+done
+for id in WIRE-10 WIRE-11 WIRE-12 GRANT-4 GRANT-5 CONN-2; do
+  tested[$id]="acceptance tests"
+done
+# A promise to the operator, a delivery plan, and a coverage goal: no test can
+# check them, so they are reported as findings.
+uncheckable=(BOX-7 STAGE-1 REP-2)
+seed=0x61726b68
+
+fail() {
+  echo "test:specs: $*"
+  exit 1
+}
+
+has_id() {
+  [[ $1 =~ (^|[^A-Z0-9-])$2([^0-9]|$) ]]
+}
+
+cd specs
+
+for m in "${models[@]}"; do
+  quint typecheck "$m.qnt"
+  quint typecheck "${m}_mbt.qnt"
+done
+
+for m in "${models[@]}"; do
+  status=0
+  out=$(quint verify --backend tlc --main "$m" "$m.qnt") || status=$?
+  if [[ $status -ne 0 || $out != *"Model checking completed. No error has been found."* ]]; then
+    echo "$out"
+    fail "$m: TLC did not pass cleanly (exit status $status)"
+  fi
+  [[ $out =~ ([0-9,]+)\ states\ generated,\ ([0-9,]+)\ distinct\ states\ found ]]
+  echo "$m: TLC explored ${BASH_REMATCH[2]} distinct states (${BASH_REMATCH[1]} generated), every invariant holds"
+done
+
+for m in "${models[@]}"; do
+  status=0
+  out=$(quint run --main "$m" --max-samples 100000 --max-steps 40 --seed "$seed" --verbosity 2 "$m.qnt") || status=$?
+  if [[ $status -ne 0 || $out != *"[ok] No violation found"* ]]; then
+    echo "$out"
+    fail "$m: simulation did not pass cleanly (exit status $status)"
+  fi
+  rest=$out
+  seen=0
+  while [[ $rest =~ ([A-Za-z0-9_]+)\ was\ observed\ in\ ([0-9]+)\ trace ]]; do
+    if [[ ${BASH_REMATCH[2]} -eq 0 ]]; then
+      fail "$m: witness ${BASH_REMATCH[1]} was reached in no trace"
+    fi
+    echo "$m: witness ${BASH_REMATCH[1]} reached in ${BASH_REMATCH[2]} traces"
+    seen=$((seen + 1))
+    rest=${rest#*"${BASH_REMATCH[0]}"}
+  done
+  [[ $seen -gt 0 ]] || fail "$m: declares no witness"
+done
+
+# The traces each model-based replay runs: the `implemented` step under the
+# seed, sample count and step bound of its `quint_run` attribute (quint's
+# default bound is 20 steps). A witness no replay trace reaches is a path the
+# replay never drives.
+declare -A replay=(
+  [connection]=../crates/arkham-proxy/src/e2e/model.rs
+  [session]=../crates/arkham-proxy/src/e2e/session_model.rs
+  [files]=../crates/arkham-session/src/files_model.rs
+)
+# Witnesses only an action the replay cannot drive reaches; the replay's
+# header names the action and why under "Divergences the replay cannot drive".
+undrivable=(session_mbt.insideNotIntercepted session_mbt.quicIntercepted)
+unreached=()
+for m in "${models[@]}"; do
+  attribute=$(<"${replay[$m]}")
+  [[ $attribute =~ max_samples\ =\ ([0-9]+) ]] || fail "$m: ${replay[$m]} states no max_samples"
+  samples=${BASH_REMATCH[1]}
+  steps=20
+  if [[ $attribute =~ max_steps\ =\ ([0-9]+) ]]; then
+    steps=${BASH_REMATCH[1]}
+  fi
+  status=0
+  out=$(quint run --main "${m}_mbt" --step implemented --seed "$seed" --max-samples "$samples" --max-steps "$steps" \
+    --mbt --verbosity 2 "${m}_mbt.qnt") || status=$?
+  if [[ $status -ne 0 ]]; then
+    echo "$out"
+    fail "${m}_mbt: the replay's traces could not be generated (exit status $status)"
+  fi
+  rest=$out
+  seen=0
+  while [[ $rest =~ ([A-Za-z0-9_]+)\ was\ observed\ in\ ([0-9]+)\ trace ]]; do
+    match=${BASH_REMATCH[0]}
+    witness=${m}_mbt.${BASH_REMATCH[1]}
+    count=${BASH_REMATCH[2]}
+    echo "${m}_mbt ($samples traces, $steps steps): witness ${witness#*.} reached in $count traces"
+    if [[ $count -eq 0 ]] && ! has_id "${undrivable[*]}" "$witness"; then
+      unreached+=("$witness")
+    fi
+    seen=$((seen + 1))
+    rest=${rest#*"$match"}
+  done
+  [[ $seen -gt 0 ]] || fail "${m}_mbt: quint reported no witness for the replay's traces"
+done
+
+declare -A checked=() built=()
+for m in "${models[@]}"; do
+  mapfile -t src < "$m.qnt"
+  section=""
+  claimed=""
+  docs=""
+  for line in "${src[@]}"; do
+    case $line in
+      "// Checks:"*) section=checks ;;
+      "// Holds by construction:"*) section=built ;;
+      "//" | "module "*) section="" ;;
+    esac
+    if [[ $section == checks ]]; then
+      claimed+=" ${line#//}"
+    elif [[ $section == built && $line =~ ^//\ -\ ([^:]+): ]]; then
+      rest=${BASH_REMATCH[1]}
+      while [[ $rest =~ ([A-Z]+-[0-9]+) ]]; do
+        built[${BASH_REMATCH[1]}]+="$m "
+        rest=${rest#*"${BASH_REMATCH[1]}"}
+      done
+    fi
+    if [[ $line =~ ^\ *///\ (.*) ]]; then
+      docs+=" ${BASH_REMATCH[1]}"
+    elif [[ $line =~ ^\ *invariant\ ([A-Za-z0-9_]+) ]]; then
+      name=${BASH_REMATCH[1]}
+      rest=$docs
+      while [[ $rest =~ ([A-Z]+-[0-9]+) ]]; do
+        id=${BASH_REMATCH[1]}
+        has_id "$claimed" "$id" || fail "$m: invariant $name names $id, which the header does not list under Checks"
+        checked[$id]+="$m.$name "
+        rest=${rest#*"$id"}
+      done
+      docs=""
+    else
+      docs=""
+    fi
+  done
+  rest=$claimed
+  while [[ $rest =~ ([A-Z]+-[0-9]+) ]]; do
+    [[ -n ${checked[${BASH_REMATCH[1]}]:-} ]] || fail "$m: the header lists ${BASH_REMATCH[1]} under Checks, but no invariant names it"
+    rest=${rest#*"${BASH_REMATCH[1]}"}
+  done
+done
+
+mapfile -t requirements < ../docs/engineering/requirements.md
+missing=()
+echo "Requirement accounting:"
+for line in "${requirements[@]}"; do
+  [[ $line =~ ^-\ \*\*([A-Z]+-[0-9]+) ]] || continue
+  id=${BASH_REMATCH[1]}
+  if [[ -n ${checked[$id]:-} ]]; then
+    echo "  $id: ${checked[$id]}"
+  elif [[ -n ${built[$id]:-} ]]; then
+    echo "  $id: holds by construction in ${built[$id]}"
+  elif [[ -n ${tested[$id]:-} ]]; then
+    echo "  $id: ${tested[$id]}"
+  elif has_id "${uncheckable[*]}" "$id"; then
+    echo "  $id: FINDING, no test can check it"
+  else
+    echo "  $id: NOT ACCOUNTED FOR"
+    missing+=("$id")
+  fi
+done
+[[ ${#missing[@]} -eq 0 ]] || fail "no model checks ${missing[*]}"
+[[ ${#unreached[@]} -eq 0 ]] || fail "no replay trace reaches ${unreached[*]}"

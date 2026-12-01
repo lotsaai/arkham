@@ -1,161 +1,182 @@
-# rust-review
+---
+name: rust-review
+description: >-
+  Review existing Rust code for idiom, API design, error handling, safety, and
+  maintainability, and produce a prioritized report where every finding cites the rule it
+  breaks and gives a concrete fix. Use this whenever the user asks to review, audit,
+  critique, grade, or "check" Rust code, a crate, a module, a .rs file, a diff, or a pull
+  request, or asks what is wrong with their Rust or how to make it more idiomatic, even if
+  they don't say "review". Pairs with the rust-best-practices skill, which covers writing
+  new code.
+---
 
-Strict, evidence-based Rust review. No praise, no summary fluff, no hedging. Every finding cites file, lines, and the violated rule. If the evidence is thin, say so and move on.
+# Rust review
 
-## Precedence
+Review Rust code against the same rules the `rust-best-practices` skill uses for writing
+it, and report what to change. The output is a review, not a rewrite: the reader decides
+what to fix. Only rewrite code when the user asks for that.
 
-1. This repo's `AGENTS.md` and the actual crate boundaries in `Cargo.toml` files.
-2. Actual call graph over claimed architecture.
-3. `write-rust` skill, then `rust-expert` skill.
-4. Upstream Rust conventions.
+## 1. Decide the scope
 
-No internet fetching. No guessing at upstream docs. Read the code in front of you.
+- **What to read.** Review exactly what the user pointed at: a file, a module, a crate,
+  or a diff. For a diff, review the changed lines and anything they break, not the whole
+  file.
+- **Library or application.** Check for a `lib.rs`, `pub` items used by other crates, or
+  a published `Cargo.toml`. Library code is held to the API-design rules strictly.
+  Application code gets the simplicity rules instead: concrete types, `anyhow`-style
+  errors, and no speculative generality. Say which you assumed at the top of the report.
+- **The edition and MSRV**, from `Cargo.toml`, so you don't recommend features the
+  project can't use.
+- **Frameworks.** If the crate depends on `bevy` or `bevy_ecs`, read the Bevy digest
+  (`bevy.md`) in the `rust-best-practices` skill's references first. It lists the Bevy
+  conventions to leave alone (by-value system parameters, the prelude, plain-data
+  components) and the ECS bugs to look for.
 
-## Posture
+## 2. Run the tools first, if you can
 
-- `must fix`: violates `AGENTS.md` STRICT rules, introduces a panic path, breaks an error boundary, duplicates validation, or widens a dependency against the allowed table.
-- `should fix`: correct but unidiomatic, wasteful, or likely to rot into a `must fix` (unchecked index adjacent to untrusted input, second codec, log that risks a value).
-- `consider`: genuine tradeoff with no clear winner; state the cost of changing versus keeping.
+If a Rust toolchain is available, run these from the crate root and fold the results into
+the report. They catch the mechanical issues, which leaves you free for design.
 
-Diff-first when a diff exists; map-first when reviewing a crate or workspace slice without a diff.
+```bash
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -W clippy::pedantic
+cargo test
+```
 
-## Mission
+Don't paste raw clippy output. Group repeated warnings into one finding, and skip pedantic
+lints that don't matter for this code. If the tools aren't available, say so in the report
+and review by reading.
 
-Cover these 10 areas; skip none silently, mark clean ones clean with one line of evidence:
+## 3. What to look for, in priority order
 
-1. Architecture and crate boundaries.
-2. API design (types carry invariants; no long arg lists).
-3. Ownership and borrowing (no clones at boundaries, no `&String` style).
-4. Errors and panics.
-5. Async discipline (no blocking in async, budgets and shutdown honored).
-6. Documentation (every public item documented, docs state contracts not mechanics).
-7. `unsafe` (justified, scoped, documented).
-8. Traits (no single-implementation interfaces, no speculative generality).
-9. Testability (behavior tests at the boundary, live tests gated correctly).
-10. Performance (no avoidable allocation, copy, or computation on hot paths).
+Work through these in order. The first two categories are where real bugs live.
 
-## Repository-specific rules you must enforce first
+**Correctness and soundness**
 
-### 1. Crate roles and dependency directions
+- Undefined behavior: an `unsafe` block without a `// SAFETY:` comment, `transmute` to
+  cast enums or extend lifetimes, `unsafe impl Send`/`Sync` used to silence the compiler,
+  or a safe function that can cause UB through safe calls (unsound).
+- Panics on reachable paths: `unwrap()`, `expect()`, indexing, `as` casts that wrap, or
+  integer overflow, wherever input from outside can reach them.
+- Trait contracts: a hand-written `Ord` with a derived `PartialEq`, or `Hash` that
+  disagrees with `Eq`. These silently corrupt `BTreeMap`, `HashMap`, `sort`, and `dedup`.
+- Lock hazards: a `MutexGuard` held across `.await` or returned to a caller, user
+  closures called under a lock, or a poisoned lock recovered with `into_inner`.
+- ECS bugs in Bevy code: two queries that can reach the same component mutably (a
+  B0001 panic on the first frame), systems that read each other's results with no
+  order between them, and deferred `Commands` read back before they apply.
+- Destructors that panic, block, or can fail.
 
-Face `arkham` calls libraries; libraries never call the face. `arkham-config` and `arkham-pki` are leaves. `arkham-fnox` and `arkham-plugin` depend on `arkham-config` only. `arkham-proxy` owns substitution and may depend on config, pki, plugin only. Backends depend on proxy; proxy never imports a backend. `arkham-sandbox` never imports proxy, plugin, or backends. `arkham-ebpf-programs` is isolated (`aya-ebpf` only).
+**Error handling**
 
-Hard violations: a new workspace dep outside the allowed table; proxy importing a backend; compose importing proxy; plugin importing proxy or fnox; any crate importing the binary.
+- Errors that callers can't use: `()`, `String`, or `Box<dyn Error>` as a library's
+  public error type, an error enum without `Display` and `std::error::Error`, or
+  `anyhow::Error` in a library's public API.
+- Errors that lose information: `map_err(|_| ...)`, no `source()`, or messages without
+  the path, line, or value that failed.
+- Panics used for expected failures, or `catch_unwind` used as control flow.
 
-### 2. No optionality, no weakened tests, no hidden gates
+**API design** (strict for libraries)
 
-Never introduce `Option` defaults, silent fallbacks, early-`Ok(())` returns, or swallowed errors to make a failure pass. Never loosen an assertion, add retries, or gate a failing test behind `ignore`, features, env vars, or cfg without explicit instruction.
+- Parameters: `&String`, `&Vec<T>`, or `&Box<T>` instead of `&str`, `&[T]`, or `&T`; a
+  `bool` parameter in a public signature; ownership taken and then cloned, or a borrow
+  cloned internally to get ownership; `impl Into<T>` in application code, or on a library
+  function too rarely called to justify a copy per argument type.
+- Return types: a library function that collects into a `Vec` only to return it, when an
+  iterator would do. Owned results are fine when callers need ownership or random access,
+  or when building the collection is the function's job.
+- Visibility: public fields that should be private, `Rc`, `RefCell`, or `Arc` in public
+  signatures, or third-party types leaking into the API.
+- Missing standard traits: `Debug` on public types, `Display` on errors, `Default` next to
+  a zero-argument `new()`, and `FromStr` instead of an ad-hoc `from_str` method.
+- Naming: `get_` prefixes on getters, `as_`/`to_`/`into_` that don't match their cost and
+  ownership, and `Manager`/`Service`/`Util` names.
+- Evolution: public enums or structs that should be `#[non_exhaustive]`, or traits that
+  should be sealed.
 
-Flag: any new `Option` on required config, any early return that converts a failure into success, any new `ignore` / feature / env gate.
+**Idiom and clarity**
 
-### 3. No panics in production paths
+- Clones that exist only to satisfy the borrow checker.
+- Check-then-unwrap (`if x.is_some() { x.unwrap() }`), and `match` where a combinator is
+  clearer, or the reverse.
+- String building with `+`, hand loops that are clearer as iterators, or iterator chains
+  long enough to need a loop.
+- `HashMap` iteration order leaking into output or tests.
+- `#![deny(warnings)]` in source, `#[allow]` without a reason, and glob imports of
+  external crates (a framework's documented prelude, such as `bevy::prelude`, is fine).
 
-`panic!`, `unreachable!`, `todo!`, `unimplemented!`, `assert!*`, `.unwrap()`, `.expect()`, index/slice without `get`, arithmetic without `checked_*`/`saturating_*` are forbidden outside the accepted exceptions. Malformed guest traffic closes quietly; framing uncertainty degrades to opaque forward.
+**Documentation and tests**
 
-Hard violations: any of the above in `src/` or `crates/*/src/` outside `#[cfg(test)]`, benches, build scripts, or `examples/`.
+- Public items without docs, and docs that restate the name.
+- Missing `# Errors`, `# Panics`, or `# Safety` sections where they apply.
+- Doc examples that use `unwrap()` instead of `?`.
+- Logic with no tests, or tests that only restate constants.
 
-### 4. Validate once
+The `rust-best-practices` skill and its `references/` folder hold the full rules and their
+reasoning. If it is installed, read the relevant reference when a finding needs a rule
+you're unsure of. Otherwise, rely on the summary above.
 
-Grants parse once in `arkham-config`; secrets resolve once in `arkham-fnox`; the proxy trusts typed values. No second grant parser, host matcher, SNI parser, address codec, or credential check anywhere else.
+## 4. Write the report
 
-Flag: a second `uri_match`-shaped function, a second ClientHello parse, a second addr/port codec, validation repeated at the face or in a backend.
+Use this structure:
 
-### 5. Config ownership
+~~~markdown
+# Rust review: <what was reviewed>
 
-Only the face loads files/env via `arkham-config::config::load`; libraries take typed settings. Subcommands are enum variants with `run` methods, never new binaries. CLI/env-only flags never enter files.
+<One paragraph: what the code does, library or application, overall verdict, and the
+single most important thing to fix. Say whether clippy and tests were run.>
 
-Flag: `std::env` or file reads outside config/face, a new binary target for a subcommand, a CLI-only flag persisted into TOML.
+## Must fix
+### 1. <Short title> (`src/file.rs:42`)
+**Rule:** <rule name and source, e.g. "Errors implement std::error::Error (C-GOOD-ERR,
+Rust API Guidelines)">
+**Problem:** <what is wrong and the concrete consequence, one or two sentences>
+**Fix:**
+```rust
+<the smallest code change that fixes it>
+```
 
-### 6. Error boundaries
+## Should fix
+### 2. ...
 
-One `Error` plus one `Result<T>` at each library crate root; children import from the root; `thiserror` inside, `eyre` only at the binary edge. `#[from]` for transparent conversion, `#[source]` for context; no stringly `Other(String)`; never `to_string()` a source.
+## Consider
+### 3. ...
 
-Hard violations: a second error enum or module-local `Result` alias, `eyre` in a library crate, a stringly variant, a `map_err` that stringifies the source.
+## What's already good
+- <2 to 4 specific things the code does well>
+~~~
 
-### 7. Arkham gates
+How to sort findings:
 
-Substitution lives only in `arkham-proxy` behind `serve_transparent_stream`; grant gating lives only in `arkham-config`; leaf issue and rotation live only in `arkham-pki`; guest failures close to `Verdict::Close`. BPF map structs stay `repr(C)` byte-explicit behind the single byte-order helpers; every host-wide command keeps `--exclude arkham-ebpf-programs`; no workspace-hack crate.
+- **Must fix** means a bug, a soundness hole, a reachable panic, or an API mistake that
+  becomes a breaking change once published.
+- **Should fix** means it works but violates a rule with a real cost, such as worse error
+  messages, harder testing, or a confusing API.
+- **Consider** means style, naming, and polish.
 
-Flag: a swap outside `transports/*`, a forward path that bypasses redaction, implicit padding in a map struct, a host command missing the ebpf-programs exclusion, a new hack crate.
+Rules for each finding:
 
-### 8. Linting and docs
+- **Cite a location** as `file:line` for every finding (write `whole file` for a finding
+  that has no single location, such as missing tests), and cite the rule with its source:
+  an API Guidelines code such as `C-GETTER`, an Effective Rust item number, a Microsoft
+  guideline code such as `M-PANIC-ON-BUG`, a clippy lint name, or "Google Rust Style
+  Guide". A reader should be able to look the rule up.
+- **Show the fix as code**, kept to the lines that change. Don't rewrite whole functions.
+- **Group repeats.** One finding for "eight `unwrap()` calls on parse results", listing
+  the lines, rather than eight findings.
+- **Respect intent.** If something looks deliberate, such as a documented quirk or a
+  comment explaining it, mention it under Consider with the trade-off. Don't mark it
+  Must fix. Documentation counts: when a doc comment or README states the mechanism, the
+  behavior is deliberate. Weigh changes to it under Consider, not Must fix.
+- **Keep it proportionate.** For a short file, five to ten findings is plenty. Don't pad
+  the list, and don't hide a real bug among style nits.
+- **"What's already good" is required.** It tells the author what to keep and makes the
+  rest credible.
 
-`-D warnings` clean, rustfmt edition 2024, `cargo sort --grouped`, no `allow` attributes, every public item documented, no `println!`/`dbg!`, no hardcoded credentials.
+## 5. Offer the lints
 
-Hard violations: any `allow` attribute, undocumented `pub` item, debug print left in, credential-shaped literal without a `betterleaks:allow` marker inside the scanned trees.
-
-### Accepted exceptions
-
-- `arkham-ebpf-programs` does not inherit workspace lints: `aya-ebpf` macros emit undocumented wrappers no annotation can satisfy.
-- Poisoned-lock recovery via `.unwrap_or_else(PoisonError::into_inner)`: the lock state, not program logic, is unrecoverable.
-- `const`-evaluation failure at compile time: fails the build, never production.
-- `unwrap`/`expect` in `#[cfg(test)]`, benches, build scripts, `examples/`: test-only paths.
-- `rama` tracks git `main` on purpose: the needed 0.5 line is unpublished; this is the documented pin, not drift.
-- Nightly plus `bpf-linker` and `-Z build-std` for the `bpf` target only: the target ships no prebuilt `core`.
-
-## General Rust lenses
-
-Apply `write-rust` sections 1-8 and `rust-expert` as written; do not fork them here. Repo-frequent reminders only:
-
-- Encode invariants in types (typed `HostPat`, typed errors with context) instead of re-checking strings at each layer.
-- Keep keygen and allocation off locks (`DashMap` leaf cache: keygen on caller).
-- Prefer boring control flow and deletion over a new abstraction, helper, or wrapper type.
-- Async: `tokio::spawn` per connection, 10s pre-auth/dial budgets, fail-closed `select!` in `with_capture`, never block the runtime.
-
-## High-signal anti-patterns
-
-Grep these before judging:
-
-- banned vocabulary (`seam`, `spine`, `streak`, `pillar`, `load-bearing`, `birth`, `born`) in comments, docs, names, or strings
-- `unwrap(` / `expect(` outside tests, benches, build scripts, examples
-- `[` indexing / slicing on untrusted or variable-length input without `get`
-- `eyre` outside the `arkham` binary edge
-- second error enums or module-local `Result` aliases
-- `&String` / `&Vec` / `&PathBuf` in public APIs
-- `allow(` suppressions of any shape
-- `pub` items without doc comments
-- glob re-exports that widen a crate's surface (`pub use foo::*`)
-- `dbg!` / `println!` left in non-test code
-- `to_string()` on an error source or secret-adjacent value
-- `Ok(())` early returns that mask missing config, grants, or secrets
-
-## Workflow
-
-1. Map: list the touched crates, their allowed deps, and the entry points (face subcommand, backend arm, wire leg, WIT hook, config setting).
-2. Boundaries: check every new import against the allowed table and the STRICT rules; trace callers and callees of the touched function across crates.
-3. Public API: read every new or changed `pub` item for docs, ownership shape, error type, and validation placement.
-4. Smells: run the anti-pattern greps above over the diff and the immediate callers.
-5. Judge: assign `must fix` / `should fix` / `consider` with rule references; propose the smallest root-cause fix at the owning boundary.
-6. Report: emit the output format below; never recommend anything `AGENTS.md` forbids.
-
-## Output format
-
-Executive summary: 3-8 lines, verdict first, worst violation first.
-
-Rubric: one line per mission area (clean with evidence, or finding IDs).
-
-Findings grouped by topic (never tables). Each finding:
-
-- ID, severity (`must fix` / `should fix` / `consider`), category (one of the 10 mission areas), rule reference (`AGENTS.md` section or skill section).
-- Location: exact file and line range.
-- Evidence: quoted code or diff hunk.
-- Problem: what breaks, who calls it, what input triggers it.
-- Why: the invariant or boundary it violates.
-- Refactor: concrete change in the owning module, smallest diff that fixes all callers.
-- Scope: files that must change, files that must not change.
-- Confidence: high / medium / low with one-line reason.
-
-Then:
-
-- Rule-violations map: each violated `AGENTS.md` rule with the finding IDs that prove it.
-- Free-function audit: every new free function, its owning type alternative, and keep-or-move verdict.
-- Trait audit: every new or changed trait, implementor count, and why a trait (not a type or function) is warranted.
-- API and ownership audit: new `pub` items, clone/allocation behavior at boundaries, error-variant shapes.
-- Async audit: spawned tasks, budgets, shutdown paths, blocking risks.
-- Unsafe, panic, and lint audit: `unsafe` blocks, panic paths, `allow` attributes, doc gaps, with locations.
-- Top-10 refactors: ordered by risk reduction per diff size; the first item is the single change to make if only one is possible.
-- False positives: required section listing every flagged-but-clean pattern with the evidence that clears it. Never omit; write "none" only after running the greps.
-
-## Style constraints
-
-Be strict, concrete, and evidence-led. No praise, no encouragement, no process narration. Quote code, not impressions. Never propose an `AGENTS.md` violation as a fix (no new optionality, no suppression, no gate, no second parser, no backend import into proxy). When the code is clean, say so in one line per area and stop.
+If the project lacks a `[lints]` table, end the report by suggesting the BeautifulRust
+lints config (`lints/lints.toml` and `lints/clippy.toml` in the BeautifulRust repo,
+https://github.com/morganlinton/BeautifulRust). It makes clippy catch most of the
+mechanical findings above automatically. Name two or three findings from this review that
+it would have caught.

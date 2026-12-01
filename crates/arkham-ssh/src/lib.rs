@@ -60,6 +60,7 @@ impl Route for SshRoute {
 
 #[cfg(test)]
 mod tests {
+  use std::collections::BTreeMap;
   use std::path::PathBuf;
 
   use arkham_config::{HostPat, ProxyCfg, SshScope};
@@ -73,8 +74,10 @@ mod tests {
         handoff_socket: None,
         handoff_uid: None,
         ca_file: None,
+        state_dir: None,
         root_certs: Vec::new(),
         handshake_timeout_secs: 10,
+        resolve: BTreeMap::new(),
         ssh_host_key: None,
         ssh_known_hosts: None,
       },
@@ -92,8 +95,8 @@ mod tests {
       allow: vec![SshScope {
         host: HostPat::Exact("git.example".to_string()),
         port: 22,
-        identity: PathBuf::from("/arkham/grants/rules.d/t.identity"),
-        guest_key: PathBuf::from("/arkham/grants/rules.d/t.guest_key"),
+        identity: PathBuf::from("/etc/arkham/ssh/t.identity").into(),
+        guest_key: PathBuf::from("/etc/arkham/ssh/t.guest_key").into(),
       }],
     }]);
     let routes = Ssh.routes(&config, &[]).unwrap();

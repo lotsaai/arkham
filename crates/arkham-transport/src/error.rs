@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::result::Result as StdResult;
 use std::time::Duration;
 
+use arkham_config::Material;
 use rustls::Error as RustlsError;
 
 /// Every way the shared transport layer fails: leaf minting, the TLS legs,
@@ -27,11 +28,11 @@ pub enum Error {
     /// Identity being minted.
     identity: String,
   },
-  /// A file cannot be read.
-  #[error("read {path}: {source}", path = path.display())]
-  ReadFile {
-    /// File that could not be read.
-    path: PathBuf,
+  /// Key or certificate material cannot be read.
+  #[error("read {material}: {source}")]
+  ReadMaterial {
+    /// Material that could not be read.
+    material: Material,
     /// Underlying I/O failure.
     #[source]
     source: IoError,
@@ -39,6 +40,13 @@ pub enum Error {
   /// Minting refuses an empty value.
   #[error("cannot mint a decoy for an empty value")]
   MintEmpty,
+  /// A token response carries a refresh token for a grant that names no
+  /// fnox key to keep it in, or no env name to derive its decoy from.
+  #[error("grant `{label}`: refresh token issued, but the grant names no fnox key or env name for it")]
+  RefreshUnbound {
+    /// Grant label.
+    label: String,
+  },
   /// A budget is too large to set a deadline from now.
   #[error("a {budget:?} budget overflows the clock")]
   DeadlineOverflow {
@@ -129,26 +137,26 @@ pub enum Error {
     #[source]
     source: IoError,
   },
-  /// A guest certificate chain does not parse.
-  #[error("certificate {path}: {source}", path = path.display())]
+  /// A client certificate chain does not parse.
+  #[error("certificate {material}: {source}")]
   GuestCertificate {
-    /// Chain file that failed to parse.
-    path: PathBuf,
+    /// Chain that failed to parse.
+    material: Material,
     /// Underlying parse failure.
     #[source]
     source: Box<dyn StdError + Send + Sync>,
   },
-  /// A guest chain file holds no certificates.
-  #[error("`{path}` holds no certificates", path = path.display())]
+  /// A client chain holds no certificates.
+  #[error("{material} holds no certificates")]
   EmptyChain {
-    /// Chain file that holds nothing.
-    path: PathBuf,
+    /// Chain that holds nothing.
+    material: Material,
   },
   /// A client key does not parse.
-  #[error("key {path}: {source}", path = path.display())]
+  #[error("key {material}: {source}")]
   ClientKey {
-    /// Key file that failed to parse.
-    path: PathBuf,
+    /// Key that failed to parse.
+    material: Material,
     /// Underlying parse failure.
     #[source]
     source: Box<dyn StdError + Send + Sync>,
@@ -187,16 +195,16 @@ pub enum Error {
     protocol: &'static str,
   },
   /// The configured client identity is empty.
-  #[error("client identity `{path}` is empty", path = path.display())]
+  #[error("client identity {material} is empty")]
   EmptyClientIdentity {
-    /// Identity cert file that is empty.
-    path: PathBuf,
+    /// Identity certificate that is empty.
+    material: Material,
   },
   /// The client identity does not build.
-  #[error("client identity `{path}`: {source}", path = path.display())]
+  #[error("client identity {material}: {source}")]
   ClientIdentity {
-    /// Identity cert file that failed.
-    path: PathBuf,
+    /// Identity certificate that failed.
+    material: Material,
     /// Underlying build failure.
     #[source]
     source: RustlsError,
@@ -218,6 +226,13 @@ pub enum Error {
   /// The mTLS leaf does not build.
   #[error("mtls leaf: {source}")]
   MtlsLeaf {
+    /// Underlying build failure.
+    #[source]
+    source: RustlsError,
+  },
+  /// The crypto provider supports none of the default TLS versions.
+  #[error("tls protocol versions: {source}")]
+  TlsVersions {
     /// Underlying build failure.
     #[source]
     source: RustlsError,
@@ -247,6 +262,16 @@ pub enum Error {
   /// The system trust store holds no certificates.
   #[error("sslrootcert system store holds no certificates")]
   EmptySystemStore,
+  /// A minted pair could not be persisted.
+  #[error("writing minted pairs: {source}")]
+  MintPersist {
+    /// Underlying write failure.
+    #[source]
+    source: Box<dyn StdError + Send + Sync>,
+  },
+  /// The sandbox was destroyed before issuance completed.
+  #[error("mint store is closed")]
+  MintClosed,
   /// A protocol crate's own wire failure after both legs settled.
   #[error("{protocol}: {source}")]
   Protocol {

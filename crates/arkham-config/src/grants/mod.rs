@@ -9,7 +9,9 @@ mod resolve;
 mod scope;
 
 #[cfg(test)]
+mod requirement_gaps;
+#[cfg(test)]
 mod tests;
 
-pub use resolve::{ConnectionRule, Grant, ResolvedConfig, TlsRow, apply_guest_tls, decoy_for_rule, downstream_covers, resolve, uri_match};
+pub use resolve::{ConnectionRule, Grant, ResolvedConfig, TlsRow, apply_guest_tls, downstream_covers, resolve, uri_match};
 pub use scope::{Credential, EndpointScope, GuestTlsMode, HostPat, RootCert, Scheme, SshScope};

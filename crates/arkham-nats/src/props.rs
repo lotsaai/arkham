@@ -13,7 +13,7 @@ use proptest::test_runner::TestRunner;
 use secrecy::SecretString;
 
 use crate::config::{NatsScope, NatsSeed};
-use crate::fixture::{mint_user, nats_scope};
+use crate::fixture::nats_scope;
 use crate::machine::{self, MAX_COMMAND as NATS_MAX_COMMAND, Nats};
 use crate::transport::server_info;
 use arkham_test_support::{CutPend, feed_parts};
@@ -52,7 +52,7 @@ fn nats_leg(leg: NatsLeg) -> Nats {
   match leg {
     NatsLeg::DownSwap => Nats::downstream(&grants, "nats", true),
     NatsLeg::DownClear => Nats::downstream(&grants, "nats", false),
-    NatsLeg::Up => Nats::upstream(&grants, "nats"),
+    NatsLeg::Up => Nats::upstream(),
   }
 }
 
@@ -147,8 +147,8 @@ fn nats_client_message() -> impl Strategy<Value = Vec<u8>> {
   ]
 }
 
-/// Server frames that keep the leg open. The real password appears only
-/// where the leg redacts it, or as a proper prefix inside a payload.
+/// Server frames that keep the leg open, some carrying the real password
+/// or a prefix of it.
 fn nats_server_message() -> impl Strategy<Value = Vec<u8>> {
   prop_oneof![
     nats_word().prop_map(|id| format!("INFO {{\"server_id\":\"{id}\",\"tls_required\":true}}\r\n").into_bytes()),
@@ -168,32 +168,6 @@ fn nats_server_message() -> impl Strategy<Value = Vec<u8>> {
     }),
     (nats_word(), 1u16..1000).prop_map(|(subject, sid)| nats_counted(&format!("MSG {subject} {sid}"), false, NATS_FAKE.as_bytes())),
   ]
-}
-
-/// Where the real password sits in a server frame.
-#[derive(Clone, Debug)]
-enum NatsSecret {
-  /// Inside a delimited line: redacted to the decoy.
-  Line { info: bool, pre: String, post: String },
-  /// Inside a counted payload: the leg closes.
-  Payload { headers: bool, pre: Vec<u8>, post: Vec<u8> },
-  /// As a MSG subject: the leg closes.
-  Subject { sid: u16 },
-}
-
-fn nats_secret_frame(place: &NatsSecret) -> Vec<u8> {
-  match place {
-    NatsSecret::Line { info: true, pre, post } => format!("INFO {{\"server_id\":\"{pre}{NATS_REAL}{post}\"}}\r\n").into_bytes(),
-    NatsSecret::Line { info: false, pre, post } => format!("-ERR '{pre}{NATS_REAL}{post}'\r\n").into_bytes(),
-    NatsSecret::Payload { headers, pre, post } => {
-      let mut payload = pre.clone();
-      payload.extend_from_slice(NATS_REAL.as_bytes());
-      payload.extend_from_slice(post);
-      let verb = if *headers { "HMSG" } else { "MSG" };
-      nats_counted(&format!("{verb} orders 1"), *headers, &payload)
-    }
-    NatsSecret::Subject { sid } => nats_counted(&format!("MSG {NATS_REAL} {sid}"), false, b"hi"),
-  }
 }
 
 fn nats_runner(name: &'static str) -> TestRunner {
@@ -258,7 +232,7 @@ where
 
 /// Any cut of an accepted NATS stream, including one byte at a time,
 /// matches one shot. A cleartext server leg changes nothing; a TLS one
-/// swaps each decoy CONNECT; guest-bound bytes never hold the real password.
+/// swaps each decoy CONNECT; server bytes reach the guest unchanged.
 #[tokio::test]
 async fn prop_nats_split_output_is_identical() {
   drive(
@@ -279,50 +253,7 @@ async fn prop_nats_split_output_is_identical() {
       prop_assert_eq!(count_bytes(&swapped.out, format!("\"pass\":\"{NATS_REAL}\"").as_bytes()), decoys);
       prop_assert_eq!(swapped.hits, decoys);
       let up = nats_splits_match(NatsLeg::Up, &server, &nats_cuts(&cuts, &server)).await?;
-      prop_assert!(
-        !contains_bytes(&up.out, NATS_REAL.as_bytes()),
-        "the real password reached the guest"
-      );
-      Ok(())
-    },
-  )
-  .await;
-}
-
-/// The real password stays out of guest-bound NATS output for every cut.
-/// A line carries the decoy instead; a payload or subject closes the leg.
-#[tokio::test]
-async fn prop_nats_guest_output_hides_the_real_password() {
-  drive(
-    concat!(module_path!(), "::prop_nats_guest_output_hides_the_real_password"),
-    (
-      prop_oneof![
-        (any::<bool>(), nats_word(), nats_word()).prop_map(|(info, pre, post)| NatsSecret::Line { info, pre, post }),
-        (any::<bool>(), nats_payload(), nats_payload()).prop_map(|(headers, pre, post)| NatsSecret::Payload { headers, pre, post }),
-        (1u16..1000).prop_map(|sid| NatsSecret::Subject { sid }),
-      ],
-      proptest::collection::vec(nats_server_message(), 0..3),
-      proptest::collection::vec(any::<usize>(), 0..6),
-    ),
-    |(place, lead, cuts)| async move {
-      let mut data = lead.concat();
-      data.extend(nats_secret_frame(&place));
-      let scaled = nats_cuts(&cuts, &data);
-      let runs = nats_runs(NatsLeg::Up, &data, &scaled).await;
-      for run in &runs {
-        prop_assert!(
-          !contains_bytes(&run.out, NATS_REAL.as_bytes()),
-          "the real password reached the guest"
-        );
-      }
-      if matches!(place, NatsSecret::Line { .. }) {
-        let once = nats_splits_match(NatsLeg::Up, &data, &scaled).await?;
-        prop_assert!(contains_bytes(&once.out, NATS_FAKE.as_bytes()), "the line lost its decoy");
-      } else {
-        for run in &runs {
-          prop_assert!(run.closed, "a frame holding the real password stayed open");
-        }
-      }
+      prop_assert_eq!(&up.out, &server, "server bytes changed on the way to the guest");
       Ok(())
     },
   )
@@ -353,7 +284,6 @@ async fn prop_nats_info_cut_leaves_the_rest_unread() {
       let stream = [info.as_slice(), tail.as_slice()].concat();
       let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut % stream.len()).collect();
       cuts.push(info.len().saturating_add(past_newline));
-      let expected = run_nats(NatsLeg::Up, &info, &[]).await.out;
       let mut reader = CutPend::new(stream, &cuts);
       let mut up = nats_leg(NatsLeg::Up);
       let mut down = nats_leg(NatsLeg::DownSwap);
@@ -362,11 +292,7 @@ async fn prop_nats_info_cut_leaves_the_rest_unread() {
       let Some(mut rest) = opened else {
         return Err(TestCaseError::fail("the INFO reader closed"));
       };
-      prop_assert_eq!(&guest, &expected, "cut INFO reached the guest differently");
-      prop_assert!(
-        !contains_bytes(&guest, NATS_REAL.as_bytes()),
-        "INFO carried the real password to the guest"
-      );
+      prop_assert_eq!(&guest, &info, "cut INFO reached the guest changed");
       rest.extend_from_slice(reader.data.get(reader.at..).unwrap_or_default());
       prop_assert_eq!(&rest, &tail, "bytes past INFO were consumed or lost");
       if handshake.is_none() {
@@ -499,7 +425,7 @@ fn user_key(bytes: [u8; 32]) -> Result<UserKey, TestCaseError> {
   let pair = nkeys::KeyPair::new_from_raw(nkeys::KeyPairType::User, bytes).map_err(|_source| TestCaseError::fail("user key"))?;
   let raw = pair.seed().map_err(|_source| TestCaseError::fail("user seed"))?;
   let public = pair.public_key();
-  let seed = NatsSeed::from_seed(SecretString::from(raw.clone())).map_err(|_source| TestCaseError::fail("parsed seed"))?;
+  let seed = NatsSeed::from_seed(&SecretString::from(raw.clone())).map_err(|_source| TestCaseError::fail("parsed seed"))?;
   Ok(UserKey { raw, seed, public })
 }
 
@@ -534,7 +460,7 @@ fn info_line(nonce: &str) -> Vec<u8> {
 }
 
 async fn arm_nonce(grants: &NatsScope, nonce: &str) -> Result<Nats, TestCaseError> {
-  let mut up = Nats::upstream(grants, "nats");
+  let mut up = Nats::upstream();
   let mut down = Nats::downstream(grants, "nats", true);
   let info = info_line(nonce);
   let (out, _, closed) = feed_parts(&mut up, &info, &[]).await;
@@ -544,7 +470,7 @@ async fn arm_nonce(grants: &NatsScope, nonce: &str) -> Result<Nats, TestCaseErro
 }
 
 async fn arm_absent(grants: &NatsScope) -> Nats {
-  let mut up = Nats::upstream(grants, "nats");
+  let mut up = Nats::upstream();
   let mut down = Nats::downstream(grants, "nats", true);
   let info = b"INFO {\"server_id\":\"N1\"}\r\n";
   let (out, _, closed) = feed_parts(&mut up, info, &[]).await;
@@ -768,82 +694,6 @@ async fn prop_nats_tampered_signed_connect_is_forwarded() {
       prop_assert!(!contains_bytes(&out, real.public.as_bytes()), "the real public key was written");
       prop_assert!(!contains_bytes(&out, real_jwt.as_bytes()), "the real jwt was written");
       Ok(())
-    },
-  )
-  .await;
-}
-
-/// Server bytes, cut anywhere, agree. Guest-bound output never carries the real seed, JWT, or public key.
-/// The user-JWT kind hides the real public key in a payload, not only the real JWT.
-#[tokio::test]
-async fn prop_nats_guest_output_hides_signed_material() {
-  let (fake_raw, fake) = mint_user();
-  let (real_raw, real) = mint_user();
-  let fake_jwt = prop_user_jwt(&fake.public);
-  let real_jwt = prop_user_jwt(&real.public);
-  let fake_public = fake.public.clone();
-  let real_public = real.public.clone();
-  let nkey = nats_scope(
-    &format!("nats://nkey:{fake_raw}@{NATS_HOST}:{NATS_PORT}"),
-    &format!("tls://nkey:{real_raw}@nats.upstream:{NATS_PORT}"),
-  );
-  let jwt = nats_scope(
-    &format!("nats://creds:{fake_raw}:{fake_jwt}@{NATS_HOST}:{NATS_PORT}"),
-    &format!("tls://creds:{real_raw}:{real_jwt}@nats.upstream:{NATS_PORT}"),
-  );
-  drive(
-    concat!(module_path!(), "::prop_nats_guest_output_hides_signed_material"),
-    (
-      any::<bool>(),
-      any::<bool>(),
-      any::<bool>(),
-      nats_word(),
-      nats_word(),
-      proptest::collection::vec(any::<usize>(), 0..6),
-    ),
-    move |(jwt_kind, payload, hide_public, pre, post, cuts)| {
-      let grants = if jwt_kind { jwt.clone() } else { nkey.clone() };
-      let real_raw = real_raw.clone();
-      let real_public = real_public.clone();
-      let real_jwt = real_jwt.clone();
-      let fake_public = fake_public.clone();
-      let fake_jwt = fake_jwt.clone();
-      async move {
-        let (secret, decoy_value) = if jwt_kind && !hide_public {
-          (real_jwt.as_str(), fake_jwt.as_str())
-        } else {
-          (real_public.as_str(), fake_public.as_str())
-        };
-        let frame = if payload {
-          let mut body = pre.into_bytes();
-          body.extend_from_slice(secret.as_bytes());
-          body.extend_from_slice(post.as_bytes());
-          nats_counted("MSG orders 1", false, &body)
-        } else {
-          format!("-ERR '{pre}{secret}{post}'\r\n").into_bytes()
-        };
-        let mut once_up = Nats::upstream(&grants, "nats");
-        let mut split_up = Nats::upstream(&grants, "nats");
-        let once = feed_parts(&mut once_up, &frame, &[]).await;
-        let split = feed_parts(&mut split_up, &frame, &nats_cuts(&cuts, &frame)).await;
-        for run in [&once, &split] {
-          prop_assert!(!contains_bytes(&run.0, real_raw.as_bytes()), "guest output carried the real seed");
-          prop_assert!(!contains_bytes(&run.0, real_jwt.as_bytes()), "guest output carried the real jwt");
-          prop_assert!(
-            !contains_bytes(&run.0, real_public.as_bytes()),
-            "guest output carried the real public key"
-          );
-        }
-        if payload {
-          prop_assert!(once.2 && split.2, "a payload holding the real value stayed open");
-        } else {
-          prop_assert_eq!(&once.0, &split.0);
-          prop_assert_eq!(once.1, split.1);
-          prop_assert!(!once.2 && !split.2, "a redacted line closed");
-          prop_assert!(contains_bytes(&once.0, decoy_value.as_bytes()), "the decoy was not written");
-        }
-        Ok(())
-      }
     },
   )
   .await;

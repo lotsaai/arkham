@@ -1,26 +1,20 @@
 //! Shared types and helpers for tool configuration adaptation.
 
-use arkham_config::GuestTlsMode;
-use arkham_config::{HostSshCfg, HostTlsCfg, IfMissing, RewriteFormat};
+use arkham_config::{
+  Error as ConfigError, GuestTlsMode, Held, HostSshCfg, HostTlsCfg, IfMissing, Material, Origin, RewriteFormat, RuleCfg,
+};
 use arkham_paths::slug;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use secrecy::SecretString;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Tool configuration adaptation failure.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-  /// Grant serialization failed.
-  #[error("serializing a grant fragment: {source}")]
-  SerializeFragment {
-    /// Serialization failure.
-    #[source]
-    source: toml::ser::Error,
-  },
   /// Decoy serialization failed.
   #[error("serializing a decoy document: {source}")]
   SerializeDecoy {
@@ -49,6 +43,9 @@ pub enum Error {
   /// A byte rewrite position is outside its input.
   #[error("file rewrite position is outside the input")]
   RewriteBounds,
+  /// The directory holding a tool config does not resolve.
+  #[error(transparent)]
+  Origin(Box<ConfigError>),
 }
 
 /// Result of tool configuration adaptation.
@@ -59,26 +56,29 @@ impl Error {
   #[must_use]
   pub fn registration_summary(&self) -> &'static str {
     match self {
-      Self::SerializeFragment { .. } | Self::SerializeDecoy { .. } => "session files could not be prepared",
-      Self::RewriteInvalid { .. } | Self::SourceInvalid { .. } | Self::RewriteBounds => "configuration could not be read",
+      Self::SerializeDecoy { .. } => "session files could not be prepared",
+      Self::RewriteInvalid { .. } | Self::SourceInvalid { .. } | Self::RewriteBounds | Self::Origin(_) => "configuration could not be read",
     }
   }
 }
 
-/// Container path the grant layer mounts at in the arkham service. Fragments
-/// name blobs under it; host and container serve resolve the same entries
-/// because the state dir mounts there.
-pub const GRANTS_STATE_DIR: &str = "/arkham/grants";
+/// Origin of a rule an adapter derives from `source`: the file, read by its
+/// own canonical directory.
+///
+/// # Errors
+///
+/// Returns [`Error::Origin`] when the directory holding `source` does not
+/// resolve.
+pub fn origin(source: &Path) -> Result<Origin> {
+  Origin::direct(source).map_err(|source| Error::Origin(Box::new(source)))
+}
 
-/// Name client cert, key, and CA blobs on a [`HostTlsCfg`]. Absent materials stay unset.
+/// The client cert, key, and CA an adapter read from a tool config, held in
+/// memory on a [`HostTlsCfg`] under names derived from `label`. Absent
+/// materials stay unset. Nothing is written anywhere.
 #[must_use]
-pub fn materialize_client_tls(
-  label: &str,
-  client_pair: Option<(Vec<u8>, Vec<u8>)>,
-  root_cert: Option<Vec<u8>>,
-) -> (HostTlsCfg, Vec<(String, Vec<u8>)>) {
+pub fn held_client_tls(label: &str, client_pair: Option<(Vec<u8>, Vec<u8>)>, root_cert: Option<Vec<u8>>) -> HostTlsCfg {
   let (client_cert, client_key) = client_pair.unzip();
-  let mut materialized = Vec::new();
   let mut tls = HostTlsCfg {
     client_cert: None,
     client_key: None,
@@ -97,26 +97,18 @@ pub fn materialize_client_tls(
     (root_cert, "ca.crt", &mut tls.root_cert),
   ] {
     let Some(bytes) = bytes else { continue };
-    let name = format!("{label}.{suffix}");
-    *slot = Some(blob_path(&name));
-    materialized.push((name, bytes));
+    *slot = Some(Material::Held(Held::new(format!("{label}.{suffix}"), bytes)));
   }
-  (tls, materialized)
+  tls
 }
 
-fn blob_path(name: &str) -> PathBuf {
-  PathBuf::from(format!("{GRANTS_STATE_DIR}/rules.d/{name}"))
-}
-
-/// A tool config rewrite mapped onto its grant fragment and decoy twin.
+/// A tool config rewrite mapped onto its derived rules and decoy twin.
 #[derive(Debug)]
 pub struct RewriteAdapted {
-  /// Grant fragment TOML, holding the real credential.
-  pub fragment: String,
+  /// Derived rules by label, holding the real credential in memory.
+  pub rules: Vec<(String, RuleCfg)>,
   /// Decoy config for the agent: same endpoints, arkham CA, guest pair.
   pub decoy: String,
-  /// Blobs to write beside the fragment: `(file name, bytes)`.
-  pub materialized: Vec<(String, Vec<u8>)>,
   /// Extra agent-side decoy files beyond the document (ssh: the decoy
   /// private key and the decoy `known_hosts`), mounted read-only at their
   /// container paths. Written under the rewrite files dir by `name`.
@@ -134,11 +126,10 @@ pub struct DecoyFile {
   pub container: String,
 }
 
-/// A derived rule, minus the label: what both adapters hand the TOML
-/// serializer. Serialization escapes every string the way TOML requires, so
-/// no hand-rolled escaping exists anywhere on this path.
-#[derive(Debug, Serialize)]
-pub struct GrantFragment {
+/// A derived rule, minus the label: the fields an adapter states. Every
+/// other rule field keeps its default.
+#[derive(Debug)]
+pub struct DerivedRule {
   /// Env name the rule resolves from.
   pub env: String,
   /// Registry-supplied shapes do not apply to derived rules.
@@ -148,58 +139,41 @@ pub struct GrantFragment {
   /// Real credential, held inline. Absent for kinds whose secret is key
   /// material in `ssh` rather than a wire value. Connection-string rules
   /// put the fake string here.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub value: Option<String>,
+  pub value: Option<SecretString>,
   /// Connection-string rules: the real string, stated beside the fake
-  /// `value`. Absent for token and ssh rules. [`Debug`] redacts it.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub real: Option<Redacted>,
-  /// `true` on a fragment this adapter wrote. Fnox keeps a stated `real`
-  /// only when this is set and fnox has no value for the rule.
-  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  /// `value`. Absent for token and ssh rules.
+  pub real: Option<SecretString>,
+  /// `true` on a rule an adapter derived. Fnox keeps a stated `real` only
+  /// when this is set and fnox has no value for the rule.
   pub generated: bool,
   /// What the rule does without a fnox value. Absent keeps the default.
-  #[serde(skip_serializing_if = "Option::is_none")]
   pub if_missing: Option<IfMissing>,
   /// Per-entry TLS identity.
-  #[serde(skip_serializing_if = "BTreeMap::is_empty")]
   pub tls: BTreeMap<String, HostTlsCfg>,
   /// Per-entry SSH key material.
-  #[serde(skip_serializing_if = "BTreeMap::is_empty")]
   pub ssh: BTreeMap<String, HostSshCfg>,
+  /// The tool config file the rule derives from.
+  pub origin: Origin,
 }
 
-/// A real credential that serializes into the grant fragment and prints as
-/// `redacted`.
-#[derive(Serialize)]
-#[serde(transparent)]
-pub struct Redacted(pub String);
-
-impl fmt::Debug for Redacted {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("redacted")
+impl From<DerivedRule> for RuleCfg {
+  fn from(rule: DerivedRule) -> Self {
+    Self {
+      env: rule.env,
+      value: rule.value,
+      real: rule.real,
+      generated: rule.generated,
+      fnox_key: None,
+      allow: rule.allow,
+      pattern: None,
+      oauth2: None,
+      registry: Some(rule.registry),
+      if_missing: rule.if_missing.unwrap_or_default(),
+      tls: rule.tls,
+      ssh: rule.ssh,
+      origin: rule.origin,
+    }
   }
-}
-
-/// Serialize one grant fragment under `[rules.{label}]`, with the generation
-/// header.
-///
-/// # Errors
-///
-/// Returns an error when the fragment fails to serialize.
-pub fn render_fragment(source: &Path, label: &str, fragment: &GrantFragment) -> Result<String> {
-  #[derive(Serialize)]
-  struct Rules<'a> {
-    rules: BTreeMap<&'a str, &'a GrantFragment>,
-  }
-  let rules = Rules {
-    rules: BTreeMap::from([(label, fragment)]),
-  };
-  Ok(format!(
-    "# generated by arkham from {} — do not edit or commit: it holds the REAL credential.\n{}",
-    source.display(),
-    toml::to_string_pretty(&rules).map_err(|source| Error::SerializeFragment { source })?,
-  ))
 }
 
 /// Serialize the agent's decoy document with its generation header.
@@ -377,21 +351,23 @@ mod tests {
   }
 
   #[test]
-  fn grant_fragment_debug_redacts_the_real_string() {
+  fn a_derived_rule_never_prints_the_real_string() {
     let marker = "ZZZ-REAL-MARKER";
-    let fragment = GrantFragment {
+    let rule = RuleCfg::from(DerivedRule {
       env: "NATS_CONTEXT".to_string(),
       registry: false,
       allow: Vec::new(),
-      value: Some("nats://fake@nats.internal:4222".to_string()),
-      real: Some(Redacted(format!("nats://{marker}@nats.internal:4222"))),
+      value: Some(SecretString::from("nats://fake@nats.internal:4222")),
+      real: Some(SecretString::from(format!("nats://{marker}@nats.internal:4222"))),
       generated: true,
       if_missing: None,
       tls: BTreeMap::new(),
       ssh: BTreeMap::new(),
-    };
-    let rendered = format!("{fragment:?}");
-    assert!(rendered.contains("redacted"));
-    assert!(!rendered.contains(marker));
+      origin: Origin::Declared {
+        file: PathBuf::from("/fixture/context.json"),
+        loaded_by: vec![PathBuf::from("/fixture")],
+      },
+    });
+    assert!(!format!("{rule:?}").contains(marker));
   }
 }

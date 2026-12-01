@@ -1,6 +1,6 @@
 //! SMTP properties over the shared split harness: a session survives every
-//! arrival split with the real password hidden from the guest, and a reply
-//! cut at any offset keeps the opening in sync.
+//! arrival split with replies reaching the guest unchanged, and a reply cut
+//! at any offset keeps the opening in sync.
 
 use std::io::Cursor;
 use std::iter::once;
@@ -270,10 +270,9 @@ proptest! {
   #![proptest_config(ProptestConfig::with_cases(256))]
 
   /// AUTH, a multiline reply, DATA, and BDAT survive every arrival split.
-  /// The real password is absent from guest-bound bytes. It may be shorter
-  /// or longer than the decoy.
+  /// Replies reach the guest unchanged, even when they echo the real password.
   #[test]
-  fn prop_session_chunks_match_and_hide_the_real_password(
+  fn prop_session_chunks_match_and_pass_replies(
     mech in prop_oneof![Just(Mech::Plain), Just(Mech::Login), Just(Mech::Xoauth2), Just(Mech::Bearer)],
     inline in any::<bool>(),
     fake_chars in proptest::collection::vec(prop::char::range('a', 'z'), 6..12),
@@ -296,11 +295,11 @@ proptest! {
       prop_assert_eq!(first_diff(&whole.down, &other.down), None, "downstream diverged, lens {} {}", whole.down.len(), other.down.len());
       prop_assert_eq!(first_diff(&whole.up, &other.up), None, "upstream diverged, lens {} {}", whole.up.len(), other.up.len());
     }
-    let real = session.real.as_bytes();
-    for run in [&whole, &split, &bytes] {
-      prop_assert!(!contains(&run.up, real), "real password reached the guest");
-    }
-    prop_assert_eq!(count(&whole.up, session.fake.as_bytes()), 2, "both reply copies of the password should become the decoy");
+    let replies: Vec<u8> = session.steps.iter().filter_map(|step| match step {
+      Step::Up(data) => Some(data.as_slice()),
+      Step::Down(_) => None,
+    }).flatten().copied().collect();
+    prop_assert_eq!(first_diff(&whole.up, &replies), None, "a reply was rewritten");
     prop_assert!(contains(&whole.down, &session.swapped), "AUTH did not swap onto the upstream wire");
     prop_assert!(contains(&whole.down, &session.body_line), "DATA body was rewritten");
     prop_assert!(session.bdat.is_empty() || contains(&whole.down, &session.bdat), "BDAT octets were dropped");
@@ -336,10 +335,7 @@ proptest! {
     prop_assert!(!whole_closed && !split_closed && !bytes_closed, "the reply closed the upstream machine");
     prop_assert_eq!(first_diff(&whole, &split), None, "reply split diverged at the cut");
     prop_assert_eq!(first_diff(&whole, &bytes), None, "reply bytes diverged");
-    for out in [&whole, &split, &bytes] {
-      prop_assert!(!contains(out, real.as_bytes()), "real password survived a reply");
-    }
-    prop_assert!(contains(&whole, fake.as_bytes()), "the decoy did not replace the password");
+    prop_assert_eq!(first_diff(&whole, &greet), None, "the reply was rewritten");
 
     let (mut down, mut up) = machines(&fake, &real);
     let mut stream = greet.clone();
@@ -350,7 +346,6 @@ proptest! {
     prop_assert!(reader.pends >= 1, "reply reader pends {}, reads {}", reader.pends, reader.reads);
     prop_assert_eq!(first.code, Some(*b"220"), "the final line decides the opening");
     prop_assert!(!contains(&first.guest, b"250 ok"), "the next reply was written with the greeting");
-    prop_assert!(!contains(&first.guest, real.as_bytes()), "guest saw the real password");
     prop_assert_eq!(&first.guest, &whole, "reader chunks diverged from one feed");
     let second = read_opening(&mut up, &mut reader, &first.rest);
     prop_assert_eq!(second.code, Some(*b"250"), "the following reply was no longer in sync");

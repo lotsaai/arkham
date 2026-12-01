@@ -114,13 +114,13 @@ jobs:
           mise build
 
       # Each compose test task tears the stack down before this step runs, after writing
-      # /tmp/arkham-integration-compose.log. The live `compose logs` call
+      # target/integration/compose.log. The live `compose logs` call
       # covers a failure that left containers behind.
       - name: Dump integration compose logs
         if: failure()
         run: |-
-          if [ -f /tmp/arkham-integration-compose.log ]; then
-            cat /tmp/arkham-integration-compose.log
+          if [ -f target/integration/compose.log ]; then
+            cat target/integration/compose.log
           fi
           if [ -f integration/.env ]; then
             docker compose -f integration/compose.yaml --env-file integration/.env logs --no-color

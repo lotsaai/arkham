@@ -2,13 +2,11 @@
 //!
 //! Downstream client commands parse as RESP arrays or inline lines. AUTH and
 //! HELLO arguments reframe to the upstream spelling at any length; every
-//! other command relays through [`Raw`]. Upstream is pure redaction: replies
-//! authenticate nothing, but MONITOR and SLOWLOG output can carry the real
-//! password back to the guest.
+//! other command relays through [`Raw`]. Replies pass through unchanged.
 
 use std::borrow::Cow;
 
-use arkham_transport::{CredentialPair, Direction, Hit, Location, Raw, Rewritten, Wire};
+use arkham_transport::{CredentialPair, Hit, Location, Raw, Rewritten, Wire};
 use secrecy::ExposeSecret as _;
 
 use crate::config::RedisScope;
@@ -19,7 +17,7 @@ const MAX_COMMAND: usize = 16_384;
 
 /// One Redis direction leg.
 pub(crate) struct Resp {
-  /// Parse state. `None` on response legs: replies authenticate nothing.
+  /// Parse state. `None` on the reply leg, which passes through unchanged.
   downstream: Option<Leg>,
   inner: Raw,
 }
@@ -42,28 +40,30 @@ struct Leg {
 }
 
 impl Resp {
-  /// Fresh leg for one rule. Response legs never parse: replies
-  /// authenticate nothing.
-  pub(crate) fn new(scope: &RedisScope, label: &str, dir: Direction) -> Self {
+  /// Request leg for one rule.
+  pub(crate) fn new(scope: &RedisScope, label: &str) -> Self {
     let fake = scope.downstream.password.expose_secret();
     let real = scope.upstream.password.expose_secret();
-    let downstream = (dir == Direction::Downstream).then(|| Leg {
-      buf: Vec::new(),
-      user: (scope.upstream.user != scope.downstream.user)
-        .then(|| scope.upstream.user.clone())
-        .flatten(),
-      fake: fake.to_string(),
-      real: real.to_string(),
-      label: label.to_string(),
-      closed: false,
-    });
-    let (needle, replacement) = match dir {
-      Direction::Downstream => (fake, real),
-      Direction::Upstream => (real, fake),
-    };
     Self {
-      downstream,
-      inner: Raw::from_pairs(CredentialPair::equal_length(needle, replacement, label).into_iter().collect()),
+      downstream: Some(Leg {
+        buf: Vec::new(),
+        user: (scope.upstream.user != scope.downstream.user)
+          .then(|| scope.upstream.user.clone())
+          .flatten(),
+        fake: fake.to_string(),
+        real: real.to_string(),
+        label: label.to_string(),
+        closed: false,
+      }),
+      inner: Raw::from_pairs(CredentialPair::equal_length(fake, real, label).into_iter().collect()),
+    }
+  }
+
+  /// Reply leg: server bytes reach the guest unchanged.
+  pub(crate) fn reply() -> Self {
+    Self {
+      downstream: None,
+      inner: Raw::from_pairs(Vec::new()),
     }
   }
 
@@ -392,7 +392,7 @@ mod tests {
   }
 
   fn downstream() -> Resp {
-    Resp::new(&scope(Some("guest"), Some("svc"), FAKE_PW, REAL_PW), "r", Direction::Downstream)
+    Resp::new(&scope(Some("guest"), Some("svc"), FAKE_PW, REAL_PW), "r")
   }
 
   /// Feed chunks through one leg, collecting emitted bytes, hits, and
@@ -438,7 +438,7 @@ mod tests {
   #[tokio::test]
   async fn username_passes_through_when_legs_share_it() {
     let rule = scope(Some("app"), Some("app"), FAKE_PW, REAL_PW);
-    let mut wire = Resp::new(&rule, "r", Direction::Downstream);
+    let mut wire = Resp::new(&rule, "r");
     let (out, _, closed) = feed_all(&mut wire, &[b"*3\r\n$4\r\nAUTH\r\n$3\r\napp\r\n$6\r\nfakepw\r\n"]).await;
     assert!(!closed);
     assert_eq!(out, b"*3\r\n$4\r\nAUTH\r\n$3\r\napp\r\n$22\r\nreal-password-value-99\r\n");
@@ -531,15 +531,5 @@ mod tests {
     let big = vec![b'x'; MAX_COMMAND + 1];
     let (_, _, closed) = feed_all(&mut wire, &[&big]).await;
     assert!(closed);
-  }
-
-  #[tokio::test]
-  async fn upstream_redacts_real_password() {
-    let rule = scope(Some("guest"), Some("svc"), "FAKEPASS1", "REALPASS1");
-    let mut wire = Resp::new(&rule, "r", Direction::Upstream);
-    let (out, hits, closed) = feed_all(&mut wire, &[b"+OK\r\n$8\r\nREALPASS1\r\n"]).await;
-    assert!(!closed);
-    assert_eq!(out, b"+OK\r\n$8\r\nFAKEPASS1\r\n");
-    assert_eq!(hits.len(), 1);
   }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Verify arkham registry from-oidc and from-openapi print provider fragments"
+#MISE description="Verify arkham registry from-oidc and from-openapi write fnox leases and arkham rules"
 #MISE depends=["build:debug"]
 #MISE dir="{{config_root}}"
 
@@ -7,17 +7,28 @@ set -euo pipefail
 source "$MISE_CONFIG_ROOT/.mise/sandbox.sh"
 source integration/verify/lib.sh
 verify_init registry
+mkdir -p .git
 
-run_cli registry registry from-oidc oidc.json example EXAMPLE_CLIENT_SECRET
+run_cli registry registry from-oidc oidc.json example EXAMPLE_TOKEN --client-id agent
 expect "from-oidc exits 0" test "$CLI_EXIT" = 0
-expect "oidc provider" grep -qx '\[providers.example\]' "$ARTIFACTS/stdout.txt"
-expect "oidc token_url" grep -qx 'token_url = "https://id.example/token"' "$ARTIFACTS/stdout.txt"
-cp "$ARTIFACTS/stdout.txt" "$ARTIFACTS/oidc-stdout.txt"
+expect "oidc lease" grep -qx '\[leases.example\]' fnox.toml
+expect "oidc lease type" grep -qx 'type = "oauth2-client-credentials"' fnox.toml
+expect "oidc token_url" grep -qx 'token_url = "https://id.example/token"' fnox.toml
+expect "oidc client_id" grep -qx 'client_id = "agent"' fnox.toml
+cp fnox.toml "$ARTIFACTS/oidc-fnox.toml"
 
-run_cli - registry from-openapi openapi.json example EXAMPLE_CLIENT_SECRET
+run_cli - registry from-openapi openapi.json example EXAMPLE_TOKEN --client-id agent
 expect "from-openapi exits 0" test "$CLI_EXIT" = 0
-expect "openapi provider" grep -qx '\[providers.machine\]' "$ARTIFACTS/stdout.txt"
-expect "openapi token_url" grep -qx 'token_url = "https://api.example/oauth/token"' "$ARTIFACTS/stdout.txt"
+expect "openapi client-credentials lease" grep -qx '\[leases.machine\]' fnox.toml
+expect "openapi token_url" grep -qx 'token_url = "https://api.example/oauth/token"' fnox.toml
+expect "openapi authorization-code rule" grep -qx '\[rules.user\]' .config/arkham/config.toml
+expect "rule flow" grep -qx 'flow = "authorization_code"' .config/arkham/config.toml
+expect "rule client_id" grep -qx 'client_id = "agent"' .config/arkham/config.toml
 expect "openIdConnect reported skipped" grep -q 'skipped security scheme' "$ARTIFACTS/stdout.txt" "$ARTIFACTS/stderr.txt"
-expect "nothing written" test "$(wc -l <"$ARTIFACTS/workspace-files.txt")" = 2
+cp fnox.toml "$ARTIFACTS/openapi-fnox.toml"
+cp .config/arkham/config.toml "$ARTIFACTS/openapi-arkham.toml"
+
+run_cli - registry from-oidc oidc.json example EXAMPLE_TOKEN --client-id agent
+expect "existing lease refused" test "$CLI_EXIT" != 0
+expect "refusal names the lease" grep -q 'lease .example. already exists' "$ARTIFACTS/stderr.txt"
 verify_pass registry
