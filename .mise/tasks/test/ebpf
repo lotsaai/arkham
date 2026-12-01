@@ -10,16 +10,10 @@
 set -euo pipefail
 source "$MISE_CONFIG_ROOT/.mise/sandbox.sh"
 
-# Build the test binary as the current user so target/ stays user-owned.
-# Building this package is also what runs its `build.rs`, and therefore
-# `aya-build`, so the BPF programs are compiled here.
-cargo nextest run --locked --no-run --cargo-quiet --package arkham-ebpf
-
-# Locate `arkham-ebpf`'s own test binary: the workspace has many, so the package
-# filter is what makes the "exactly one" assertion meaningful.
-test_bin=$(cargo nextest list --package arkham-ebpf --message-format json |
-  jq -r '.["rust-suites"] |
-  if length == 1 then first(.[]) | .["binary-path"] else error("expected 1 test binary, got \(length)") end')
+# Match the workspace Rust test build so Nextest can reuse its artifacts.
+test_bin=$(cargo nextest list --locked --cargo-quiet --workspace --exclude arkham-ebpf-programs \
+  --list-type binaries-only --message-format json |
+  jq -er '.["rust-binaries"]["arkham-ebpf"]["binary-path"]')
 
 # Default to the ebpf_live_ prefix unless the caller narrows it.
 eval "filters=(${usage_filters:-})"

@@ -15,7 +15,7 @@ license: MIT
 metadata:
   author: leonardomso
   version: "1.0.0"
-  sources:
+  sources: |-
     - Rust API Guidelines
     - Rust Performance Book
     - ripgrep, tokio, serde, polars codebases
