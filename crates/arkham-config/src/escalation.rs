@@ -483,7 +483,8 @@ mod tests {
   #[test]
   fn a_global_approval_writes_the_global_config(ctx: &mut IsolatedHome) {
     let global = global_config_path().unwrap();
-    assert_eq!(global, ctx.path().join(".config").join("arkham").join("config.toml"));
+    assert_eq!(global, dirs::config_dir().unwrap().join("arkham").join("config.toml"));
+    assert!(global.starts_with(ctx.path()), "{}", global.display());
     request().apply(&global).unwrap();
     let written: Parsed = toml::from_str(&read_to_string(&global).unwrap()).unwrap();
     assert!(written["proxy"]["resolve"].get("api.example.test").is_some(), "{written:?}");

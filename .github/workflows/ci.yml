@@ -154,6 +154,29 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --exclude arkham-ebpf-programs --exclude arkham-ebpf --all-targets -- -D warnings
 
+      # Linux routes all of 127.0.0.0/8 to loopback; macOS answers on
+      # 127.0.0.1 only. The dial and model replay tests bind .2 and .3 too.
+      - name: Loopback aliases
+        run: |-
+          set -euo pipefail
+          sudo ifconfig lo0 alias 127.0.0.2 up
+          sudo ifconfig lo0 alias 127.0.0.3 up
+
+      # quint downloads its Rust evaluator on first use through the GitHub
+      # API without a token, and macOS runners share the addresses that the
+      # unauthenticated rate limit counts. Fetch the evaluator this quint
+      # pins with the job's token instead.
+      - name: Quint evaluator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |-
+          set -euo pipefail
+          quint_pkg="$(mise where npm:@informalsystems/quint)/node_modules/@informalsystems/quint"
+          version="$(node -p "require('$quint_pkg/dist/src/rust/binaryManager').QUINT_EVALUATOR_VERSION")"
+          dir="$HOME/.quint/rust-evaluator-$version"
+          mkdir -p "$dir"
+          gh release download "evaluator/$version" --repo quint-co/quint --pattern quint_evaluator-aarch64-apple-darwin.tar.gz --output - | tar -xz -C "$dir"
+
       - name: Test
         run: |-
           set -euo pipefail

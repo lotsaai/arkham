@@ -616,7 +616,8 @@ mod tests {
   #[tokio::test]
   async fn nested_projects_share_imported_decoys_but_not_project_secrets(ctx: &mut IsolatedHome) {
     let workspace = tempfile::tempdir().unwrap();
-    let outer = workspace.path().join("outer");
+    let scope = workspace.path().canonicalize().unwrap();
+    let outer = scope.join("outer");
     let inner = outer.join("inner");
     fs::create_dir_all(&inner).unwrap();
     let global = ctx.path().join(".config/fnox");
@@ -627,7 +628,7 @@ mod tests {
     )
     .unwrap();
     fs::write(
-      workspace.path().join("shared.toml"),
+      scope.join("shared.toml"),
       "[secrets]\nOPENAI_API_KEY = { provider = 'plain', value = 'fixture-import' }\n",
     )
     .unwrap();
@@ -665,7 +666,7 @@ mod tests {
     let mut launches = Vec::new();
     for ((root, fnox), id) in roots.iter().zip(sources).zip(101..) {
       let project = ScopedProject {
-        scope: workspace.path(),
+        scope: &scope,
         owner: Some(root),
         roots: &roots,
         fnox,

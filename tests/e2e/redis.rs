@@ -11,10 +11,12 @@ use arkham_config::{SandboxDecoys, resolve};
 use arkham_pki::{CertAuthority, install_crypto_provider};
 use arkham_proxy::{ProxyState, serve_connect_stream, serve_transparent_stream};
 use arkham_redis::Redis;
+use arkham_test_support::IsolatedHome;
 use arkham_transport::Protocol as _;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncCommands as _, AsyncConnectionConfig, RedisConnectionInfo, cmd};
 use rustls::pki_types::ServerName;
+use test_context::test_context;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, duplex};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
@@ -215,8 +217,9 @@ async fn cleartext_redis_tls_record_still_dials() {
   assert!(dialed.load(Ordering::Relaxed), "cleartext redis tls record did not dial");
 }
 
+#[test_context(IsolatedHome)]
 #[test]
-fn a_malformed_rule_fails_the_proxy_naming_its_label() {
+fn a_malformed_rule_fails_the_proxy_naming_its_label(_ctx: &mut IsolatedHome) {
   install_crypto_provider();
   let ca = CertAuthority::generate().unwrap();
   let resolved = resolve(

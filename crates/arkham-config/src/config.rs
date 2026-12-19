@@ -747,11 +747,11 @@ pub fn user_config_file(relative: impl AsRef<Path>) -> Option<PathBuf> {
   candidates.iter().find(|path| path.exists()).or_else(|| candidates.first()).cloned()
 }
 
-/// Per-user state root. Only the compose stack keeps state here; the macOS
-/// model keeps the agent's state in its own user account instead.
+/// Per-user state root: the platform state directory, else its data
+/// directory where the platform has no state directory (macOS).
 #[must_use]
 pub fn user_state_dir() -> Option<PathBuf> {
-  dirs::state_dir()
+  dirs::state_dir().or_else(dirs::data_dir)
 }
 
 /// The state directory the sandbox store lives under: `state_dir` when set,
