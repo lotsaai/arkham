@@ -130,9 +130,8 @@ jobs:
 
   # macOS has no compose stack, no capture backends and no integration
   # services, so this job checks that the workspace builds, lints clean and
-  # passes the Rust tests there. Lint (hk) runs on Linux only; the platform
-  # specific part it would add here is clippy. arkham-ebpf is a Linux
-  # dependency of the binary, so it is excluded here.
+  # passes the Rust tests there. Clippy covers platform-specific Rust lints.
+  # arkham-ebpf is a Linux dependency of the binary, so it is excluded here.
   macos:
     runs-on: macos-latest
     env:
@@ -182,3 +181,47 @@ jobs:
           set -euo pipefail
           mise run build:plugins
           ARKHAM_PLUGIN_FIXTURES="$PWD/target/plugins" cargo nextest run --locked --cargo-quiet --workspace --exclude arkham-ebpf-programs --exclude arkham-ebpf --status-level=slow
+
+  windows:
+    name: Windows x64 (MSVC)
+    runs-on: windows-2025
+    env:
+      MISE_ENV: ""
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git for the Windows checkout
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      # The runner has MSVC, Ninja, LLVM and native Perl. BoringSSL and
+      # vendored OpenSSL also need NASM, which the runner does not ship.
+      - name: Set up native build tools
+        run: |
+          $nasm = Join-Path $env:RUNNER_TEMP 'nasm-3.02-win64.zip'
+          Invoke-WebRequest -Uri 'https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip' -OutFile $nasm
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $nasm).Hash -ne '161D0BFAFF53C2F9E9F3E69FD0672323EBABAFD1268976A5CEC11BE92A19AEE7') {
+            throw 'NASM archive checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $nasm -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP 'nasm-3.02' | Add-Content -LiteralPath $env:GITHUB_PATH
+          "LIBCLANG_PATH=$(Join-Path $env:ProgramFiles 'LLVM\bin')" | Add-Content -LiteralPath $env:GITHUB_ENV
+
+      - uses: jdx/mise-action@v4
+        with:
+          experimental: true
+          install_args: >-
+            rust@stable cmake hk pkl mr-boxington
+            cargo:cargo-sort cargo:cargo-audit aqua:tamasfe/taplo
+            hadolint shellcheck lychee github:betterleaks/betterleaks
+          cache: true
+
+      - name: Lint and check Windows targets
+        run: mise run check
+
+      - name: Link native Windows executable
+        run: mise run build:debug

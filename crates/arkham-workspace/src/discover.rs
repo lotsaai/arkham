@@ -98,6 +98,11 @@ fn nearest_registered(start: &Path, registered: &[PathBuf]) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+  #[cfg(unix)]
+  use std::os::unix::fs::symlink as symlink_dir;
+  #[cfg(windows)]
+  use std::os::windows::fs::symlink_dir;
+
   use arkham_test_support::IsolatedHome;
   use test_context::test_context;
 
@@ -191,7 +196,7 @@ mod tests {
     std::fs::create_dir(project.join(".git")).unwrap();
     std::fs::write(project.join("fnox.toml"), "[providers]\n").unwrap();
     let link = project.join("link");
-    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    symlink_dir(&outside, &link).unwrap();
     let found = project_root(&link, std::slice::from_ref(&project)).unwrap();
     assert_eq!(found, outside);
     assert!(!found.starts_with(&project));
@@ -216,7 +221,7 @@ mod tests {
     std::fs::write(parent.join("fnox.toml"), "[providers]\n").unwrap();
     std::fs::write(parent.join("credentials"), "host-only\n").unwrap();
     let link = parent.join("work");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    symlink_dir(&target, &link).unwrap();
 
     let found = project_root(&link, &[]).unwrap();
     assert_eq!(found, target);
@@ -241,7 +246,7 @@ mod tests {
     std::fs::create_dir_all(&parent).unwrap();
     std::fs::create_dir_all(&target).unwrap();
     let link = parent.join("work");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    symlink_dir(&target, &link).unwrap();
 
     let found = project_root(&link, &[]).unwrap();
     assert_eq!(found, target);
@@ -255,7 +260,7 @@ mod tests {
     let parent = base.join("home");
     std::fs::create_dir_all(&parent).unwrap();
     let link = parent.join("work");
-    std::os::unix::fs::symlink(base.join("missing"), &link).unwrap();
+    symlink_dir(base.join("missing"), &link).unwrap();
 
     assert_eq!(project_root(&link, &[]), None);
   }
@@ -270,7 +275,7 @@ mod tests {
     std::fs::create_dir_all(home.join(".git")).unwrap();
     std::fs::create_dir_all(child.join(".git")).unwrap();
     let link = scope.join("home");
-    std::os::unix::fs::symlink(&home, &link).unwrap();
+    symlink_dir(&home, &link).unwrap();
     set_home(&link);
     assert_eq!(discover_projects(&scope).unwrap(), vec![child]);
   }
@@ -285,7 +290,7 @@ mod tests {
     let elsewhere = tempfile::tempdir().unwrap();
     let elsewhere = elsewhere.path().canonicalize().unwrap();
     let link = elsewhere.join("home");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    symlink_dir(&real, &link).unwrap();
     let private_tmp = PathBuf::from("/tmp");
 
     set_home(&real);

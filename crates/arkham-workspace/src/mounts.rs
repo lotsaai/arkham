@@ -6,13 +6,11 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use arkham_config::GuestTlsMode;
 use arkham_config::{HostTlsCfg, RuleCfg, SandboxDecoys};
-use arkham_pki::{CertAuthority, client_pair_pem};
+use arkham_pki::{CertAuthority, client_pair_pem, write_private_key};
 
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -177,13 +175,7 @@ impl Layout {
       fs::create_dir_all(guests_dir)?;
       let (cert, key) = (guests_dir.join(format!("{label}.pem")), guests_dir.join(format!("{label}.key")));
       fs::write(&cert, cert_pem)?;
-      fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&key)?
-        .write_all(key_pem.as_bytes())?;
+      write_private_key(&key, key_pem.as_bytes())?;
       for tls in mtls {
         let cert_container = tls
           .guest_cert
@@ -212,7 +204,7 @@ impl Layout {
 /// Whether `include` would replace the sandbox root, the home directory, or
 /// an ancestor of either. `include`, `workspace`, and `home` are canonical.
 fn include_widens(include: &Path, workspace: &Path, home: Option<&Path>) -> bool {
-  if include == Path::new("/") {
+  if include.has_root() && include.parent().is_none() {
     return true;
   }
   if home.is_some_and(|home| include == home) {
@@ -265,8 +257,8 @@ mod tests {
 
   #[test]
   fn an_include_of_root_home_or_an_ancestor_is_refused() {
-    let base = tempfile::tempdir().unwrap();
-    let base = base.path().canonicalize().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
     let home = base.join("home");
     let root = base.join("mid").join("proj");
     let sibling = base.join("mid").join("sibling");
@@ -276,7 +268,7 @@ mod tests {
     std::fs::create_dir_all(&mise).unwrap();
     let layout = Layout::new(&root, "/home/eng".to_string(), Some(home.clone()));
     for entry in [
-      PathBuf::from("/"),
+      root.ancestors().last().unwrap().to_path_buf(),
       PathBuf::from("~"),
       PathBuf::from(".."),
       PathBuf::from("../.."),
@@ -285,8 +277,17 @@ mod tests {
       let err = layout.include_mounts(std::slice::from_ref(&entry)).unwrap_err();
       assert!(err.to_string().contains("widens"), "{entry:?}: {err}");
     }
-    let link = root.join("escape");
-    std::os::unix::fs::symlink("/", &link).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&base, root.join("escape")).unwrap();
+    // A junction tests directory redirection without Developer Mode or symlink privileges.
+    #[cfg(windows)]
+    let output = std::process::Command::new("cmd")
+      .args(["/D", "/C", "mklink", "/J", r"mid\proj\escape", "."])
+      .current_dir(temp.path())
+      .output()
+      .unwrap();
+    #[cfg(windows)]
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let err = layout.include_mounts(&[PathBuf::from("escape")]).unwrap_err();
     assert!(err.to_string().contains("widens"), "{err}");
     let mounts = layout

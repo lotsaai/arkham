@@ -520,7 +520,8 @@ fn invalid(file: &Path, detail: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
   use std::fs;
-  use std::os::unix::fs::PermissionsExt;
+  #[cfg(unix)]
+  use std::os::unix::fs::PermissionsExt as _;
   use std::sync::{Arc, Mutex};
 
   use super::*;
@@ -772,19 +773,30 @@ users:
     assert!(err.to_string().contains("inline them first"), "{err}");
   }
 
+  fn exec_plugin(dir: &Path, unix: &str, windows: &str) -> String {
+    let (name, script) = if cfg!(windows) {
+      ("exec-plugin.cmd", windows)
+    } else {
+      ("exec-plugin.sh", unix)
+    };
+    let plugin = dir.join(name);
+    fs::write(&plugin, script).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    format!("'{}'", plugin.to_string_lossy().replace('\'', "''"))
+  }
+
   #[tokio::test(flavor = "multi_thread")]
   async fn exec_plugin_token_lands_in_the_host_grant() {
     let dir = tempfile::tempdir().unwrap();
-    let plugin = dir.path().join("exec-plugin");
-    fs::write(
-      &plugin,
-      "#!/bin/sh\nprintf '%s\\n' '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"plugin-token\"}}'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    let reply = r#"{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"plugin-token"}}"#;
+    let command = exec_plugin(
+      dir.path(),
+      &format!("#!/bin/sh\nprintf '%s\\n' '{reply}'\n"),
+      &format!("@echo off\r\necho {reply}\r\n"),
+    );
     let doc = format!(
-      "apiVersion: v1\nkind: Config\ncurrent-context: k3s-local\ncontexts:\n- name: k3s-local\n  context: {{cluster: k3s, user: admin}}\nclusters:\n- name: k3s\n  cluster: {{server: https://10.0.0.1:6443}}\nusers:\n- name: admin\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: {}\n      interactiveMode: Never\n",
-      plugin.display(),
+      "apiVersion: v1\nkind: Config\ncurrent-context: k3s-local\ncontexts:\n- name: k3s-local\n  context: {{cluster: k3s, user: admin}}\nclusters:\n- name: k3s\n  cluster: {{server: https://10.0.0.1:6443}}\nusers:\n- name: admin\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: {command}\n      interactiveMode: Never\n",
     );
     let adapted = adapt(
       Path::new(SOURCE),
@@ -811,16 +823,14 @@ users:
   #[tokio::test(flavor = "multi_thread")]
   async fn exec_plugin_client_cert_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    let plugin = dir.path().join("exec-plugin");
-    fs::write(
-      &plugin,
-      "#!/bin/sh\nprintf '%s\\n' '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"clientCertificateData\":\"Y2VydA==\",\"clientKeyData\":\"a2V5\"}}'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    let reply = r#"{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"clientCertificateData":"Y2VydA==","clientKeyData":"a2V5"}}"#;
+    let command = exec_plugin(
+      dir.path(),
+      &format!("#!/bin/sh\nprintf '%s\\n' '{reply}'\n"),
+      &format!("@echo off\r\necho {reply}\r\n"),
+    );
     let doc = format!(
-      "apiVersion: v1\nkind: Config\ncurrent-context: k3s-local\ncontexts:\n- name: k3s-local\n  context: {{cluster: k3s, user: admin}}\nclusters:\n- name: k3s\n  cluster: {{server: https://10.0.0.1:6443}}\nusers:\n- name: admin\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: {}\n      interactiveMode: Never\n",
-      plugin.display(),
+      "apiVersion: v1\nkind: Config\ncurrent-context: k3s-local\ncontexts:\n- name: k3s-local\n  context: {{cluster: k3s, user: admin}}\nclusters:\n- name: k3s\n  cluster: {{server: https://10.0.0.1:6443}}\nusers:\n- name: admin\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: {command}\n      interactiveMode: Never\n",
     );
     let err = adapt(
       Path::new(SOURCE),
@@ -838,12 +848,13 @@ users:
   async fn failed_exec_plugin_keeps_output_out_of_errors_and_logs() {
     const SECRET: &str = "arkham-fake-plugin-secret-9f3c";
     let dir = tempfile::tempdir().unwrap();
-    let plugin = dir.path().join("exec-plugin-fail.sh");
-    fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/exec-plugin-fail.sh"), &plugin).unwrap();
-    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
-    let command = plugin.display().to_string();
+    let command = exec_plugin(
+      dir.path(),
+      include_str!("../fixtures/exec-plugin-fail.sh"),
+      &format!("@echo off\r\necho {SECRET}\r\necho {SECRET} 1>&2\r\nexit /b 1\r\n"),
+    );
     let doc = format!(
-      "apiVersion: v1\nkind: Config\ncurrent-context: current\ncontexts:\n- name: skipped\n  context: {{cluster: skipped, user: skipped-user}}\n- name: current\n  context: {{cluster: current, user: current-user}}\nclusters:\n- name: skipped\n  cluster: {{server: https://10.0.0.2:6443}}\n- name: current\n  cluster: {{server: https://10.0.0.1:6443}}\nusers:\n- name: skipped-user\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: \"{command}\"\n      interactiveMode: Never\n- name: current-user\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: \"{command}\"\n      interactiveMode: Never\n",
+      "apiVersion: v1\nkind: Config\ncurrent-context: current\ncontexts:\n- name: skipped\n  context: {{cluster: skipped, user: skipped-user}}\n- name: current\n  context: {{cluster: current, user: current-user}}\nclusters:\n- name: skipped\n  cluster: {{server: https://10.0.0.2:6443}}\n- name: current\n  cluster: {{server: https://10.0.0.1:6443}}\nusers:\n- name: skipped-user\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: {command}\n      interactiveMode: Never\n- name: current-user\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: {command}\n      interactiveMode: Never\n",
     );
     let buf = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt()

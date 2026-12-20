@@ -1,12 +1,14 @@
 use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+use crate::forge::is_filesystem_root;
 #[cfg(not(target_os = "linux"))]
 use crate::inode_index;
 use crate::{Error, indexed_aliases, projection_files};
 use arkham_launch_plan::Bind;
-use arkham_paths::Mount;
+use arkham_paths::{FileIdentity, Mount};
 
 /// Find protected configuration files and their aliases.
 ///
@@ -42,13 +44,10 @@ pub fn protected_config_paths(workspace: &Path, config_root: &Path, binds: &[Bin
   }
 
   #[cfg(not(target_os = "linux"))]
-  let devices: std::collections::HashSet<u64> = files
+  let devices = files
     .iter()
-    .map(std::fs::metadata)
-    .collect::<std::io::Result<Vec<_>>>()?
-    .into_iter()
-    .map(|meta| meta.dev())
-    .collect();
+    .map(|file| FileIdentity::at(file).map(FileIdentity::volume))
+    .collect::<std::io::Result<std::collections::HashSet<_>>>()?;
   let mut roots = crate::scan_roots(workspace, &files.iter().cloned().collect::<Vec<_>>());
   for bind in binds {
     roots.push(std::fs::canonicalize(&bind.source).unwrap_or_else(|_| bind.source.clone()));
@@ -72,9 +71,9 @@ pub fn protected_config_paths(workspace: &Path, config_root: &Path, binds: &[Bin
   }
   #[cfg(not(target_os = "linux"))]
   {
-    let inodes = inode_index(&devices, &roots);
+    let inodes = inode_index(&devices, &roots)?;
     for file in &files {
-      targets.extend(indexed_aliases(&inodes, file));
+      targets.extend(indexed_aliases(&inodes, file)?);
     }
   }
   let source_paths: Vec<_> = targets.iter().cloned().collect();
@@ -270,17 +269,21 @@ fn collect_protected(path: &Path, targets: &mut BTreeSet<PathBuf>, files: &mut B
   Ok(())
 }
 
-/// Add a read-only bind and its inode aliases.
+/// Add a read-only bind and its hard-link aliases.
+///
+/// # Errors
+/// Returns an error if the destination's identity cannot be determined.
 pub fn push_with_aliases(
   binds: &mut Vec<Bind>,
-  inodes: &std::collections::HashMap<(u64, u64), Vec<PathBuf>, impl std::hash::BuildHasher>,
+  inodes: &std::collections::HashMap<FileIdentity, Vec<PathBuf>, impl std::hash::BuildHasher>,
   source: PathBuf,
   dest: PathBuf,
-) {
-  for alias in indexed_aliases(inodes, &dest) {
+) -> Result<(), Error> {
+  for alias in indexed_aliases(inodes, &dest)? {
     push_file_bind(binds, source.clone(), alias);
   }
   push_file_bind(binds, source, dest);
+  Ok(())
 }
 
 fn push_file_bind(binds: &mut Vec<Bind>, source: PathBuf, dest: PathBuf) {
@@ -300,7 +303,7 @@ fn push_file_bind(binds: &mut Vec<Bind>, source: PathBuf, dest: PathBuf) {
 /// Secret files in the enlisted root and in every include tree.
 ///
 /// The include walk uses the same projection as the root. A mount of the
-/// root itself is already covered. `/` is not a candidate.
+/// root itself is already covered. Filesystem roots are not candidates.
 ///
 /// # Errors
 ///
@@ -309,11 +312,11 @@ pub fn projected_files(root: &Path, mounts: &[Mount]) -> Result<Vec<PathBuf>, Er
   let mut projected = projection_files(root)?;
   let workspace = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
   for mount in mounts {
-    if mount.host == root || mount.host == workspace || mount.host == Path::new("/") {
+    if mount.host == root || mount.host == workspace || is_filesystem_root(&mount.host) {
       continue;
     }
     let tree = std::fs::canonicalize(&mount.host)?;
-    if tree == workspace || tree == Path::new("/") || !tree.is_dir() {
+    if tree == workspace || is_filesystem_root(&tree) || !tree.is_dir() {
       continue;
     }
     for path in projection_files(&tree)? {
@@ -332,6 +335,7 @@ pub fn projected_files(root: &Path, mounts: &[Mount]) -> Result<Vec<PathBuf>, Er
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::{symlink_dir, symlink_file};
   #[cfg(target_os = "linux")]
   use arkham_config::WriteProfile;
   #[cfg(target_os = "linux")]
@@ -366,7 +370,7 @@ mod tests {
     let root = tempfile::tempdir().unwrap();
     let existing = root.path().join("config.toml");
     std::fs::write(&existing, "# PRIVATE_CONTENT\n").unwrap();
-    std::os::unix::fs::symlink("missing.toml", root.path().join("dangling.toml")).unwrap();
+    symlink_file("missing.toml", root.path().join("dangling.toml")).unwrap();
     let mut targets = BTreeSet::new();
     let mut files = BTreeSet::new();
     collect_protected(root.path(), &mut targets, &mut files).unwrap();
@@ -387,7 +391,7 @@ mod tests {
     std::fs::create_dir_all(&source).unwrap();
     let config = workspace.join("real-config/config.toml");
     std::fs::write(&config, "# PRIVATE_CONTENT\n").unwrap();
-    std::os::unix::fs::symlink("../real-config", workspace.join(".config/arkham")).unwrap();
+    symlink_dir(Path::new("..").join("real-config"), workspace.join(".config/arkham")).unwrap();
     std::fs::hard_link(&config, source.join("alias")).unwrap();
     let binds = vec![Bind {
       source,

@@ -9,8 +9,7 @@ use std::path::PathBuf;
 
 use arkham_config::WriteProfile;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 mod error;
 #[cfg(target_os = "linux")]
@@ -74,7 +73,7 @@ pub enum RegisterResponse {
   /// The peer is placed and capture is active.
   Ready {
     /// Launch plan.
-    plan: LaunchPlan,
+    plan: Box<LaunchPlan>,
   },
   /// Registration, activation or a reload was rejected.
   Rejected {
@@ -145,7 +144,7 @@ pub fn decode_response(bytes: &[u8]) -> Result<RegisterResponse> {
 ///
 /// Returns [`Error::ControlLimit`] when the peer closes early or the line
 /// exceeds the cap.
-pub async fn read_line(stream: &mut UnixStream) -> Result<Vec<u8>> {
+pub async fn read_line(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
   let mut buf = Vec::new();
   let mut byte = [0u8; 1];
   loop {
@@ -168,7 +167,7 @@ pub async fn read_line(stream: &mut UnixStream) -> Result<Vec<u8>> {
 /// # Errors
 ///
 /// Returns an error when the write fails.
-pub async fn write_line(stream: &mut UnixStream, bytes: &[u8]) -> Result<()> {
+pub async fn write_line(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
   stream.write_all(bytes).await?;
   stream.write_all(b"\n").await?;
   stream.flush().await?;
@@ -227,7 +226,7 @@ mod tests {
 
   #[tokio::test]
   async fn line_framing_rejects_early_close() {
-    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    let (mut reader, mut writer) = tokio::io::duplex(64);
     write_line(&mut writer, b"hello").await.unwrap();
     assert_eq!(read_line(&mut reader).await.unwrap(), b"hello");
     drop(writer);

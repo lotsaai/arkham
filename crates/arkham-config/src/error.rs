@@ -285,7 +285,7 @@ pub enum Error {
     /// File carrying the bad host.
     file: PathBuf,
     /// Entry kind (`provider` or `name`).
-    kind: String,
+    kind: &'static str,
     /// Entry name.
     name: String,
     /// Offending host.
@@ -299,7 +299,7 @@ pub enum Error {
     /// File carrying the bad pattern.
     file: PathBuf,
     /// Entry kind (`provider` or `name`).
-    kind: String,
+    kind: &'static str,
     /// Entry name.
     name: String,
     /// Offending pattern.

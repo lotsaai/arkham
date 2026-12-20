@@ -1,19 +1,17 @@
 amends "package://github.com/jdx/hk/releases/download/v2.5.0/hk@2.5.0#/Config.pkl"
 import "package://github.com/jdx/hk/releases/download/v2.5.0/hk@2.5.0#/Builtins.pkl"
 
+// Cover every host-compatible workspace crate, including each crate's tests.
+local windowsCargoWorkspace = "powershell.exe -NoProfile -File .mise/cargo-workspace.ps1"
+
 local rust_steps = new Mapping<String, Step> {
 
   ["cargo-check"] = (Builtins.cargo_check) {
-    // `--workspace` because the root package doubles as the workspace root, so
-    // a bare `cargo check --all-targets` would cover only the root binary:
-    // every crate's unit tests would go unchecked.
-    // `--exclude arkham-ebpf-programs` because that crate is a workspace member
-    // only so `aya-build` can resolve it with `--package`; it compiles for the
-    // `bpf` target alone, and building it for the host fails on the panic
-    // handler. `aya-build` builds it as part of `arkham-ebpf`, so the gate still
-    // covers it.
-    check = "cargo check --workspace --exclude arkham-ebpf-programs --all-targets"
-    fix = "cargo check --workspace --exclude arkham-ebpf-programs --all-targets"
+    check = new Script {
+      other = "cargo check --workspace --exclude arkham-ebpf-programs --all-targets"
+      windows = "\(windowsCargoWorkspace) check --all-targets"
+    }
+    fix = check
     depends = "rustfmt"
     check_first = true
   }
@@ -21,8 +19,14 @@ local rust_steps = new Mapping<String, Step> {
   ["cargo-clippy"] = new Step {
     glob = List("**/*.rs")
     stage = List("**/*.rs")
-    check = "cargo clippy --workspace --exclude arkham-ebpf-programs --all-targets -- -D warnings"
-    fix = "cargo clippy --workspace --exclude arkham-ebpf-programs --all-targets --fix --allow-dirty --allow-staged -- -D warnings"
+    check = new Script {
+      other = "cargo clippy --workspace --exclude arkham-ebpf-programs --all-targets -- -D warnings"
+      windows = "\(windowsCargoWorkspace) clippy --all-targets"
+    }
+    fix = new Script {
+      other = "cargo clippy --workspace --exclude arkham-ebpf-programs --all-targets --fix --allow-dirty --allow-staged -- -D warnings"
+      windows = "\(windowsCargoWorkspace) clippy --all-targets --fix --allow-dirty --allow-staged"
+    }
     check_first = true
     depends = "cargo-check"
   }
@@ -49,7 +53,10 @@ local rust_steps = new Mapping<String, Step> {
   // module layout. A `pub mod` needs a `//` justification on the line above.
   ["no-pub-mod"] = new Step {
     glob = List("**/*.rs")
-    check = #"awk 'FNR == 1 { prev = "" } /^[[:space:]]*pub mod / && prev !~ /^[[:space:]]*\/\/([^\/!]|$)/ { print FILENAME ":" FNR ": pub mod without a justification comment"; bad = 1 } { prev = $0 } END { exit bad }' {{files}}"#
+    check = new Script {
+      other = #"awk 'FNR == 1 { prev = "" } /^[[:space:]]*pub mod / && prev !~ /^[[:space:]]*\/\/([^\/!]|$)/ { print FILENAME ":" FNR ": pub mod without a justification comment"; bad = 1 } { prev = $0 } END { exit bad }' {{files}}"#
+      windows = "powershell.exe -NoProfile -File .mise/check-public-modules.ps1 {{files}}"
+    }
   }
 
 }

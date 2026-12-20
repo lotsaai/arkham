@@ -14,7 +14,6 @@ code-workspace = { workspace = true }
 confique = { workspace = true }
 dirs = { workspace = true }
 hex = { workspace = true }
-libc = { workspace = true }
 rand = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
@@ -30,6 +29,12 @@ validator = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 etcetera = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 arkham-test-support = { workspace = true }

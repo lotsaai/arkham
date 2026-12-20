@@ -195,6 +195,11 @@ fn parse(content: &[u8]) -> Vec<HostBlock> {
 
 #[cfg(test)]
 mod tests {
+  #[cfg(unix)]
+  use std::os::unix::fs::symlink as symlink_file;
+  #[cfg(windows)]
+  use std::os::windows::fs::symlink_file;
+
   use arkham_config::RuleCfg;
 
   use super::*;
@@ -342,7 +347,7 @@ mod tests {
   #[test]
   fn symlink_identity_mounts_at_the_link_path() {
     let (dir, real) = host_home_with_key();
-    std::os::unix::fs::symlink(dir.path().join(".ssh").join("id_ed25519"), dir.path().join(".ssh").join("link")).unwrap();
+    symlink_file(dir.path().join(".ssh").join("id_ed25519"), dir.path().join(".ssh").join("link")).unwrap();
     let config = "Host git.example\n IdentityFile ~/.ssh/link\n";
     let adapted = adapt_in(&dir, config);
     assert_eq!(adapted.len(), 1);

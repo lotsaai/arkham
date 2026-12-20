@@ -2,6 +2,7 @@
 //! stub servers, per protocol and per transport.
 
 mod fixture;
+#[cfg(unix)]
 mod handoff;
 mod http;
 mod https;

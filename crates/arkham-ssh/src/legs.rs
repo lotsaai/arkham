@@ -679,16 +679,11 @@ mod tests {
   fn write_key(dir: &tempfile::TempDir, name: &str, key: &SshKey) -> PathBuf {
     // `guest` is the guest-leg admission blob (authorized_keys line);
     // every other name is a private key file a client or arkham presents.
-    let text = if name == "guest" {
-      key.public_line().unwrap()
-    } else {
-      key.to_openssh().unwrap()
-    };
     let path = dir.path().join(name);
-    std::fs::write(&path, text).unwrap();
-    if name != "guest" {
-      use std::os::unix::fs::PermissionsExt;
-      std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    if name == "guest" {
+      std::fs::write(&path, key.public_line().unwrap()).unwrap();
+    } else {
+      arkham_pki::write_private_key(&path, key.to_openssh().unwrap().as_bytes()).unwrap();
     }
     path
   }
@@ -758,12 +753,14 @@ mod tests {
       });
 
       let ssh_log = dir.path().join("ssh.log");
+      let empty_config = dir.path().join("empty_ssh_config");
+      std::fs::write(&empty_config, b"").unwrap();
       let args = vec![
         "-vvv".to_string(),
         "-E".to_string(),
         ssh_log.to_string_lossy().into_owned(),
         "-F".to_string(),
-        "/dev/null".to_string(),
+        empty_config.to_string_lossy().into_owned(),
         "-i".to_string(),
         write_key(&dir, "client_decoy", &decoy).to_string_lossy().into_owned(),
         "-o".to_string(),
@@ -771,9 +768,9 @@ mod tests {
         "-o".to_string(),
         "StrictHostKeyChecking=accept-new".to_string(),
         "-o".to_string(),
-        format!("UserKnownHostsFile={}", dir.path().join("client_known_hosts").display()),
+        format!("UserKnownHostsFile=\"{}\"", dir.path().join("client_known_hosts").display()),
         "-o".to_string(),
-        "GlobalKnownHostsFile=/dev/null".to_string(),
+        format!("GlobalKnownHostsFile=\"{}\"", empty_config.display()),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
@@ -838,8 +835,9 @@ mod tests {
 
   fn which_ssh() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let executable = if cfg!(windows) { "ssh.exe" } else { "ssh" };
     std::env::split_paths(&path)
-      .map(|dir| dir.join("ssh"))
+      .map(|dir| dir.join(executable))
       .find(|candidate| candidate.is_file())
   }
 }

@@ -4,7 +4,7 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::str;
 use std::sync::{Arc, LazyLock};
@@ -23,6 +23,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::{Duration, OffsetDateTime};
 
 use crate::error::Error;
+use crate::key_file;
 
 /// Leaf validity for generated per-domain certificates.
 const LEAF_VALIDITY_HOURS: u64 = 24;
@@ -177,7 +178,7 @@ fn generate_and_persist(path: &Path) -> Result<CertAuthority, Error> {
   let ca = CertAuthority::generate()?;
   let mut contents = ca.cert_pem();
   contents.extend_from_slice(&ca.key_pem());
-  match persist_ca_0600(path, &contents) {
+  match persist_ca(path, &contents) {
     Ok(()) => Ok(ca),
     // Raced with another process creating it: load the winner.
     Err(err) if err.kind() == ErrorKind::AlreadyExists => load_ca_file_with_retry(path),
@@ -191,34 +192,30 @@ fn generate_and_persist(path: &Path) -> Result<CertAuthority, Error> {
 /// unchanged split file is left alone and a write failure is a warning rather
 /// than a startup error, so a read-only mount still serves.
 fn sync_split_pems(path: &Path, ca: &CertAuthority) {
-  for (target, contents, mode) in [
-    (path.with_extension("crt"), ca.cert_pem(), 0o644),
-    (path.with_extension("key"), ca.key_pem(), 0o600),
-  ] {
-    if fs::read(&target).is_ok_and(|existing| existing == contents) {
-      continue;
-    }
-    if let Err(err) = write_with_mode(&target, &contents, mode) {
-      tracing::warn!(path = %target.display(), %err, "failed to write the split CA file");
-    }
+  let cert = path.with_extension("crt");
+  if let Err(err) = sync_split_cert(&cert, ca.cert_pem.as_bytes()) {
+    tracing::warn!(path = %cert.display(), %err, "failed to write the split CA file");
+  }
+
+  let key = path.with_extension("key");
+  if let Err(err) = key_file::sync_split_key(&key, &ca.key_pem()) {
+    tracing::warn!(path = %key.display(), %err, "failed to write the split CA file");
   }
 }
 
-/// Write `contents` to `target`, forcing `mode` so a umask cannot leave the
-/// private key world readable.
-fn write_with_mode(target: &Path, contents: &[u8], mode: u32) -> std::io::Result<()> {
-  let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).open(target)?;
-  file.write_all(contents)?;
-  file.sync_all()?;
-  set_mode(target, mode)
-}
-
-#[cfg(unix)]
-fn set_mode(target: &Path, mode: u32) -> std::io::Result<()> {
-  fs::set_permissions(target, fs::Permissions::from_mode(mode))
+fn sync_split_cert(target: &Path, contents: &[u8]) -> std::io::Result<()> {
+  if !fs::read(target).is_ok_and(|existing| existing == contents) {
+    let mut file = fs::File::create(target)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o644))?;
+  }
+  Ok(())
 }
 
 fn load_ca_file(path: &Path) -> Result<CertAuthority, Error> {
+  #[cfg(unix)]
   warn_on_loose_ca_perms(path);
   let text = fs::read_to_string(path)?;
   let key_start = text
@@ -254,12 +251,10 @@ fn load_ca_file_with_retry(path: &Path) -> Result<CertAuthority, Error> {
   Err(last.unwrap_or_else(|| Error::NeverReadable { path: path.to_path_buf() }))
 }
 
-#[cfg(unix)]
-fn persist_ca_0600(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-  let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-  file.write_all(contents)?;
-  file.sync_all()?;
+fn persist_ca(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+  key_file::write_new(path, contents)?;
   // Best-effort dir sync so the directory entry survives a crash.
+  #[cfg(unix)]
   if let Some(parent) = path.parent()
     && let Ok(dir) = fs::File::open(parent)
   {
@@ -408,6 +403,7 @@ mod tests {
     let reloaded = load_or_generate(&path).unwrap();
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(reloaded.cert_der, ca.cert_der);
+    key_file::assert_owner_only(&path);
   }
 
   #[test]
@@ -438,14 +434,29 @@ mod tests {
     assert_eq!(crt, String::from_utf8(ca.cert_pem()).unwrap());
   }
 
-  #[cfg(unix)]
   #[test]
   fn split_key_is_owner_only() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("ca.pem");
     load_or_generate(&path).unwrap();
-    let mode = fs::metadata(dir.path().join("ca.key")).unwrap().permissions().mode();
-    assert_eq!(mode & 0o077, 0, "key mode was {mode:o}");
+    key_file::assert_owner_only(&path.with_extension("key"));
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn a_stale_split_key_is_replaced_without_exposing_the_key_through_the_old_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("ca.pem");
+    let key = path.with_extension("key");
+    let old_key = dir.path().join("old-key");
+    fs::write(&key, b"old contents").unwrap();
+    fs::hard_link(&key, &old_key).unwrap();
+
+    let ca = load_or_generate(&path).unwrap();
+
+    assert_eq!(fs::read(&key).unwrap(), ca.key_pem());
+    assert_eq!(fs::read(&old_key).unwrap(), b"old contents");
+    key_file::assert_owner_only(&key);
   }
 
   #[test]

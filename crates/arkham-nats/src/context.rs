@@ -490,6 +490,10 @@ fn guest_file(source: Option<&Path>, host_home: &Path, home: &str, fallback: &st
 mod tests {
   use std::collections::BTreeSet;
   use std::error::Error as StdError;
+  #[cfg(unix)]
+  use std::os::unix::fs::symlink as symlink_file;
+  #[cfg(windows)]
+  use std::os::windows::fs::symlink_file;
 
   use arkham_config::RuleCfg;
   use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -899,7 +903,7 @@ mod tests {
     fs::write(&outside, decorate_creds(&jwt, &seed)).unwrap();
     let creds = root.join("creds");
     fs::create_dir_all(&creds).unwrap();
-    std::os::unix::fs::symlink(&outside, creds.join("link.creds")).unwrap();
+    symlink_file(&outside, creds.join("link.creds")).unwrap();
     write_context(&root, "demo", r#"{"url":"nats://nats.internal:4222","creds":"creds/link.creds"}"#);
     let found = adapted(&root, home.path());
     let guest = found

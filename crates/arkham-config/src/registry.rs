@@ -589,11 +589,11 @@ fn is_default_port(scheme: &str, port: u16) -> bool {
 }
 
 /// Validate one host entry with the same grammar as `allow`.
-fn validate_hosts(hosts: &[String], source: &Path, kind: &str, name: &str) -> Result<(), Error> {
+fn validate_hosts(hosts: &[String], source: &Path, kind: &'static str, name: &str) -> Result<(), Error> {
   for host in hosts {
     let scope: EndpointScope = host.parse().map_err(|err| Error::BadHost {
       file: source.to_path_buf(),
-      kind: kind.to_string(),
+      kind,
       name: name.to_string(),
       host: host.clone(),
       detail: err,
@@ -757,11 +757,11 @@ fn validate_loaded_credential(known: &KnownHosts, source: &Path, name: &str) -> 
 }
 
 /// Validate one decoy template when present.
-fn validate_optional_pattern(pattern: Option<&str>, source: &Path, kind: &str, name: &str) -> Result<(), Error> {
+fn validate_optional_pattern(pattern: Option<&str>, source: &Path, kind: &'static str, name: &str) -> Result<(), Error> {
   if let Some(pattern) = pattern {
     validate_pattern(pattern).map_err(|err| Error::BadRegistryPattern {
       file: source.to_path_buf(),
-      kind: kind.to_string(),
+      kind,
       name: name.to_string(),
       pattern: pattern.to_string(),
       detail: err,

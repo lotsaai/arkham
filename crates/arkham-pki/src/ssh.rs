@@ -3,8 +3,6 @@
 //! this module owns generation and the exact file formats arkham writes.
 
 use std::io::ErrorKind;
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use rand::{SeedableRng as _, rngs::StdRng, rngs::SysRng};
@@ -16,6 +14,7 @@ use russh::keys::ssh_key::PrivateKey;
 use russh::keys::ssh_key::PublicKey;
 
 use crate::error::Error;
+use crate::key_file;
 
 /// One ed25519 SSH key pair in the formats arkham writes: an openssh private
 /// key file for storage and mounts, an `authorized_keys` line for admission.
@@ -81,7 +80,7 @@ impl SshKey {
   }
 }
 
-/// The proxy's guest-leg host key at `path`, generated 0600 on first run.
+/// The proxy's guest-leg host key at `path`, created with owner-only permissions.
 /// The same load-or-generate contract as the CA, so serve and the decoy
 /// `known_hosts` agree on one key.
 ///
@@ -97,7 +96,7 @@ pub fn load_or_generate_host_key(path: &Path) -> Result<SshKey, Error> {
   }
 }
 
-/// Generate the host key and persist it 0600; a concurrent writer's file
+/// Generate and persist a private host key; a concurrent writer's file
 /// wins, so this reloads instead of overwriting it.
 fn generate_host_key(path: &Path) -> Result<SshKey, Error> {
   let key = SshKey::generate()?;
@@ -105,16 +104,7 @@ fn generate_host_key(path: &Path) -> Result<SshKey, Error> {
   if let Some(dir) = path.parent() {
     std::fs::create_dir_all(dir)?;
   }
-  let written = std::fs::OpenOptions::new()
-    .write(true)
-    .create_new(true)
-    .mode(0o600)
-    .open(path)
-    .and_then(|mut file| {
-      file.write_all(encoded.as_bytes())?;
-      file.sync_all()
-    });
-  match written {
+  match key_file::write_new(path, encoded.as_bytes()) {
     Ok(()) => Ok(key),
     Err(err) if err.kind() == ErrorKind::AlreadyExists => load_or_generate_host_key(path),
     Err(source) => Err(Error::Io(source)),
@@ -176,7 +166,6 @@ pub fn append_known_host(host: &str, port: u16, key: &PublicKey, path: &Path) ->
 #[cfg(test)]
 mod tests {
   use std::fs;
-  use std::os::unix::fs::PermissionsExt;
 
   use russh::keys::parse_public_key_base64;
 
@@ -216,8 +205,7 @@ mod tests {
     let second = load_or_generate_host_key(&path).unwrap();
     assert_eq!(second.to_openssh().unwrap(), written, "the second call reloads the same bytes");
     assert_eq!(first.public(), second.public());
-    let mode = fs::metadata(&path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o077, 0, "key mode was {mode:o}");
+    key_file::assert_owner_only(&path);
   }
 
   #[test]

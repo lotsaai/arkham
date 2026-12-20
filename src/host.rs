@@ -212,7 +212,7 @@ async fn activate_session(stream: &mut UnixStream, slot: &SessionSlot, plan: Lau
     reject_logged(stream, &err, &err.registration_detail()).await?;
     return Err(err.into());
   }
-  let response = RegisterResponse::Ready { plan };
+  let response = RegisterResponse::Ready { plan: Box::new(plan) };
   write_line(stream, &encode_response(&response)?).await?;
   Ok(())
 }

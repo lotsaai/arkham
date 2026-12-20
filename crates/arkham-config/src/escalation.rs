@@ -6,22 +6,36 @@
 //! applies a file that fails it.
 
 use std::fmt;
-use std::fs::{OpenOptions, canonicalize, read_dir, read_to_string};
+use std::fs::{File, OpenOptions, canonicalize, read_dir, read_to_string};
 use std::io::{ErrorKind, Read as _};
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::str::from_utf8;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use libc::{O_NOFOLLOW, O_NONBLOCK};
 use rand::random;
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+  FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, GetFileType, SECURITY_ANONYMOUS,
+};
 
 use crate::Error;
 use crate::config::{project_config_file, project_config_write_path};
+#[cfg(windows)]
+use crate::decoys::replace_config_atomic;
 use crate::decoys::write_atomic;
+#[cfg(unix)]
+use crate::decoys::write_atomic as replace_config_atomic;
 
 /// Most requests one sandbox may hold pending.
 pub const PENDING_CAP: usize = 16;
@@ -191,9 +205,9 @@ impl ResolveRequest {
       }
     };
     let path = resolved.as_path();
-    let text = match read_to_string(path) {
-      Ok(text) => text,
-      Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+    let (text, replace) = match read_to_string(path) {
+      Ok(text) => (text, true),
+      Err(err) if err.kind() == ErrorKind::NotFound => (String::new(), false),
       Err(source) => {
         return Err(Error::ReadFile {
           path: path.to_path_buf(),
@@ -227,7 +241,13 @@ impl ResolveRequest {
       })?;
     let addresses: Array = self.addresses.iter().map(ToString::to_string).collect();
     let previous = resolve.insert(&self.name, value(addresses));
-    write_atomic(path, doc.to_string().as_bytes()).map_err(|source| Error::WriteFile {
+    let updated = doc.to_string();
+    let written = if replace {
+      replace_config_atomic(path, updated.as_bytes())
+    } else {
+      write_atomic(path, updated.as_bytes())
+    };
+    written.map_err(|source| Error::WriteFile {
       path: path.to_path_buf(),
       source,
     })?;
@@ -280,9 +300,20 @@ pub fn pending(dir: &Path) -> Result<Vec<Pending>, Error> {
   Ok(found)
 }
 
-/// Read one request file without following a link or blocking on a pipe
+/// Read one request file without following a link or reading a non-file
 /// the agent put in its place.
 fn read_request(path: &Path) -> Result<ResolveRequest, RequestFault> {
+  let file = open_request(path)?;
+  let mut bytes = Vec::new();
+  file
+    .take(u64::from(FILE_CAP).saturating_add(1))
+    .read_to_end(&mut bytes)
+    .map_err(|_err| RequestFault::Unreadable)?;
+  parse(&bytes)
+}
+
+#[cfg(unix)]
+fn open_request(path: &Path) -> Result<File, RequestFault> {
   let file = OpenOptions::new()
     .read(true)
     .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -291,12 +322,27 @@ fn read_request(path: &Path) -> Result<ResolveRequest, RequestFault> {
   if !file.metadata().map_err(|_err| RequestFault::Unreadable)?.is_file() {
     return Err(RequestFault::Unreadable);
   }
-  let mut bytes = Vec::new();
-  file
-    .take(u64::from(FILE_CAP).saturating_add(1))
-    .read_to_end(&mut bytes)
+  Ok(file)
+}
+
+#[cfg(windows)]
+fn open_request(path: &Path) -> Result<File, RequestFault> {
+  let file = OpenOptions::new()
+    .read(true)
+    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+    // Opening a named pipe must not let its server impersonate the operator.
+    .security_qos_flags(SECURITY_ANONYMOUS)
+    .open(path)
     .map_err(|_err| RequestFault::Unreadable)?;
-  parse(&bytes)
+  // SAFETY: The file keeps the borrowed Windows handle open.
+  if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+    return Err(RequestFault::Unreadable);
+  }
+  let meta = file.metadata().map_err(|_err| RequestFault::Unreadable)?;
+  if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    return Err(RequestFault::Unreadable);
+  }
+  Ok(file)
 }
 
 /// The one parser for request bytes.
@@ -348,7 +394,10 @@ fn is_hostname(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
   use std::fs::{create_dir_all, write};
+  #[cfg(unix)]
   use std::os::unix::fs::symlink;
+  #[cfg(windows)]
+  use std::os::windows::fs::symlink_file as symlink;
 
   use toml::Table as Parsed;
 
@@ -426,6 +475,16 @@ mod tests {
     assert_eq!(listed[0].request, Err(RequestFault::Unreadable));
   }
 
+  #[test]
+  fn a_directory_in_the_requests_directory_is_unreadable() {
+    let dir = tempdir().unwrap();
+    create_dir_all(dir.path().join("directory.toml")).unwrap();
+
+    let listed = pending(dir.path()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].request, Err(RequestFault::Unreadable));
+  }
+
   fn request() -> ResolveRequest {
     ResolveRequest::new("api.example.test", vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()], "").unwrap()
   }
@@ -482,8 +541,16 @@ mod tests {
   #[test_context(IsolatedHome)]
   #[test]
   fn a_global_approval_writes_the_global_config(ctx: &mut IsolatedHome) {
+    assert_eq!(
+      global_config_path().unwrap(),
+      dirs::config_dir().unwrap().join("arkham").join("config.toml")
+    );
+    // Windows known folders do not use the fixture's HOME override.
+    if cfg!(windows) {
+      // SAFETY: The IsolatedHome fixture serializes and restores this variable.
+      unsafe { std::env::set_var("ARKHAM_CONFIG", ctx.path().join("config.toml")) };
+    }
     let global = global_config_path().unwrap();
-    assert_eq!(global, dirs::config_dir().unwrap().join("arkham").join("config.toml"));
     assert!(global.starts_with(ctx.path()), "{}", global.display());
     request().apply(&global).unwrap();
     let written: Parsed = toml::from_str(&read_to_string(&global).unwrap()).unwrap();

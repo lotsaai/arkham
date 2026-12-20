@@ -54,7 +54,9 @@ cd arkham
 cargo build --release
 ```
 
-The `ebpf` backend additionally needs a nightly toolchain (the BPF target has no prebuilt `core`, so `aya-build` uses `-Z build-std`) and [`bpf-linker`](https://github.com/aya-rs/bpf-linker) to link the programs; both are pinned in `mise.toml`, so `mise run build` provides them.
+On Windows x64, run `mise run build` from PowerShell with the Visual Studio C++ build tools, Ninja, and NASM installed. The native executable is `target/windows/x86_64-pc-windows-msvc/release/arkham.exe`. `mise run check` also runs natively, without Bash or WSL.
+
+The Linux `ebpf` backend additionally needs a nightly toolchain (the BPF target has no prebuilt `core`, so `aya-build` uses `-Z build-std`) and [`bpf-linker`](https://github.com/aya-rs/bpf-linker) to link the programs; both are pinned in `mise.toml`, so `mise run build` provides them.
 
 ## Try it in 30 seconds
 

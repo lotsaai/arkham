@@ -7,7 +7,6 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use arkham_config::{AppConfig, ProjectEntry, Registry, ResolvedConfig, SandboxDecoys, WriteProfile};
@@ -17,7 +16,7 @@ use arkham_pki::CertAuthority;
 use crate::Error;
 use crate::material::{HostMaterial, host_material};
 use arkham_launch_plan::{Bind, CA_DEST, LaunchPlan, PROGRAM_DEST, is_private_session};
-use arkham_paths::Mount;
+use arkham_paths::{FileIdentity, Mount};
 use arkham_projection::{
   forged_bytes, indexed_aliases, inode_index, projected_files, protected_config_paths, push_with_aliases, scan_roots,
 };
@@ -114,9 +113,9 @@ fn same_source(left: &Path, right: &Path) -> Result<bool, Error> {
   if left == right {
     return Ok(true);
   }
-  let left_meta = fs::metadata(left)?;
-  let right_meta = fs::metadata(right)?;
-  if (left_meta.dev(), left_meta.ino()) == (right_meta.dev(), right_meta.ino()) {
+  let (left_id, left_meta) = FileIdentity::with_metadata(left)?;
+  let (right_id, right_meta) = FileIdentity::with_metadata(right)?;
+  if left_id == right_id {
     return Ok(true);
   }
   if !left_meta.is_file() || !right_meta.is_file() || left_meta.len() != right_meta.len() {
@@ -326,23 +325,23 @@ async fn prepare_plan(
   let projected = projected_files(material_root, &material.mounts)?;
   let mut devices = HashSet::new();
   for path in projected.iter().chain(binds.iter().map(|bind| &bind.dest)) {
-    if let Ok(meta) = fs::metadata(path) {
-      devices.insert(meta.dev());
+    if let Some(identity) = FileIdentity::probe(path)? {
+      devices.insert(identity.volume());
     }
   }
   let projection_root = if private { material_root } else { root };
   let roots = scan_roots(projection_root, &projected);
-  let inodes = inode_index(&devices, &roots);
+  let inodes = inode_index(&devices, &roots)?;
   let mut index = 0u32;
   for path in projected {
     let source = forged_dir.join(index.to_string());
     index = index.saturating_add(1);
     fs::write(&source, forged_bytes(&path))?;
-    push_with_aliases(&mut binds, &inodes, source, path);
+    push_with_aliases(&mut binds, &inodes, source, path)?;
   }
   let existing = binds.clone();
   for bind in existing {
-    for alias in indexed_aliases(&inodes, &bind.dest) {
+    for alias in indexed_aliases(&inodes, &bind.dest)? {
       if binds.iter().any(|existing| existing.dest == alias) {
         continue;
       }
@@ -773,8 +772,8 @@ mod tests {
     assert_eq!(plan(&without_own).unwrap().binds, vec![first]);
   }
 
-  /// Every file under `dir` by relative path: its bytes and its inode.
-  fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u64)> {
+  /// Every file under `dir` by relative path: its bytes and filesystem identity.
+  fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, FileIdentity)> {
     let mut files = BTreeMap::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {
@@ -783,9 +782,9 @@ mod tests {
         if path.is_dir() {
           pending.push(path);
         } else {
-          let meta = std::fs::metadata(&path).unwrap();
+          let identity = FileIdentity::at(&path).unwrap();
           let relative = path.strip_prefix(dir).unwrap().to_path_buf();
-          files.insert(relative, (std::fs::read(&path).unwrap(), meta.ino()));
+          files.insert(relative, (std::fs::read(&path).unwrap(), identity));
         }
       }
     }
@@ -917,12 +916,12 @@ mod tests {
       "the registration carries the same grants"
     );
     let rewritten = snapshot(scratch.path());
-    let bytes = |files: &BTreeMap<PathBuf, (Vec<u8>, u64)>| -> BTreeMap<PathBuf, Vec<u8>> {
+    let bytes = |files: &BTreeMap<PathBuf, (Vec<u8>, FileIdentity)>| -> BTreeMap<PathBuf, Vec<u8>> {
       files.iter().map(|(path, (bytes, _))| (path.clone(), bytes.clone())).collect()
     };
     assert_eq!(bytes(&rewritten), bytes(&written), "every file is byte-identical");
-    for (path, (_, inode)) in written.iter().filter(|(path, _)| path.starts_with("files")) {
-      assert_eq!(rewritten[path].1, *inode, "{} is written in place", path.display());
+    for (path, (_, identity)) in written.iter().filter(|(path, _)| path.starts_with("files")) {
+      assert_eq!(rewritten[path].1, *identity, "{} is written in place", path.display());
     }
   }
 

@@ -12,6 +12,8 @@ Every subcommand, flag, and environment variable, as the binary accepts them. `s
 
 Serve the proxy. At startup it prepares the project the way the daemon prepares a sandbox: besides your rules, it grants the credentials in your git, ssh, NATS, kubectl and talosctl configs. Real key material it reads stays in memory; only decoys are kept in its state directory.
 
+On Windows, use the explicit TCP listener. The Unix-socket handoff settings (`--handoff-socket`, `--handoff-uid`) are Unix only.
+
 | Flag | Environment | Meaning |
 | --- | --- | --- |
 | `--listen <ADDR>` | `ARKHAM_LISTEN` | Explicit-proxy listen address. Default `127.0.0.1:8080`. |

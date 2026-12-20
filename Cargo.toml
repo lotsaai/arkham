@@ -192,6 +192,7 @@ url = "2"
 validator = { version = "0.21", features = ["derive"] }
 wasmtime = { version = "51", default-features = false, features = ["async", "component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
 wasmtime-wasi = "51"
+windows-sys = "0.61.2"
 xpanda = "0.2"
 zbus = { version = "6", default-features = false, features = ["proxy", "tokio"] }
 
@@ -220,8 +221,6 @@ dirs = { workspace = true }
 eyre = { workspace = true }
 libc = { workspace = true }
 mimalloc = { workspace = true }
-notify = { workspace = true }
-rustix = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -229,6 +228,10 @@ tracing-subscriber = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arkham-ebpf = { workspace = true }
+notify = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [dev-dependencies]
 amq-protocol = { workspace = true }

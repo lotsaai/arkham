@@ -39,6 +39,7 @@ mod connection;
 #[cfg(test)]
 mod e2e;
 mod error;
+#[cfg(unix)]
 mod handoff;
 mod identity;
 mod minted;
@@ -53,6 +54,7 @@ type HttpsRelay = TlsMitmRelay<CachedBoringMitmCertIssuer<InMemoryBoringMitmCert
 
 pub use connection::TrustAnchorsError;
 pub use error::Error;
+#[cfg(unix)]
 pub use handoff::{HandoffListener, bind_handoff, serve_handoff};
 pub use snapshot::Snapshot;
 
@@ -292,14 +294,16 @@ impl Service<RamaTcpStream> for ExplicitService {
 async fn dispatch(mut client: TcpStream, state: &ProxyState) -> Result<(), Error> {
   let snapshot = state.snapshot();
   let head = read_head(&mut client, Duration::from_secs(snapshot.config.proxy.handshake_timeout_secs)).await?;
-  let mut headers = [httparse::EMPTY_HEADER; 64];
-  let mut request = httparse::Request::new(&mut headers);
-  let parsed = request.parse(&head)?;
-  if !parsed.is_complete() {
-    return Ok(()); // over cap without a full head: close, no response
-  }
-  let (Some(method), Some(target)) = (request.method, request.path) else {
-    return Ok(()); // malformed request line: close, no response
+  let (method, target) = {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut request = httparse::Request::new(&mut headers);
+    if !request.parse(&head)?.is_complete() {
+      return Ok(()); // over cap without a full head: close, no response
+    }
+    let Some(line) = request.method.zip(request.path) else {
+      return Ok(()); // malformed request line: close, no response
+    };
+    line
   };
   if method.eq_ignore_ascii_case("connect") {
     let Some((host, port)) = parse_authority(target, None) else {
