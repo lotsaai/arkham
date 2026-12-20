@@ -14,11 +14,20 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 mod error;
 #[cfg(target_os = "linux")]
 mod socket;
+#[cfg(windows)]
+mod windows;
 
 use arkham_launch_plan::LaunchPlan;
 pub use error::{Error, Result};
 #[cfg(target_os = "linux")]
 pub use socket::{connect_daemon, ensure_socket_dir, trusted_socket};
+#[cfg(windows)]
+pub use windows::{
+  WindowsAdmissionHello, WindowsAdmissionReply, WindowsBuilderRequest, WindowsClientIdentity, WindowsControlListener, WindowsControlPipe,
+  WindowsLaunchRequest, WindowsPeer, WindowsPendingControl, WindowsPinnedLaunch, WindowsProjectionFiles, WindowsProjectionHandles,
+  WindowsReadyAck, WindowsStdio, WindowsStdioHandles, accept_windows_launch, connect_windows_daemon, read_windows_message,
+  read_windows_payload, write_windows_message, write_windows_payload,
+};
 
 /// Largest control message accepted.
 const CONTROL_CAP: usize = 1024 * 1024;

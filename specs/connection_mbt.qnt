@@ -26,9 +26,9 @@
 //   each registration in place.
 // - `requestLease`: a lease the model grants a project is declared in that
 //   project's `fnox.toml`, issued at `/token/<name>` on the granted host, and
-//   handed to arkham with the registration. fnox obtains it from that
-//   host's stub, which gives the lease's current value, through a proxy that
-//   resolves the host as arkham's own resolution does.
+//   handed to arkham with the registration. Arkham delegates acquisition to
+//   the Fnox owner, which obtains the current value from that host's
+//   loopback-only issuer.
 //
 // Assumes:
 // - Which secrets a project uses and which grants it holds is decided

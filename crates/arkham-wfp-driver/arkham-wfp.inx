@@ -1,0 +1,68 @@
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Virtualization
+ClassGuid = {f75a86c0-10d8-4c3a-b233-ed60e4cdfaac}
+Provider = %Provider%
+DriverVer = $DriverVer$
+CatalogFile = arkham-wfp.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DriverFiles = 13
+
+[SourceDisksNames]
+1 = %DriverDescription%,,,
+
+[SourceDisksFiles]
+arkham-wfp.sys = 1
+
+[DriverFiles]
+arkham-wfp.sys
+
+[DefaultInstall.NTamd64]
+CopyFiles = DriverFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = ArkhamWfp,0,LegacyService
+
+[DefaultInstall.NTamd64.10.0...26100]
+CopyFiles = DriverFiles
+
+[DefaultInstall.NTamd64.10.0...26100.Services]
+AddService = ArkhamWfp,0,ModernService
+
+[LegacyService]
+DisplayName = %DriverDescription%
+ServiceType = 2
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\arkham-wfp.sys
+LoadOrderGroup = "FSFilter Virtualization"
+Dependencies = FltMgr,BFE
+AddReg = LegacyInstances
+
+[ModernService]
+DisplayName = %DriverDescription%
+ServiceType = 2
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\arkham-wfp.sys
+LoadOrderGroup = "FSFilter Virtualization"
+Dependencies = FltMgr,BFE
+AddReg = ModernInstances
+
+[LegacyInstances]
+HKR,"Instances","DefaultInstance",0x00000000,%InstanceName%
+HKR,"Instances\%InstanceName%","Altitude",0x00000000,%Altitude%
+HKR,"Instances\%InstanceName%","Flags",0x00010001,0
+
+[ModernInstances]
+HKR,"Parameters\Instances","DefaultInstance",0x00000000,%InstanceName%
+HKR,"Parameters\Instances\%InstanceName%","Altitude",0x00000000,%Altitude%
+HKR,"Parameters\Instances\%InstanceName%","Flags",0x00010001,0
+
+[Strings]
+Provider = "Arkham"
+DriverDescription = "Arkham sandbox capture and filesystem projection"
+InstanceName = "Arkham Sandbox"
+Altitude = "$Altitude$"

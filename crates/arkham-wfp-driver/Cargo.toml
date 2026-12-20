@@ -1,0 +1,20 @@
+[package]
+name = "arkham-wfp-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata.dist]
+dist = false
+
+[lib]
+name = "arkham_wfp"
+crate-type = ["cdylib"]
+doctest = false
+test = false
+
+[dependencies]
+arkham-wdk-sys = { workspace = true }
+
+# The WDK ABI is checked in the separate driver build, not by host lints.
+[lints]

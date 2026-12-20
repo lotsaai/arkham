@@ -36,6 +36,33 @@ pub enum Error {
     #[source]
     origin: WasmtimeError,
   },
+  /// The thread that advances the plugin epoch cannot be started.
+  #[error("starting the plugin epoch clock: {source}")]
+  EpochThread {
+    /// Underlying thread creation failure.
+    #[source]
+    source: std::io::Error,
+  },
+  /// The operator cannot read a component file for publication.
+  #[error("plugin `{name}`: cannot read `{path}`: {source}", path = path.display())]
+  ReadComponent {
+    /// Plugin being published.
+    name: String,
+    /// Component file that failed to read.
+    path: PathBuf,
+    /// Underlying read failure.
+    #[source]
+    source: std::io::Error,
+  },
+  /// The published bytes do not compile into a Wasm component.
+  #[error("plugin `{name}`: cannot compile published component: {origin}")]
+  CompileComponent {
+    /// Plugin being loaded.
+    name: String,
+    /// Underlying compilation failure.
+    #[source]
+    origin: WasmtimeError,
+  },
   /// A component file cannot be read or compiled.
   #[error("plugin `{name}`: cannot load `{path}`: {origin}", path = path.display())]
   LoadComponent {

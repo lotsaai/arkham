@@ -42,7 +42,7 @@ done
 metadata_dir="$MISE_CONFIG_ROOT/target/nextest"
 mkdir -p "$metadata_dir"
 cargo metadata --locked --format-version 1 "${cargo_args[@]}" > "$metadata_dir/cargo-metadata.json"
-cargo nextest list --locked --cargo-quiet --workspace --exclude arkham-ebpf-programs \
+bash "$MISE_CONFIG_ROOT/.mise/cargo-workspace.sh" nextest list --locked --cargo-quiet \
   "${cargo_args[@]}" "${build_args[@]}" --list-type binaries-only --message-format json \
   | jq -e 'select(has("rust-build-meta"))' > "$metadata_dir/binaries-metadata.json"
 if [[ "$(uname -s)" == Linux ]]; then

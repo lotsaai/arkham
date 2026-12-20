@@ -1,0 +1,18 @@
+[package]
+name = "arkham-wfp"
+version = "0.3.42"
+edition = "2024"
+description = "grant-scoped MITM proxy: Windows Filtering Platform capture"
+license = "Apache-2.0"
+repository = "https://github.com/casualjim/arkham"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+arkham-proxy = { workspace = true }
+rama = { workspace = true, features = ["tcp"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_IO"] }
+
+[lints]
+workspace = true

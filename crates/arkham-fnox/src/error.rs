@@ -103,16 +103,32 @@ pub enum Error {
     source: Box<FnoxError>,
   },
   /// A lease's issuing endpoint is not a URL.
-  #[error("fnox lease `{name}`: issuing endpoint `{url}` is not a URL: {source}")]
+  #[error("fnox lease `{name}`: issuing endpoint is not a URL: {source}")]
   IssuingUrl {
     /// Lease name.
     name: String,
-    /// The endpoint fnox reported.
-    url: String,
     /// Parse failure.
     #[source]
     source: ParseError,
   },
+  /// The requested lease is not one the owner can issue.
+  #[error("fnox lease `{name}` has no declared issuing backend")]
+  LeaseNotDeclared {
+    /// Requested lease name.
+    name: String,
+  },
+  /// A delegated lease handle does not own the project's fnox.
+  #[error("delegated fnox leases do not have a local owner")]
+  NotLeaseOwner,
+  /// The connection to the operator who owns a project's fnox was lost.
+  #[error("fnox lease operator disconnected")]
+  OperatorDisconnected,
+  /// The operator could not complete the requested fnox operation.
+  #[error("fnox lease operation failed on the operator")]
+  OperatorLeaseFailed,
+  /// The operator returned the result of a different operation.
+  #[error("fnox lease operator returned an unexpected reply")]
+  OperatorLeaseUnexpectedReply,
   /// The fnox config already declares a lease by this name.
   #[error("fnox config {}: lease `{name}` already exists", path.display())]
   LeaseExists {

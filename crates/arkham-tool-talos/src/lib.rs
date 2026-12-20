@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 
 use arkham_config::{EndpointScope, HostPat};
 use arkham_config::{Origin, RewriteFormat, SandboxDecoys};
-use arkham_pki::{CertAuthority, client_pair_pem};
+#[cfg(test)]
+use arkham_pki::CertAuthority;
+use arkham_pki::ClientCertificateIssuer;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_norway::{Mapping, Value, from_str};
@@ -120,7 +122,7 @@ struct Allowed {
 /// missing, unknown, or has nothing to substitute, an endpoint is not an
 /// allow entry, a certificate field is not base64, or two granted contexts
 /// cannot be told apart on one destination.
-pub fn adapt(source: &Path, content: &[u8], ca: &CertAuthority, decoys: &mut SandboxDecoys) -> Result<Vec<RewriteAdapted>> {
+pub fn adapt(source: &Path, content: &[u8], ca: &dyn ClientCertificateIssuer, decoys: &mut SandboxDecoys) -> Result<Vec<RewriteAdapted>> {
   let text = String::from_utf8_lossy(content);
   let doc: TalosDoc = from_str(&text).map_err(|err| Error::RewriteYaml {
     file: source.to_path_buf(),
@@ -167,7 +169,7 @@ pub fn adapt(source: &Path, content: &[u8], ca: &CertAuthority, decoys: &mut San
   let mut guest_certs = Vec::with_capacity(prepared.len());
   let mut guest_keys = Vec::with_capacity(prepared.len());
   for label in &labels {
-    let (cert, key) = table.pair(label, || client_pair_pem(ca, label))?;
+    let (cert, key) = table.pair(label, || ca.issue_client(label))?;
     guest_certs.push(cert.into_bytes());
     guest_keys.push(key.into_bytes());
   }
@@ -272,7 +274,7 @@ fn normalize_endpoint(endpoint: &str) -> String {
 fn decoy_doc(
   text: &str,
   source: &Path,
-  ca: &CertAuthority,
+  ca: &dyn ClientCertificateIssuer,
   prepared: &[Prepared],
   guest_certs: &[Vec<u8>],
   guest_keys: &[Vec<u8>],
@@ -282,7 +284,7 @@ fn decoy_doc(
     file: source.to_path_buf(),
     source: err,
   })?;
-  let guest_ca = Value::String(STANDARD.encode(ca.cert_pem()));
+  let guest_ca = Value::String(STANDARD.encode(ca.certificate_pem()));
   let Some(contexts) = root
     .as_mapping_mut()
     .and_then(|map| map.get_mut(Value::String("contexts".to_string())))

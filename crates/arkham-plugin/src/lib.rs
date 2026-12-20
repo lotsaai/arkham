@@ -11,8 +11,7 @@ mod error;
 mod request;
 mod response;
 
-use arkham_config::{PluginDirection, ResolvedPlugin};
-use arkham_config::{Scheme, uri_match};
+use arkham_config::{EndpointScope, PluginDirection, ResolvedPlugin, Scheme, uri_match};
 pub use error::Error;
 use std::fmt;
 use std::pin::Pin;
@@ -134,6 +133,33 @@ enum WorldSupport {
   Both,
 }
 
+/// An operator-read component and its resolved selection policy, without a load path.
+pub struct HeldPlugin {
+  /// Label used in configuration and diagnostics.
+  pub name: String,
+  /// Uncompiled WebAssembly component bytes.
+  pub component: Vec<u8>,
+  /// Parsed allow entries, matched in the same way as for file-backed plugins.
+  pub allow: Vec<EndpointScope>,
+  /// The direction in which the plugin is allowed to rewrite.
+  pub direction: PluginDirection,
+}
+
+impl fmt::Debug for HeldPlugin {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("HeldPlugin")
+      .field("name", &self.name)
+      .field("allow", &self.allow)
+      .field("direction", &self.direction)
+      .finish_non_exhaustive()
+  }
+}
+
+enum ComponentSource<'a> {
+  File(&'a ResolvedPlugin),
+  Held(HeldPlugin),
+}
+
 /// One compiled plugin plus its grant metadata.
 struct LoadedPlugin {
   /// Config label (`[plugins.<name>]`), log identifier only.
@@ -142,7 +168,7 @@ struct LoadedPlugin {
   component: Component,
   /// Parsed allow entries. Plugin matching reads scheme, host and port, so a
   /// database entry just scopes the plugin to that endpoint.
-  allow: Vec<arkham_config::EndpointScope>,
+  allow: Vec<EndpointScope>,
   /// Direction gate from config.
   direction: PluginDirection,
   /// Probed world support.
@@ -151,8 +177,8 @@ struct LoadedPlugin {
 
 /// Grant-gated plugin set: shared engine, components compiled once.
 ///
-/// Write-once for process lifetime; selection hands out fresh per-connection
-/// instances with no shared state and no lock across an await.
+/// Immutable once loaded; selection hands out fresh per-connection instances
+/// with no shared guest state and no lock across an await.
 pub struct Registry {
   /// Shared engine: one configuration, epoch clock, and code cache.
   engine: Engine,
@@ -259,36 +285,79 @@ impl Registry {
   ///
   /// Returns an error when any plugin cannot be read, compiled, or probed.
   pub fn load(plugins: &[ResolvedPlugin]) -> Result<Self, Error> {
+    Self::compile(plugins.iter().map(ComponentSource::File))
+  }
+
+  /// Compile operator-supplied Wasm bytes under the same sandbox as file-backed plugins.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the engine cannot be initialized or a component fails
+  /// compilation or world probing.
+  pub fn from_components(plugins: Vec<HeldPlugin>) -> Result<Self, Error> {
+    Self::compile(plugins.into_iter().map(ComponentSource::Held))
+  }
+
+  fn compile<'a>(plugins: impl ExactSizeIterator<Item = ComponentSource<'a>>) -> Result<Self, Error> {
     let mut config = Config::new();
     config.epoch_interruption(true);
     config.consume_fuel(true);
-    let engine = Engine::new(&config).map_err(|err| Error::Engine { origin: err })?;
+    let engine = Engine::new(&config).map_err(|origin| Error::Engine { origin })?;
     let mut loaded = Vec::with_capacity(plugins.len());
-    for plugin in plugins {
-      let component = Component::from_file(&engine, &plugin.path).map_err(|err| Error::LoadComponent {
-        name: plugin.name.clone(),
-        path: plugin.path.clone(),
-        origin: err,
-      })?;
-      let support = probe_world(&engine, &component, &plugin.name)?;
+    for source in plugins {
+      let (name, allow, direction, component) = match source {
+        ComponentSource::File(plugin) => {
+          let component = Component::from_file(&engine, &plugin.path).map_err(|origin| Error::LoadComponent {
+            name: plugin.name.clone(),
+            path: plugin.path.clone(),
+            origin,
+          })?;
+          (plugin.name.clone(), plugin.allow.clone(), plugin.direction, component)
+        }
+        ComponentSource::Held(HeldPlugin {
+          name,
+          component,
+          allow,
+          direction,
+        }) => {
+          let component = Component::new(&engine, component).map_err(|origin| Error::CompileComponent {
+            name: name.clone(),
+            origin,
+          })?;
+          (name, allow, direction, component)
+        }
+      };
+      if loaded.is_empty() {
+        Self::start_epoch(&engine)?;
+      }
+      let support = probe_world(&engine, &component, &name)?;
       loaded.push(LoadedPlugin {
-        name: plugin.name.clone(),
+        name,
         component,
-        allow: plugin.allow.clone(),
-        direction: plugin.direction,
+        allow,
+        direction,
         support,
       });
     }
-    if !loaded.is_empty() {
-      let epoch_engine = engine.clone();
-      std::thread::spawn(move || {
+    Ok(Self { engine, plugins: loaded })
+  }
+
+  fn start_epoch(engine: &Engine) -> Result<(), Error> {
+    // Probes instantiate guests too. Keep the clock running until the last
+    // registry or live instance releases the engine, including across reloads.
+    let epoch_engine = engine.weak();
+    let _epoch_thread = std::thread::Builder::new()
+      .spawn(move || {
         loop {
           std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
-          epoch_engine.increment_epoch();
+          let Some(engine) = epoch_engine.upgrade() else {
+            break;
+          };
+          engine.increment_epoch();
         }
-      });
-    }
-    Ok(Self { engine, plugins: loaded })
+      })
+      .map_err(|source| Error::EpochThread { source })?;
+    Ok(())
   }
 
   /// First plugin whose grants, direction gate, and world support match this
@@ -606,7 +675,6 @@ impl RewriteHook for PluginInstance {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use arkham_config::EndpointScope;
 
   /// Empty load: no components, no epoch thread.
   fn empty_registry() -> Registry {
@@ -625,6 +693,21 @@ mod tests {
     let allow: EndpointScope = "https://other.example.com".parse().unwrap();
     assert!(!uri_match(&[allow], Scheme::Https, "api.example.com", 443));
     assert!(registry.select(Scheme::Https, "api.example.com", 443, Direction::Request).is_none());
+  }
+
+  #[test]
+  fn held_component_without_rewrite_exports_is_rejected() {
+    let plugin = HeldPlugin {
+      name: "not-a-rewriter".into(),
+      // A valid, empty WebAssembly component with no rewrite exports.
+      component: b"\0asm\x0d\0\x01\0".to_vec(),
+      allow: vec!["https://api.example.com".parse().unwrap()],
+      direction: PluginDirection::Both,
+    };
+    assert!(matches!(
+      Registry::from_components(vec![plugin]),
+      Err(Error::NeitherWorld { name, .. }) if name == "not-a-rewriter"
+    ));
   }
 
   #[test]

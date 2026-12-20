@@ -151,7 +151,7 @@ jobs:
         uses: jdx/mr-boxington-action@v1
 
       - name: Clippy
-        run: cargo clippy --locked --workspace --exclude arkham-ebpf-programs --exclude arkham-ebpf --all-targets -- -D warnings
+        run: bash .mise/cargo-workspace.sh clippy --locked --all-targets -- -D warnings
 
       # Linux routes all of 127.0.0.0/8 to loopback; macOS answers on
       # 127.0.0.1 only. The dial and model replay tests bind .2 and .3 too.
@@ -180,7 +180,7 @@ jobs:
         run: |-
           set -euo pipefail
           mise run build:plugins
-          ARKHAM_PLUGIN_FIXTURES="$PWD/target/plugins" cargo nextest run --locked --cargo-quiet --workspace --exclude arkham-ebpf-programs --exclude arkham-ebpf --status-level=slow
+          ARKHAM_PLUGIN_FIXTURES="$PWD/target/plugins" bash .mise/cargo-workspace.sh nextest run --locked --cargo-quiet --status-level=slow
 
   windows:
     name: Windows x64 (MSVC)
@@ -218,10 +218,65 @@ jobs:
             rust@stable cmake hk pkl mr-boxington
             cargo:cargo-sort cargo:cargo-audit aqua:tamasfe/taplo
             hadolint shellcheck lychee github:betterleaks/betterleaks
+            aqua:nextest-rs/nextest/cargo-nextest node java npm:@informalsystems/quint
           cache: true
 
       - name: Lint and check Windows targets
         run: mise run check
 
-      - name: Link native Windows executable
-        run: mise run build:debug
+      - name: Install the Windows SDK and WDK on the runner
+        run: |
+          if (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+            Install-Module -Name Microsoft.WinGet.Client -Scope CurrentUser -Repository PSGallery -Force
+            Repair-WinGetPackageManager
+            $env:PATH += ";$env:LOCALAPPDATA\Microsoft\WindowsApps"
+          }
+          $currentStatuses = @(0, 0x8A15002B, 0x8A150061) # Installed, no applicable update, or already present.
+          foreach ($id in 'Microsoft.WindowsSDK.10.0.28000', 'Microsoft.WindowsWDK.10.0.28000') {
+            winget.exe install --id $id --exact --source winget --silent --disable-interactivity `
+              --accept-package-agreements --accept-source-agreements
+            if ($LASTEXITCODE -notin $currentStatuses) {
+              throw "WinGet failed to install $id (exit $LASTEXITCODE)"
+            }
+          }
+          exit 0
+
+      - name: Verify daemon CLI and native driver artifacts
+        run: mise run verify:windows-daemon
+
+      - name: Verify restricted launch and process-tree termination
+        run: mise run verify:windows-launcher
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Verify CLI and loopback HTTP and HTTPS
+        run: mise run verify:windows-cli
+
+      # Use the release pinned by Quint without hitting the shared runner IP's
+      # anonymous GitHub API quota.
+      - name: Set up the native Quint evaluator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $quint = Join-Path (mise where npm:@informalsystems/quint) 'node_modules/@informalsystems/quint/dist/src/rust/binaryManager.js'
+          $version = node.exe -e 'process.stdout.write(require(process.argv[1]).QUINT_EVALUATOR_VERSION)' $quint
+          $asset = 'quint_evaluator-x86_64-pc-windows-msvc.zip'
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $dir = Join-Path $HOME ".quint/rust-evaluator-$version"
+          gh release download "evaluator/$version" --repo quint-co/quint --pattern $asset --output $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath $dir
+          if (!(Test-Path -LiteralPath (Join-Path $dir 'quint_evaluator.exe') -PathType Leaf)) {
+            throw 'The Quint release did not contain the native Windows evaluator.'
+          }
+
+      # Keep these sequential: the Rust linker and TLC both need memory.
+      - name: Run Windows workspace and WASM plugin tests
+        run: mise run test:rust
+
+      - name: Check formal models on Windows
+        run: mise run test:specs
+
+      # Live WFP and the Linux container suites still run in `mise run verify`
+      # on a Windows VM with a trusted driver and Linux container engine.

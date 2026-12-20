@@ -13,6 +13,62 @@ pub enum Error {
   /// An I/O failure.
   #[error(transparent)]
   Io(#[from] std::io::Error),
+  /// The daemon could not create a Windows job.
+  #[cfg(windows)]
+  #[error("creating the sandbox job")]
+  CreateJob(#[source] std::io::Error),
+  /// The Windows job could not be configured to terminate on close.
+  #[cfg(windows)]
+  #[error("configuring sandbox job limits")]
+  ConfigureJob(#[source] std::io::Error),
+  /// The sandbox process could not be assigned to its Windows job.
+  #[cfg(windows)]
+  #[error("assigning the sandbox process to its job")]
+  AssignJob(#[source] std::io::Error),
+  /// A Windows sandbox capability could not be derived.
+  #[cfg(windows)]
+  #[error("deriving a sandbox capability")]
+  DeriveCapability(#[source] std::io::Error),
+  /// Windows could not create and restrict the agent's token.
+  #[cfg(windows)]
+  #[error("restricting the sandbox token")]
+  RestrictToken(#[source] std::io::Error),
+  /// The restricted token could not be set to allow access to its own objects.
+  #[cfg(windows)]
+  #[error("setting the sandbox token's default object access")]
+  TokenObjectAccess(#[source] std::io::Error),
+  /// The Windows sandbox token could not be lowered to low integrity.
+  #[cfg(windows)]
+  #[error("setting sandbox token integrity")]
+  SetTokenIntegrity(#[source] std::io::Error),
+  /// The restricted token could not be moved to the service's Windows session.
+  #[cfg(windows)]
+  #[error("assigning the sandbox token to the launcher's Windows session")]
+  SetTokenSession(#[source] std::io::Error),
+  /// The sandbox's separate Windows desktop could not be created.
+  #[cfg(windows)]
+  #[error("creating the sandbox desktop")]
+  CreateDesktop(#[source] std::io::Error),
+  /// The new sandbox window station could not be created or selected.
+  #[cfg(windows)]
+  #[error("creating the sandbox window station")]
+  CreateWindowStation(#[source] std::io::Error),
+  /// The launcher could not return to its original window station.
+  #[cfg(windows)]
+  #[error("restoring the operator's window station")]
+  RestoreWindowStation(#[source] std::io::Error),
+  /// The restricted workload could not be created suspended.
+  #[cfg(windows)]
+  #[error("creating the suspended sandbox process")]
+  StartAgent(#[source] std::io::Error),
+  /// Windows could not start the admitted process's initial thread.
+  #[cfg(windows)]
+  #[error("resuming the sandbox process")]
+  ResumeAgent(#[source] std::io::Error),
+  /// Windows could not wait for the root process or read its exit code.
+  #[cfg(windows)]
+  #[error("waiting for the Windows sandbox process")]
+  WaitAgent(#[source] std::io::Error),
   /// The session process identity changed.
   #[error("session identity changed before the cgroup was confirmed")]
   SessionReused,
@@ -118,6 +174,22 @@ impl Error {
       }
       Self::Config(_) => "configuration could not be read".to_string(),
       Self::Io(_) => "session files could not be prepared".to_string(),
+      #[cfg(windows)]
+      Self::CreateJob(_) | Self::ConfigureJob(_) | Self::AssignJob(_) => "the Windows sandbox job could not be enforced".to_string(),
+      #[cfg(windows)]
+      Self::DeriveCapability(_)
+      | Self::RestrictToken(_)
+      | Self::TokenObjectAccess(_)
+      | Self::SetTokenIntegrity(_)
+      | Self::SetTokenSession(_) => "the Windows sandbox token could not be enforced".to_string(),
+      #[cfg(windows)]
+      Self::CreateDesktop(_)
+      | Self::CreateWindowStation(_)
+      | Self::RestoreWindowStation(_)
+      | Self::StartAgent(_)
+      | Self::ResumeAgent(_) => "the Windows sandbox process could not be started".to_string(),
+      #[cfg(windows)]
+      Self::WaitAgent(_) => "the Windows sandbox process exit could not be observed".to_string(),
       Self::ControlMessage { .. } | Self::ControlLimit => "registration failed".to_string(),
       #[cfg(target_os = "linux")]
       Self::LandlockPath { .. } | Self::Landlock { .. } | Self::LandlockIncomplete => "landlock did not enforce the profile".to_string(),

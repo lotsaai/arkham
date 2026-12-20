@@ -538,12 +538,14 @@ mod pg_tls {
   async fn postgres_silent_upstream_closes_within_the_budget() {
     let ca = CertAuthority::generate().unwrap();
     let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let stub_port = stub.local_addr().unwrap().port();
+    let addr = stub.local_addr().unwrap();
+    let stub_port = addr.port();
     tokio::spawn(async move {
       let (_stream, _) = stub.accept().await.unwrap();
       tokio::time::sleep(Duration::from_secs(30)).await;
     });
     let mut cfg = pg_cfg(stub_port, "sslmode=require");
+    cfg.proxy.resolve.insert("localhost".into(), vec![addr.ip()]);
     cfg.proxy.handshake_timeout_secs = 1;
     let (proxy_addr, _proxy) = run_proxy_with(state_with(&cfg, &ca)).await;
 

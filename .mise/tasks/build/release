@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
 
 #MISE description="Build the application (Release)"
-#MISE sources=["Cargo.toml", "Cargo.lock", "src/**", "crates/**", "rules/**"]
+#MISE sources=["Cargo.toml", "Cargo.lock", "src/**", "crates/**", "rules/**", ".mise/cargo-workspace.sh"]
 #MISE outputs=["target/release/arkham"]
 #MISE dir="{{config_root}}"
 
 set -euo pipefail
 source "$MISE_CONFIG_ROOT/.mise/sandbox.sh"
 
-# `--exclude arkham-ebpf-programs`: it is a workspace member only so `aya-build`
-# can resolve it, and its sources compile for the `bpf` target alone. Every
-# host-wide command has to exclude it.
-cargo build --locked --quiet --release --workspace --exclude arkham-ebpf-programs "$@"
+bash "$MISE_CONFIG_ROOT/.mise/cargo-workspace.sh" build --locked --quiet --release "$@"

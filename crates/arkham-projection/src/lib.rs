@@ -4,7 +4,7 @@ mod forge;
 mod protected;
 
 pub use forge::{forged_bytes, indexed_aliases, inode_index, projection_files, scan_roots};
-pub use protected::{projected_files, protected_config_paths, push_with_aliases};
+pub use protected::{CaKeySource, projected_files, protected_config_paths, push_with_aliases};
 
 #[cfg(all(test, unix))]
 use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};

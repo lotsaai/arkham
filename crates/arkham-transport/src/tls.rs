@@ -93,26 +93,28 @@ pub fn cached_roots(roots: &DashMap<RootCert, Arc<RootCertStore>>, root: &RootCe
     return Ok(store.clone());
   }
   let store = match root {
-    RootCert::Path(path) => {
-      let pem = std::fs::read(path).map_err(|err| Error::SslRootCert {
-        path: path.clone(),
+    RootCert::Source(material) => {
+      let pem = material.read().map_err(|err| Error::SslRootCert {
+        material: material.clone(),
         source: err.into(),
       })?;
       let mut store = RootCertStore::empty();
       let mut anchors = 0usize;
       for cert in CertificateDer::pem_slice_iter(&pem) {
         let cert = cert.map_err(|err| Error::SslRootCert {
-          path: path.clone(),
+          material: material.clone(),
           source: err.into(),
         })?;
         store.add(cert).map_err(|err| Error::SslRootCert {
-          path: path.clone(),
+          material: material.clone(),
           source: err.into(),
         })?;
         anchors += 1;
       }
       if anchors == 0 {
-        return Err(Error::EmptyRootCert { path: path.clone() });
+        return Err(Error::EmptyRootCert {
+          material: material.clone(),
+        });
       }
       store
     }

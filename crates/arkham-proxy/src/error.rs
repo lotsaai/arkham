@@ -39,6 +39,28 @@ pub enum Error {
     #[source]
     source: Box<dyn StdError + Send + Sync>,
   },
+  /// A central registration contains a CA bundle or plugin file path.
+  #[cfg(any(windows, test))]
+  #[error("project registration requires held CA bundles and plugin components")]
+  ProjectAssetPath,
+  /// A CA bundle or plugin field is too large to encode for publication.
+  #[cfg(windows)]
+  #[error("project assets exceed the wire format size limit")]
+  ProjectAssetSize,
+  /// The received project asset frame is malformed or unsupported.
+  #[cfg(windows)]
+  #[error("invalid project asset frame")]
+  ProjectAssetFrame,
+  /// The plugin's endpoint grants cannot be transferred.
+  #[cfg(windows)]
+  #[error("plugin `{name}`: cannot transfer endpoint grants: {source}")]
+  ProjectPluginGrants {
+    /// Plugin associated with the endpoint grants.
+    name: String,
+    /// Underlying grant snapshot failure.
+    #[source]
+    source: Box<ConfigError>,
+  },
   /// A trust bundle does not load.
   #[error(transparent)]
   TrustAnchors(#[from] TrustAnchorsError),
@@ -121,6 +143,10 @@ pub enum Error {
   /// A project was registered at cgroup id zero.
   #[error("cgroup id zero is not a project")]
   ProjectCgroup,
+  /// The kernel delivered a redirect for a sandbox with no live registration.
+  #[cfg(windows)]
+  #[error("WFP redirect does not belong to a registered project")]
+  UnknownWfpProject,
   /// The state directory does not resolve.
   #[error(transparent)]
   StateDir(Box<ConfigError>),

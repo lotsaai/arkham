@@ -10,18 +10,99 @@ use std::collections::hash_map::Entry;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+#[cfg(any(windows, test))]
+use arkham_config::{Held, MaterialAccess};
 use arkham_config::{Material, ProjectEntry, ResolvedConfig, SandboxStore};
 use arkham_fnox::{Leases, Obtained};
 use arkham_pki::CertAuthority;
+#[cfg(any(windows, test))]
+use arkham_plugin::HeldPlugin;
 use arkham_plugin::Registry;
 use arkham_transport::{CloseNeedles, CredentialPair, Direction, LeaseRenewal, MintStore, minted_pairs, redaction_pairs};
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::sync::watch;
 
+#[cfg(any(windows, test))]
+use crate::TrustAnchorsError;
 use crate::connection::trust_anchors;
 use crate::minted;
 use crate::snapshot::{Live, Snapshot};
 use crate::{Error, HttpsRelay, ProxyState, entry_anchors, https_relay};
+
+#[cfg(windows)]
+mod assets_wire;
+
+/// Project root CA bundles and Wasm plugins held for publication to the Windows daemon.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub struct ProjectAssets {
+  /// Contents of the project's `[proxy].root_certs` bundles in config order.
+  pub root_certs: Vec<Vec<u8>>,
+  /// Components and their resolved selection policies in config order.
+  pub plugins: Vec<HeldPlugin>,
+}
+
+#[cfg(any(windows, test))]
+impl Debug for ProjectAssets {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    f.debug_struct("ProjectAssets")
+      .field("root_bundle_count", &self.root_certs.len())
+      .field("plugins", &self.plugins)
+      .finish()
+  }
+}
+
+#[cfg(any(windows, test))]
+impl ProjectAssets {
+  /// Read the configured files in the operator process before publishing the project.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error naming the root bundle or plugin file that could not be read.
+  pub fn read(resolved: &ResolvedConfig) -> Result<Self, Error> {
+    Self::read_with(resolved, |path, _| std::fs::read(path))
+  }
+
+  /// Read the public trust bundles and operator-only components with the supplied file reader.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error naming the root bundle or plugin file that could not be read.
+  pub fn read_with(
+    resolved: &ResolvedConfig,
+    mut read: impl FnMut(&std::path::Path, MaterialAccess) -> std::io::Result<Vec<u8>>,
+  ) -> Result<Self, Error> {
+    let root_certs = resolved
+      .proxy
+      .root_certs
+      .iter()
+      .map(|path| {
+        read(path, MaterialAccess::Public).map_err(|source| TrustAnchorsError::Read {
+          material: Material::File(path.clone()),
+          source,
+        })
+      })
+      .collect::<Result<_, _>>()?;
+    let plugins = resolved
+      .plugins
+      .iter()
+      .map(|plugin| {
+        let component = read(&plugin.path, MaterialAccess::Private).map_err(|source| arkham_plugin::Error::ReadComponent {
+          name: plugin.name.clone(),
+          path: plugin.path.clone(),
+          source,
+        })?;
+        Ok::<_, arkham_plugin::Error>(HeldPlugin {
+          name: plugin.name.clone(),
+          component,
+          allow: plugin.allow.clone(),
+          direction: plugin.direction,
+        })
+      })
+      .collect::<Result<_, _>>()?;
+    Ok(Self { root_certs, plugins })
+  }
+}
 
 /// One registered project: its resolved config and the routes protocol
 /// crates built from it, the leases it declares, and the relays that
@@ -95,24 +176,62 @@ impl Projects {
   }
 }
 
-/// The HTTPS relay plus one relay per distinct `root_cert` bundle.
-pub(crate) fn build_relays(resolved: &ResolvedConfig, ca: &CertAuthority) -> Result<(HttpsRelay, HashMap<Material, HttpsRelay>), Error> {
-  let mut global = Vec::new();
-  for path in &resolved.proxy.root_certs {
-    global.extend(trust_anchors(&Material::File(path.clone()))?);
+pub(crate) struct BuiltAssets {
+  pub(crate) plugins: Arc<Registry>,
+  pub(crate) relay: HttpsRelay,
+  pub(crate) extra_relays: HashMap<Material, HttpsRelay>,
+}
+
+impl BuiltAssets {
+  pub(crate) fn from_files(resolved: &ResolvedConfig, ca: &CertAuthority) -> Result<Self, Error> {
+    let plugins = Registry::load(&resolved.plugins)?;
+    let global = resolved.proxy.root_certs.iter().cloned().map(Material::File);
+    Self::build(ca, plugins, global, entry_anchors(resolved))
   }
-  let relay = https_relay(ca, &global)?;
-  let mut extra_relays = HashMap::new();
-  for bundle in entry_anchors(resolved) {
-    let mut anchors = global.clone();
-    anchors.extend(trust_anchors(&bundle)?);
-    let extra_relay = https_relay(ca, &anchors).map_err(|source| Error::EntryTrustBundle {
-      bundle: bundle.clone(),
-      source: Box::new(source),
-    })?;
-    extra_relays.insert(bundle, extra_relay);
+
+  #[cfg(any(windows, test))]
+  fn from_held(resolved: &ResolvedConfig, assets: ProjectAssets, ca: &CertAuthority) -> Result<Self, Error> {
+    let entries = entry_anchors(resolved);
+    if !resolved.proxy.root_certs.is_empty() || !resolved.plugins.is_empty() || entries.iter().any(|bundle| bundle.path().is_some()) {
+      return Err(Error::ProjectAssetPath);
+    }
+    let plugins = Registry::from_components(assets.plugins)?;
+    let global = assets
+      .root_certs
+      .into_iter()
+      .enumerate()
+      .map(|(index, bytes)| Material::Held(Held::new(format!("published root bundle {index}"), bytes)));
+    Self::build(ca, plugins, global, entries)
   }
-  Ok((relay, extra_relays))
+
+  /// One HTTPS relay with project-wide roots, plus one per distinct entry bundle.
+  fn build(
+    ca: &CertAuthority,
+    plugins: Registry,
+    global_bundles: impl IntoIterator<Item = Material>,
+    entries: Vec<Material>,
+  ) -> Result<Self, Error> {
+    let mut global = Vec::new();
+    for bundle in global_bundles {
+      global.extend(trust_anchors(&bundle)?);
+    }
+    let relay = https_relay(ca, &global)?;
+    let mut extra_relays = HashMap::new();
+    for bundle in entries {
+      let mut anchors = global.clone();
+      anchors.extend(trust_anchors(&bundle)?);
+      let extra_relay = https_relay(ca, &anchors).map_err(|source| Error::EntryTrustBundle {
+        bundle: bundle.clone(),
+        source: Box::new(source),
+      })?;
+      extra_relays.insert(bundle, extra_relay);
+    }
+    Ok(Self {
+      plugins: Arc::new(plugins),
+      relay,
+      extra_relays,
+    })
+  }
 }
 
 impl ProxyState {
@@ -131,6 +250,7 @@ impl ProxyState {
   ///
   /// Returns an error when the project id is zero, a protocol crate rejects
   /// a rule, a plugin cannot be loaded, or a trust bundle cannot be read.
+  #[cfg(any(not(windows), test))]
   pub fn register_project(
     &self,
     entry: &ProjectEntry,
@@ -138,7 +258,36 @@ impl ProxyState {
     leases: Option<Leases>,
     ca: &CertAuthority,
   ) -> Result<(), Error> {
-    let mut update = self.prepare_project(entry.id(), resolved, leases, ca)?;
+    let update = self.prepare_project(entry.id(), resolved, leases, |resolved| BuiltAssets::from_files(resolved, ca))?;
+    self.register_prepared(entry, update)
+  }
+
+  /// Publish a Windows project's grants, leases, and operator-held proxy assets.
+  ///
+  /// `resolved.proxy.root_certs` and `resolved.plugins` must be empty: the
+  /// corresponding contents arrive in `assets`. Per-entry root bundles in
+  /// `resolved.grants` must already be held. No component or CA bundle path is opened.
+  ///
+  /// # Errors
+  ///
+  /// Rejects path-backed proxy assets or a zero id. A rule, plugin, trust
+  /// bundle, or mint store that fails to initialize leaves the registration unchanged.
+  #[cfg(any(windows, test))]
+  pub fn register_held_project(
+    &self,
+    entry: &ProjectEntry,
+    resolved: ResolvedConfig,
+    assets: ProjectAssets,
+    leases: Option<Leases>,
+    ca: &CertAuthority,
+  ) -> Result<(), Error> {
+    let update = self.prepare_project(entry.id(), resolved, leases, |resolved| {
+      BuiltAssets::from_held(resolved, assets, ca)
+    })?;
+    self.register_prepared(entry, update)
+  }
+
+  fn register_prepared(&self, entry: &ProjectEntry, mut update: ProjectUpdate) -> Result<(), Error> {
     if self.project_mint(entry.id()).is_none() {
       update.mint_store = Some(minted::fresh(entry)?);
     }
@@ -151,6 +300,7 @@ impl ProxyState {
   /// # Errors
   ///
   /// Returns an error if a project cannot be prepared or a lease cannot be renewed.
+  #[cfg(any(not(windows), test))]
   pub async fn replace_projects(
     &self,
     registrations: impl IntoIterator<Item = (ProjectEntry, ResolvedConfig, Option<Leases>)>,
@@ -158,7 +308,11 @@ impl ProxyState {
   ) -> Result<(), Error> {
     let mut updates = registrations
       .into_iter()
-      .map(|(entry, resolved, leases)| self.prepare_project(entry.id(), resolved, leases, ca).map(|update| (entry, update)))
+      .map(|(entry, resolved, leases)| {
+        self
+          .prepare_project(entry.id(), resolved, leases, |resolved| BuiltAssets::from_files(resolved, ca))
+          .map(|update| (entry, update))
+      })
       .collect::<Result<Vec<_>, _>>()?;
     let mut renewals = Vec::new();
     for (entry, update) in &mut updates {
@@ -178,14 +332,17 @@ impl ProxyState {
     cgroup_id: u64,
     resolved: ResolvedConfig,
     leases: Option<Leases>,
-    ca: &CertAuthority,
+    build_assets: impl FnOnce(&ResolvedConfig) -> Result<BuiltAssets, Error>,
   ) -> Result<ProjectUpdate, Error> {
     if cgroup_id == 0 {
       return Err(Error::ProjectCgroup);
     }
     let snapshot = Arc::new(Snapshot::new(resolved, self.protocols)?);
-    let plugins = Arc::new(Registry::load(&snapshot.config.plugins)?);
-    let (relay, extra_relays) = build_relays(&snapshot.config, ca)?;
+    let BuiltAssets {
+      plugins,
+      relay,
+      extra_relays,
+    } = build_assets(&snapshot.config)?;
     let leases = leases.map(Arc::new);
     Ok(ProjectUpdate {
       cgroup_id,
@@ -293,6 +450,17 @@ impl ProxyState {
       return (Arc::clone(&project.live.borrow()), Some(project.live.subscribe()));
     }
     (Arc::clone(&self.config), None)
+  }
+
+  /// Select only a project that completed registration in this daemon.
+  /// Windows terminates the jobs on shutdown and never resumes pending projects.
+  #[cfg(windows)]
+  pub(crate) fn wfp_project(&self, id: std::num::NonZeroU64) -> Option<(Arc<Snapshot>, Live)> {
+    let projects = self.projects.lock();
+    let project = projects.get(&id.get())?;
+    project.mint_store.as_ref()?;
+    let snapshot = Arc::clone(&project.live.borrow());
+    Some((snapshot, project.live.subscribe()))
   }
 
   /// Plugin registry for `cgroup_id`, or the process registry when unknown.
@@ -664,5 +832,98 @@ mod tests {
     second.unregister_project(&kept).expect("unregister");
     drop(second);
     assert_eq!(state(&ca, &dir).registered_ids(), Vec::<u64>::new());
+  }
+
+  #[test]
+  fn central_registration_rejects_all_path_backed_proxy_assets() {
+    arkham_pki::install_crypto_provider();
+    let ca = CertAuthority::generate().unwrap();
+    let dir = tempdir().unwrap();
+    let state = state(&ca, &dir);
+    let project = entry(&state, 7);
+    let path = dir.path().join("operator-owned");
+
+    let mut global_root = resolved("global");
+    global_root.proxy.root_certs.push(path.clone());
+    let mut entry_root = resolved("entry");
+    let Grant::Token { allow, .. } = &mut entry_root.grants[0] else {
+      panic!("expected token grant");
+    };
+    allow[0].root_cert = Some(path.clone().into());
+    let mut plugin_file = resolved("plugin");
+    plugin_file.plugins.push(arkham_config::ResolvedPlugin {
+      name: "path-backed".into(),
+      path,
+      allow: vec!["https://example.com".parse().unwrap()],
+      direction: arkham_config::PluginDirection::Both,
+    });
+
+    for config in [global_root, entry_root, plugin_file] {
+      let registration = state.register_held_project(&project, config, ProjectAssets::default(), None, &ca);
+      assert!(matches!(registration, Err(Error::ProjectAssetPath)), "{registration:?}");
+      assert!(state.attributed(project.id()).1.is_none());
+    }
+  }
+
+  #[test]
+  fn invalid_held_assets_cannot_replace_a_registered_project() {
+    arkham_pki::install_crypto_provider();
+    let ca = CertAuthority::generate().unwrap();
+    let dir = tempdir().unwrap();
+    let state = state(&ca, &dir);
+    let project = entry(&state, 7);
+    state
+      .register_held_project(&project, resolved("current"), ProjectAssets::default(), None, &ca)
+      .unwrap();
+
+    let invalid_bundle = ProjectAssets {
+      root_certs: vec![b"not a PEM bundle".to_vec()],
+      plugins: Vec::new(),
+    };
+    let result = state.register_held_project(&project, resolved("invalid-roots"), invalid_bundle, None, &ca);
+    assert!(matches!(result, Err(Error::TrustAnchors(_))), "{result:?}");
+
+    let invalid_plugin = ProjectAssets {
+      root_certs: Vec::new(),
+      plugins: vec![HeldPlugin {
+        name: "bad-component".into(),
+        component: b"not WebAssembly".to_vec(),
+        allow: vec!["https://example.com".parse().unwrap()],
+        direction: arkham_config::PluginDirection::Both,
+      }],
+    };
+    let result = state.register_held_project(&project, resolved("invalid-plugin"), invalid_plugin, None, &ca);
+    assert!(
+      matches!(result, Err(Error::Plugin(arkham_plugin::Error::CompileComponent { .. }))),
+      "{result:?}"
+    );
+    let (snapshot, _) = state.attributed(project.id());
+    assert_eq!(snapshot.config.grants[0].credential().unwrap().label, "current");
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn wfp_routes_only_current_registrations() {
+    arkham_pki::install_crypto_provider();
+    let ca = CertAuthority::generate().unwrap();
+    let dir = tempdir().unwrap();
+    let id = std::num::NonZeroU64::new(7).unwrap();
+    let first = state(&ca, &dir);
+    let project = entry(&first, id.get());
+    assert!(first.wfp_project(id).is_none());
+    first
+      .register_held_project(&project, resolved("first"), ProjectAssets::default(), None, &ca)
+      .unwrap();
+    drop(first);
+
+    let restarted = state(&ca, &dir);
+    assert!(restarted.wfp_project(id).is_none(), "WFP must not route a pending project");
+    restarted
+      .register_held_project(&project, resolved("current"), ProjectAssets::default(), None, &ca)
+      .unwrap();
+    let (snapshot, _) = restarted.wfp_project(id).expect("WFP accepts a live project");
+    assert_eq!(snapshot.config.grants[0].credential().unwrap().label, "current");
+    restarted.unregister_project(&project).unwrap();
+    assert!(restarted.wfp_project(id).is_none());
   }
 }

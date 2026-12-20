@@ -10,8 +10,13 @@
 set -euo pipefail
 source "$MISE_CONFIG_ROOT/.mise/sandbox.sh"
 
+if [[ "$(uname -s)" != Linux ]]; then
+  echo "test:ebpf requires Linux" >&2
+  exit 1
+fi
+
 # Match the workspace Rust test build so Nextest can reuse its artifacts.
-test_bin=$(cargo nextest list --locked --cargo-quiet --workspace --exclude arkham-ebpf-programs \
+test_bin=$(bash "$MISE_CONFIG_ROOT/.mise/cargo-workspace.sh" nextest list --locked --cargo-quiet \
   --list-type binaries-only --message-format json |
   jq -er '.["rust-binaries"]["arkham-ebpf"]["binary-path"]')
 

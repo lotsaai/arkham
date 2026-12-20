@@ -6,10 +6,9 @@
 //! hold-until-complete buffer.
 
 use std::io::{Error as IoError, ErrorKind};
-use std::path::Path;
 use std::time::Duration;
 
-use arkham_config::{GuestTlsMode, RootCert};
+use arkham_config::{GuestTlsMode, Material, RootCert};
 use arkham_transport::{
   Conn, Direction, Error as TransportError, FlaggedOpen, FlaggedScope, GuestStream, MintBucket, Prefixed, RelayEnd, RelayUpgrade,
   Rewritten, TlsCache, TlsHalves, Wire, guest_tls_opening, log_hits, open_flagged, relay_guarded, relay_settled, relay_stop, within,
@@ -40,8 +39,8 @@ impl TlsHalves for LdapTransport<'_> {
     scope.root_cert.as_ref()
   }
 
-  fn client_paths<'a>(&self, scope: &'a LdapScope) -> Option<(&'a Path, &'a Path)> {
-    Some((scope.client_cert.as_deref()?, scope.client_key.as_deref()?))
+  fn client_materials<'a>(&self, scope: &'a LdapScope) -> Option<(&'a Material, &'a Material)> {
+    Some((scope.client_cert.as_ref()?, scope.client_key.as_ref()?))
   }
 
   fn guest_tls(&self, scope: &LdapScope) -> GuestTlsMode {

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use arkham_config::{ConnectionRule, GuestTlsMode, RootCert, TlsRow, apply_guest_tls};
+use arkham_config::{ConnectionRule, GuestTlsMode, Material, MaterialAccess, RootCert, TlsRow, apply_guest_tls};
 use secrecy::{ExposeSecret as _, SecretString};
 use url::Url;
 
@@ -47,9 +47,9 @@ pub struct RedisScope {
   /// Trust anchor for upstream verification, when the real string names one.
   pub root_cert: Option<RootCert>,
   /// PEM client certificate for upstream mTLS, when the real string names one.
-  pub client_cert: Option<PathBuf>,
+  pub client_cert: Option<Material>,
   /// PEM client key for upstream mTLS, when the real string names one.
-  pub client_key: Option<PathBuf>,
+  pub client_key: Option<Material>,
   /// How the guest leg treats client certificates (rule table, not the URL).
   pub guest_tls: GuestTlsMode,
 }
@@ -139,37 +139,24 @@ impl RedisUri {
 /// Trust and identity from one string's query. The scheme states the
 /// transport. `sslmode` and `sslnegotiation` are rejected. `sslrootcert`,
 /// `sslcert`, and `sslkey` are stored on either scheme.
-struct RedisTls {
-  root_cert: Option<RootCert>,
-  client_cert: Option<PathBuf>,
-  client_key: Option<PathBuf>,
+struct RedisTls<'url> {
+  root_cert: Option<&'url str>,
+  client_cert: Option<&'url str>,
+  client_key: Option<&'url str>,
 }
 
-fn redis_tls(uri: &RedisUri) -> Result<RedisTls> {
+fn redis_tls(uri: &RedisUri) -> Result<RedisTls<'_>> {
   let mut root_cert = None;
   let mut client_cert = None;
   let mut client_key = None;
   for (key, value) in &uri.query {
-    let tls_material = match key.as_str() {
+    match key.as_str() {
       "sslmode" | "ssl" | "sslnegotiation" => return Err(Error::TransportQuery { key: key.clone() }),
       "sslrootcert" | "sslcert" | "sslkey" if value.is_empty() => return Err(Error::EmptyQueryPath { key: key.clone() }),
-      "sslrootcert" => Some(if value == "system" {
-        RootCert::System
-      } else {
-        RootCert::Path(PathBuf::from(value))
-      }),
-      "sslcert" => {
-        client_cert = Some(PathBuf::from(value));
-        None
-      }
-      "sslkey" => {
-        client_key = Some(PathBuf::from(value));
-        None
-      }
+      "sslrootcert" => root_cert = Some(value.as_str()),
+      "sslcert" => client_cert = Some(value.as_str()),
+      "sslkey" => client_key = Some(value.as_str()),
       _ => return Err(Error::UnknownQuery { key: key.clone() }),
-    };
-    if let Some(root) = tls_material {
-      root_cert = Some(root);
     }
   }
   if client_cert.is_some() != client_key.is_some() {
@@ -186,11 +173,17 @@ impl RedisScope {
   /// Both legs of a redis rule from its two connection strings: the fake
   /// the rule states, the real the secret source resolved.
   ///
+  /// This parser is for local use: TLS paths become local file references.
+  ///
   /// # Errors
   ///
   /// Either string is not a `redis://` or `rediss://` connection string,
   /// or its query breaks the redis law above.
   pub fn from_urls(fake: &RedisUrl, real: &RedisUrl) -> Result<Self> {
+    Self::parse_urls(fake, real, |path, _| Ok(Material::File(PathBuf::from(path))))
+  }
+
+  fn parse_urls(fake: &RedisUrl, real: &RedisUrl, material: impl Fn(&str, MaterialAccess) -> Result<Material>) -> Result<Self> {
     let downstream = fake.parse()?;
     let upstream = real.parse()?;
     let RedisTls {
@@ -198,6 +191,13 @@ impl RedisScope {
       client_cert,
       client_key,
     } = redis_tls(&upstream)?;
+    let certificate = |path| material(path, MaterialAccess::Public);
+    let root_cert = match root_cert {
+      Some("system") => Some(RootCert::System),
+      path => path.map(certificate).transpose()?.map(RootCert::Source),
+    };
+    let client_cert = client_cert.map(certificate).transpose()?;
+    let client_key = client_key.map(|path| material(path, MaterialAccess::Private)).transpose()?;
     Ok(Self {
       is_downstream_tls: downstream.tls,
       downstream: downstream.leg(),
@@ -226,12 +226,14 @@ impl RedisRoute {
   ///
   /// # Errors
   ///
-  /// Returns an error when either string fails the redis law, or when a
-  /// `tls` row states what only the real string may state.
+  /// Returns an error when either string fails the redis law, a TLS file
+  /// cannot be resolved, or a `tls` row states what only the real string may state.
   pub(crate) fn parse(rule: &ConnectionRule) -> Result<Self> {
     let fake = RedisUrl::new(Leg::Fake, SecretString::from(rule.fake()));
     let real = RedisUrl::new(Leg::Real, rule.real().clone());
-    let mut scope = RedisScope::from_urls(&fake, &real)?;
+    let mut scope = RedisScope::parse_urls(&fake, &real, |path, access| {
+      rule.upstream_material(path.into(), access).map_err(Error::UpstreamMaterial)
+    })?;
     scope.guest_tls = apply_guest_tls(rule.rule()).map_err(|row| match row {
       TlsRow::Mismatch { key, env } => Error::TlsEnvMismatch { key, env },
       TlsRow::Identity => Error::Identity,
@@ -250,13 +252,13 @@ mod tests {
   use std::path::PathBuf;
 
   use arkham_config::{AppConfig, HostTlsCfg};
-  use arkham_config::{GuestTlsMode, RootCert, SandboxDecoys, resolve};
+  use arkham_config::{GuestTlsMode, Material, RootCert, SandboxDecoys, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use secrecy::SecretString;
 
-  use super::{RedisRoute, RedisScope};
-  use crate::Redis;
+  use super::{RedisRoute, RedisScope, RedisUrl};
   use crate::fixture::cfg_with_db;
+  use crate::{Leg, Redis};
 
   fn tls_row(guest_tls_mode: GuestTlsMode) -> HostTlsCfg {
     HostTlsCfg {
@@ -355,14 +357,56 @@ mod tests {
       "rediss://app:real@h:6380/0?sslrootcert=system&sslcert=/c.pem&sslkey=/c.key", // betterleaks:allow
     );
     assert_eq!(scope.root_cert, Some(RootCert::System));
-    assert_eq!(scope.client_cert, Some(PathBuf::from("/c.pem")));
-    assert_eq!(scope.client_key, Some(PathBuf::from("/c.key")));
+    assert_eq!(scope.client_cert, Some(Material::File("/c.pem".into())));
+    assert_eq!(scope.client_key, Some(Material::File("/c.key".into())));
     let cfg = cfg_with_db(
       "redis://app:fake@db.internal:6379/0",       // betterleaks:allow
       "rediss://app:real@h:6380/0?sslcert=/c.pem", // betterleaks:allow
     );
     let err = route(&cfg).unwrap_err().to_string();
     assert!(err.contains("come together"), "{err}");
+  }
+
+  #[test]
+  fn literal_urls_keep_local_tls_paths() {
+    let fake = RedisUrl::new(Leg::Fake, "redis://app:fake@db.internal/0".into()); // betterleaks:allow
+    let real = RedisUrl::new(
+      Leg::Real,
+      "rediss://app:real@db.internal/0?sslrootcert=ca%20bundle.pem&sslcert=client.pem&sslkey=client.key".into(), // betterleaks:allow
+    );
+    let scope = RedisScope::from_urls(&fake, &real).unwrap();
+    assert_eq!(scope.root_cert, Some(RootCert::Source(Material::File("ca bundle.pem".into()))));
+    assert_eq!(scope.client_cert, Some(Material::File("client.pem".into())));
+    assert_eq!(scope.client_key, Some(Material::File("client.key".into())));
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn cleartext_snapshot_resolves_client_identity_without_opening_the_system_store_as_a_file() {
+    use std::io;
+
+    use arkham_config::{Held, MaterialAccess, OperatorMaterialReader, decode_grant_snapshot, encode_grant_snapshot};
+
+    let cfg = cfg_with_db(
+      "redis://app:fake@db/0",                                                         // betterleaks:allow
+      "redis://app:real@db/0?sslrootcert=system&sslcert=client.pem&sslkey=client.key", // betterleaks:allow
+    );
+    let resolved = resolve(&cfg, Redis.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap();
+    let snapshot = encode_grant_snapshot(&resolved.grants, &resolved.connections).unwrap();
+    let reader = OperatorMaterialReader::new(|path, access| {
+      let (name, bytes): (&str, &[u8]) = match (path.to_str(), access) {
+        (Some("client.pem"), MaterialAccess::Public) => ("cert", b"operator certificate"),
+        (Some("client.key"), MaterialAccess::Private) => ("key", b"operator key"),
+        _ => return Err(io::Error::new(io::ErrorKind::PermissionDenied, path.display().to_string())),
+      };
+      Ok(Held::new(name, bytes.to_vec()))
+    });
+    let (_, rules) = decode_grant_snapshot(&snapshot, Redis.schemes(), &reader).unwrap();
+    let scope = RedisRoute::parse(&rules[0]).unwrap().scope;
+    assert!(!scope.is_upstream_tls);
+    assert_eq!(scope.root_cert, Some(RootCert::System));
+    assert_eq!(scope.client_cert.unwrap().read().unwrap().as_ref(), b"operator certificate");
+    assert_eq!(scope.client_key.unwrap().read().unwrap().as_ref(), b"operator key");
   }
 
   #[test]
@@ -419,9 +463,9 @@ mod tests {
       "redis://app:real@db.internal:6379/0?sslrootcert=/ca.pem&sslcert=/c.pem&sslkey=/c.key", // betterleaks:allow
     );
     assert!(!scope.is_upstream_tls);
-    assert_eq!(scope.root_cert, Some(RootCert::Path(PathBuf::from("/ca.pem"))));
-    assert_eq!(scope.client_cert, Some(PathBuf::from("/c.pem")));
-    assert_eq!(scope.client_key, Some(PathBuf::from("/c.key")));
+    assert_eq!(scope.root_cert, Some(RootCert::Source(Material::File("/ca.pem".into()))));
+    assert_eq!(scope.client_cert, Some(Material::File("/c.pem".into())));
+    assert_eq!(scope.client_key, Some(Material::File("/c.key".into())));
   }
 
   #[test]

@@ -1,7 +1,7 @@
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
-use crate::connection::{dial_marked, guest_tls_opening};
+use crate::connection::guest_tls_opening;
 use crate::protocol::Conn;
 use crate::{Error, Result};
 
@@ -61,7 +61,7 @@ where
     server_name = Some(sni_name);
     guest_tls = Some((hello_buf, identity));
   }
-  let dialed = dial_marked(scope.upstream_host(), scope.upstream_port(), conn.fwmark, conn.resolve).await?;
+  let dialed = conn.dial.connect(scope.upstream_host(), scope.upstream_port()).await?;
   Ok(Some(FlaggedOpen {
     guest,
     guest_head,

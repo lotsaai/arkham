@@ -35,6 +35,32 @@ pub struct CertAuthority {
   cert_pem: String,
 }
 
+/// The public trust anchor and client-only issuance needed by project preparation.
+///
+/// A privileged daemon can provide these operations without sharing its CA
+/// signing key or permitting a builder to request a server certificate.
+pub trait ClientCertificateIssuer: Debug + Sync {
+  /// The public CA certificate as PEM bytes.
+  fn certificate_pem(&self) -> &[u8];
+
+  /// Mint a client-authentication identity as a PEM chain and PKCS8 key.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the issuer cannot provide a signed identity.
+  fn issue_client(&self, name: &str) -> Result<(String, String), Error>;
+}
+
+impl ClientCertificateIssuer for CertAuthority {
+  fn certificate_pem(&self) -> &[u8] {
+    self.cert_pem.as_bytes()
+  }
+
+  fn issue_client(&self, name: &str) -> Result<(String, String), Error> {
+    client_pair_pem(self, name)
+  }
+}
+
 impl Debug for CertAuthority {
   /// Prints only what is safe to log: the private key is never rendered, and
   /// the certificate is summarized rather than dumped.

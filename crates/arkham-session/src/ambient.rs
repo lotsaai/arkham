@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,7 +16,9 @@ use arkham_config::SandboxDecoys;
 use arkham_config::user_config_dirs;
 use arkham_nats as nats;
 use arkham_paths::expand;
+#[cfg(test)]
 use arkham_pki::CertAuthority;
+use arkham_pki::ClientCertificateIssuer;
 use arkham_ssh as ssh;
 use arkham_tool_config::Decoy;
 use arkham_tool_git as git;
@@ -48,7 +51,7 @@ pub(crate) struct DeriveInputs<'a> {
   /// declaration, not the ambient default.
   pub(crate) rewrites: &'a [FileRewrite],
   /// The CA the kube, talos and nats adapters mint guest identities from.
-  pub(crate) ca: &'a CertAuthority,
+  pub(crate) ca: &'a dyn ClientCertificateIssuer,
   /// The sandbox's decoy table the adapters read.
   pub(crate) table: &'a mut SandboxDecoys,
 }
@@ -87,6 +90,10 @@ pub(crate) async fn derive_sources(inputs: DeriveInputs<'_>) -> Result<RewriteOu
     return Ok(RewriteOutputs {
       mounts: Vec::new(),
       grants: Vec::new(),
+      #[cfg(windows)]
+      originals: Vec::new(),
+      #[cfg(windows)]
+      env: Vec::new(),
     });
   };
   let declared = rewrites
@@ -136,7 +143,7 @@ struct AmbientDeriver<'a> {
   /// them to their declarations.
   declared: Vec<PathBuf>,
   /// The CA the kube, talos and nats adapters mint guest identities from.
-  ca: &'a CertAuthority,
+  ca: &'a dyn ClientCertificateIssuer,
   /// The sandbox's decoy table the adapters read.
   table: &'a mut SandboxDecoys,
   /// Real value to decoy of every managed secret.
@@ -184,11 +191,23 @@ impl AmbientDeriver<'_> {
     if !host_jj.as_os_str().is_empty() && self.declared.iter().any(|path| path == &host_jj || path.starts_with(&host_jj)) {
       return Ok(());
     }
-    if let Some(adapted) = jj::adapt(self.root) {
-      let dest = format!("{}/.config/jj/config.toml", self.home);
-      return self.collector.twin(vec![adapted], "jj-config", &dest);
-    }
-    Ok(())
+    let Some(adapted) = jj::adapt(self.root) else {
+      return Ok(());
+    };
+    #[cfg(not(windows))]
+    let dest = format!("{}/.config/jj/config.toml", self.home);
+    #[cfg(windows)]
+    let dest = {
+      let original = adapted.primary.canonicalize()?;
+      for path in adapted.additional_sources {
+        self.collector.protect_original(path, &original)?;
+      }
+      let config = env::join_paths([&original]).map_err(std::io::Error::other)?;
+      let unicode_error = |_| std::io::Error::new(std::io::ErrorKind::InvalidData, "jj source path is not Unicode");
+      self.collector.set_env("JJ_CONFIG", config.into_string().map_err(unicode_error)?);
+      original.into_os_string().into_string().map_err(unicode_error)?
+    };
+    self.collector.twin(vec![adapted.rewrite], "jj-config", &dest)
   }
 
   /// The ssh config at its default path.
@@ -277,6 +296,8 @@ impl AmbientDeriver<'_> {
         continue;
       }
       let dest = format!("{}/{twin_dest}", self.home);
+      #[cfg(windows)]
+      self.collector.protect_original(path, Path::new(&dest))?;
       if writable {
         self.collector.twin_mode(adapted, twin_name, &dest, false)?;
       } else {
@@ -290,15 +311,22 @@ impl AmbientDeriver<'_> {
 /// The source path one `KUBECONFIG`-style override names, or the default
 /// under the host home.
 fn env_source(env_name: &str, default: &str, host_home: &Path) -> PathBuf {
-  match env::var(env_name) {
-    Ok(value) if value.trim().is_empty() => host_home.join(default),
-    Ok(value) if !value.contains(':') => PathBuf::from(value),
-    Ok(value) => {
-      tracing::warn!(env_name, value, "names multiple paths; using the default location instead");
-      host_home.join(default)
-    }
-    Err(_) => host_home.join(default),
+  let Some(value) = env::var_os(env_name) else {
+    return host_home.join(default);
+  };
+  if value.to_str().is_some_and(|value| value.trim().is_empty()) {
+    return host_home.join(default);
   }
+  single_config_path(&value).unwrap_or_else(|| {
+    tracing::warn!(env_name, "names multiple paths; using the default location instead");
+    host_home.join(default)
+  })
+}
+
+fn single_config_path(value: &OsStr) -> Option<PathBuf> {
+  let mut paths = env::split_paths(value);
+  let path = paths.next()?;
+  paths.next().is_none().then_some(path)
 }
 
 #[cfg(test)]
@@ -430,7 +458,16 @@ mod tests {
     let saved: Vec<(&str, Option<OsString>)> = ["HOME", "XDG_CONFIG_HOME", "JJ_CONFIG"]
       .map(|name| (name, env::var_os(name)))
       .to_vec();
+    #[cfg(not(windows))]
     unset_env("JJ_CONFIG");
+    #[cfg(windows)]
+    let chain = {
+      let extra = xdg.path().join("other.toml");
+      fs::write(&extra, "[ui]\ncolor = 'never'\n").unwrap();
+      env::join_paths([jj_dir.join("config.toml"), extra]).unwrap()
+    };
+    #[cfg(windows)]
+    set_env("JJ_CONFIG", &chain);
     set_env("HOME", host.path());
     set_env("XDG_CONFIG_HOME", xdg.path());
     let files = work.path().join("files");
@@ -467,14 +504,21 @@ mod tests {
         .map(|mount| mount.host.display().to_string())
         .collect::<Vec<_>>()
     );
-    let twin = outputs
-      .mounts
-      .iter()
-      .find(|mount| mount.container == Path::new("/home/eng/.config/jj/config.toml"))
-      .unwrap();
+    #[cfg(not(windows))]
+    let dest = PathBuf::from("/home/eng/.config/jj/config.toml");
+    #[cfg(windows)]
+    let dest = {
+      let dest = jj_dir.join("config.toml").canonicalize().unwrap();
+      assert_eq!(outputs.env, [("JJ_CONFIG", dest.to_str().unwrap().to_owned())]);
+      assert!(outputs.originals.contains(&xdg.path().join("other.toml")));
+      dest
+    };
+    let twin = outputs.mounts.iter().find(|mount| mount.container == dest).unwrap();
     assert!(twin.host.starts_with(&files), "{}", twin.host.display());
     let text = fs::read_to_string(&twin.host).unwrap();
     assert!(text.contains(marker), "{text}");
+    #[cfg(windows)]
+    assert!(text.contains("color = \"never\""), "{text}");
   }
 
   /// An nkey context mounts a decoy seed. The real seed stays in the grant.
@@ -489,7 +533,7 @@ mod tests {
     fs::write(nats.join("context.txt"), "demo\n").unwrap();
     fs::write(
       nats.join("context").join("demo.json"),
-      format!(r#"{{"url":"nats://nats.internal:4222","nkey":"{}"}}"#, nkey.display()),
+      serde_json::to_vec(&serde_json::json!({ "url": "nats://nats.internal:4222", "nkey": nkey })).unwrap(),
     )
     .unwrap();
     let derived = derive_home(host.path()).await;
@@ -695,6 +739,16 @@ mod tests {
       !containers.contains(&"/home/eng/.kube/config".to_string()),
       "the broken kubeconfig derives nothing: {containers:?}"
     );
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn a_drive_prefix_is_not_a_config_list_separator() {
+    assert_eq!(
+      single_config_path(OsStr::new(r"C:\profiles\kube.yaml")),
+      Some(PathBuf::from(r"C:\profiles\kube.yaml"))
+    );
+    assert!(single_config_path(OsStr::new(r"C:\profiles\a.yaml;D:\profiles\b.yaml")).is_none());
   }
 
   /// An empty `TALOSCONFIG` is unset: the default path under the host home.

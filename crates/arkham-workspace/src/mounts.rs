@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use arkham_config::GuestTlsMode;
 use arkham_config::{HostTlsCfg, RuleCfg, SandboxDecoys};
-use arkham_pki::{CertAuthority, client_pair_pem, write_private_key};
+use arkham_pki::{ClientCertificateIssuer, write_private_key};
 
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -161,7 +161,7 @@ impl Layout {
   pub fn guest_identity_mounts(
     &self,
     rules: &BTreeMap<String, RuleCfg>,
-    ca: &CertAuthority,
+    ca: &dyn ClientCertificateIssuer,
     guests_dir: &Path,
     decoys: &mut SandboxDecoys,
   ) -> Result<Vec<Mount>> {
@@ -171,7 +171,7 @@ impl Layout {
       if mtls.is_empty() {
         continue;
       }
-      let (cert_pem, key_pem) = decoys.table(&rule.origin)?.pair(label, || client_pair_pem(ca, label))?;
+      let (cert_pem, key_pem) = decoys.table(&rule.origin)?.pair(label, || ca.issue_client(label))?;
       fs::create_dir_all(guests_dir)?;
       let (cert, key) = (guests_dir.join(format!("{label}.pem")), guests_dir.join(format!("{label}.key")));
       fs::write(&cert, cert_pem)?;

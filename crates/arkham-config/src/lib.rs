@@ -32,8 +32,13 @@ pub use grants::{
   ConnectionRule, Credential, EndpointScope, Grant, GuestTlsMode, HostPat, ResolvedConfig, RootCert, Scheme, SshScope, TlsRow,
   apply_guest_tls, downstream_covers, resolve, uri_match,
 };
+#[cfg(any(windows, test))]
+pub use grants::{
+  OperatorMaterialReader, decode_endpoint_snapshot, decode_grant_snapshot, encode_endpoint_snapshot, encode_grant_snapshot,
+  encode_grant_snapshot_with,
+};
 pub use import::{FlowEntry, Imported, flow_from_oidc, flows_from_openapi, write_flow_rule};
-pub use material::{Held, Material};
+pub use material::{Held, Material, MaterialAccess};
 pub use plugins::{PluginCfg, PluginDirection, ResolvedPlugin, resolve_plugins};
 pub use registry::{FlowKind, OAuthFlow, Registry, authority_of};
 pub use sandboxes::{

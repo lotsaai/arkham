@@ -11,12 +11,10 @@ use arkham_config::{SandboxDecoys, resolve};
 use arkham_pki::{CertAuthority, install_crypto_provider};
 use arkham_proxy::{ProxyState, serve_connect_stream, serve_transparent_stream};
 use arkham_redis::Redis;
-use arkham_test_support::IsolatedHome;
 use arkham_transport::Protocol as _;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncCommands as _, AsyncConnectionConfig, RedisConnectionInfo, cmd};
 use rustls::pki_types::ServerName;
-use test_context::test_context;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, duplex};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
@@ -193,7 +191,8 @@ async fn redis_tls_without_sni_mints_for_the_grant_host() {
 async fn cleartext_redis_tls_record_still_dials() {
   let ca = CertAuthority::generate().unwrap();
   let spy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let port = spy.local_addr().unwrap().port();
+  let addr = spy.local_addr().unwrap();
+  let port = addr.port();
   let dialed = Arc::new(AtomicBool::new(false));
   let seen = Arc::clone(&dialed);
   let spy_task = tokio::spawn(async move {
@@ -201,13 +200,12 @@ async fn cleartext_redis_tls_record_still_dials() {
       seen.store(true, Ordering::Relaxed);
     }
   });
-  let state = state_with(
-    &cfg_with_db(
-      &format!("redis://app:{FAKE}@localhost:{port}/0"),
-      &format!("redis://app:{VALUE}@localhost:{port}/0"),
-    ),
-    &ca,
+  let mut cfg = cfg_with_db(
+    &format!("redis://app:{FAKE}@localhost:{port}/0"),
+    &format!("redis://app:{VALUE}@localhost:{port}/0"),
   );
+  cfg.proxy.resolve.insert("localhost".into(), vec![addr.ip()]);
+  let state = state_with(&cfg, &ca);
   let snapshot = state.snapshot();
   let (guest, _peer) = duplex(64);
   serve_connect_stream(guest, &state, &snapshot, "localhost", port, &[0x16, 0x03, 0x01])
@@ -217,17 +215,18 @@ async fn cleartext_redis_tls_record_still_dials() {
   assert!(dialed.load(Ordering::Relaxed), "cleartext redis tls record did not dial");
 }
 
-#[test_context(IsolatedHome)]
 #[test]
-fn a_malformed_rule_fails_the_proxy_naming_its_label(_ctx: &mut IsolatedHome) {
+fn a_malformed_rule_fails_the_proxy_naming_its_label() {
   install_crypto_provider();
   let ca = CertAuthority::generate().unwrap();
-  let resolved = resolve(
+  let state_dir = tempfile::tempdir().unwrap();
+  let mut resolved = resolve(
     &cfg_with_db("redis://app@localhost:6379/0", &format!("redis://app:{VALUE}@localhost:6379/0")),
     Redis.schemes(),
     &mut SandboxDecoys::new("/fixture".into()),
   )
   .unwrap();
+  resolved.proxy.state_dir = Some(state_dir.path().to_path_buf());
   let err = ProxyState::new(resolved, &ca, PROTOCOLS).unwrap_err().to_string();
   assert_eq!(
     err,

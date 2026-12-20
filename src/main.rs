@@ -10,6 +10,8 @@ mod daemon;
 mod escalation;
 #[cfg(target_os = "linux")]
 mod host;
+#[cfg(windows)]
+mod windows_host;
 
 use std::env::{current_dir, temp_dir};
 use std::fs::remove_dir_all;
@@ -168,7 +170,10 @@ async fn runtime_main() -> eyre::Result<()> {
     Command::Rules(args) => args.run(&cli, arkham_version).await?,
     Command::Config(args) => args.run(&cli, arkham_version).await?,
     Command::Registry(args) => args.run(&cli, arkham_version).await?,
+    #[cfg(not(windows))]
     Command::Agent(args) => args.run(&cli, arkham_version).await?,
+    #[cfg(windows)]
+    Command::Agent(args) => windows_host::agent(args).await?,
     Command::Daemon(args) => args.run(&cli, arkham_version).await?,
     Command::Request(args) => args.run(&cli, arkham_version).await?,
     Command::Approve(args) => args.run(&cli, arkham_version).await?,
@@ -187,16 +192,11 @@ fn generation_registry() -> eyre::Result<arkham_config::Registry> {
 }
 
 fn validate_capture_args(args: &ServeArgs) -> eyre::Result<()> {
-  #[cfg(not(target_os = "linux"))]
-  if args.proxy_backend != ProxyBackend::None {
-    eyre::bail!("transparent capture (--proxy-backend) is only supported on Linux");
+  match args.proxy_backend {
+    ProxyBackend::Ebpf if !cfg!(target_os = "linux") => eyre::bail!("--proxy-backend ebpf is only supported on Linux"),
+    ProxyBackend::Ebpf if args.ebpf_cgroup.is_none() => eyre::bail!("--ebpf-cgroup is required for --proxy-backend ebpf"),
+    _ => Ok(()),
   }
-  // No default cgroup: attaching to the root cgroup would capture every
-  // process on the machine, arkham's own upstream dials included.
-  if args.proxy_backend == ProxyBackend::Ebpf && args.ebpf_cgroup.is_none() {
-    eyre::bail!("--ebpf-cgroup is required for --proxy-backend ebpf");
-  }
-  Ok(())
 }
 
 /// `arkham serve`: bind the explicit listener, the Unix-socket PROXY
@@ -224,17 +224,7 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
   // the CA it signs with, so the decoys clients hold stay the same across
   // restarts.
   let ca = arkham_pki::load_or_generate(&ca_path(&config.proxy)?)?;
-  let project = SandboxStore::open(&config.proxy)?.process_project()?;
-  // Decoy twins only matter inside a sandbox; serve holds its grants in
-  // memory and drops the twins once preparation wrote them.
-  let scratch = temp_dir().join(format!("arkham-serve-{}", process::id()));
-  let prepared = Box::pin(prepare_process(&root, config, &scratch, &project, &ca, &claimed_schemes())).await;
-  if let Err(err) = remove_dir_all(&scratch)
-    && err.kind() != ErrorKind::NotFound
-  {
-    return Err(err.into());
-  }
-  let Registration { resolved, leases } = prepared?;
+  let Registration { resolved, leases } = prepare_serve_registration(&root, config, &ca).await?;
   if let Some(ws) = &workspace {
     tracing::info!(
       root = %ws.root().display(),
@@ -288,28 +278,33 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
     let capture = std::sync::Arc::clone(&state);
     let bypass = args.ebpf_bypass.clone();
     let bypass_file = args.ebpf_bypass_file.clone();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    return with_capture(
-      async move {
-        if ready_rx.await.is_err() {
-          // The capture task owns startup errors; with_capture reports its result.
-          return std::future::pending().await;
-        }
-        run_proxy(state).await;
-        Ok(())
-      },
-      "eBPF",
-      async move {
-        arkham_ebpf::run_ebpf(capture, cgroup, bypass, bypass_file, Some(ready_tx))
-          .await
-          .map_err(eyre::Report::from)
-      },
-      async { tokio::signal::ctrl_c().await.map_err(Into::into) },
-    )
+    return with_ready_capture(run_proxy(state), "eBPF", |ready| async move {
+      arkham_ebpf::run_ebpf(capture, cgroup, bypass, bypass_file, Some(ready))
+        .await
+        .map_err(eyre::Report::from)
+    })
     .await;
   }
   run_proxy(state).await;
   Ok(())
+}
+
+async fn prepare_serve_registration(
+  root: &Path,
+  config: arkham_config::AppConfig,
+  ca: &arkham_pki::CertAuthority,
+) -> eyre::Result<Registration> {
+  let project = SandboxStore::open(&config.proxy)?.process_project()?;
+  // Decoy twins only matter inside a sandbox; serve holds its grants in
+  // memory and drops the twins once preparation wrote them.
+  let scratch = temp_dir().join(format!("arkham-serve-{}", process::id()));
+  let prepared = Box::pin(prepare_process(root, config, &scratch, &project, ca, &claimed_schemes())).await;
+  if let Err(err) = remove_dir_all(&scratch)
+    && err.kind() != ErrorKind::NotFound
+  {
+    return Err(err.into());
+  }
+  Ok(prepared?)
 }
 
 #[cfg(unix)]
@@ -331,6 +326,33 @@ async fn bind_handoff_listener(path: &Path, uid: u32) -> eyre::Result<arkham_pro
   Ok(arkham_proxy::bind_handoff(path, uid).await?)
 }
 
+#[cfg(target_os = "linux")]
+async fn with_ready_capture<S, C>(
+  service: S,
+  name: &'static str,
+  capture: impl FnOnce(tokio::sync::oneshot::Sender<()>) -> C,
+) -> eyre::Result<()>
+where
+  S: Future<Output = ()>,
+  C: Future<Output = eyre::Result<()>> + Send + 'static,
+{
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+  with_capture(
+    async move {
+      if ready_rx.await.is_err() {
+        // with_capture reports the backend's actual startup error.
+        return std::future::pending().await;
+      }
+      service.await;
+      Ok(())
+    },
+    name,
+    capture(ready_tx),
+    async { tokio::signal::ctrl_c().await.map_err(Into::into) },
+  )
+  .await
+}
+
 /// Serve the explicit listener while a capture backend runs beside it, failing
 /// closed.
 ///
@@ -338,7 +360,7 @@ async fn bind_handoff_listener(path: &Path, uid: u32) -> eyre::Result<arkham_pro
 /// instead of silently degrading to explicit-proxy only. The signal handler
 /// lives here, at process level, never inside the capture task: aborting the
 /// task is what runs its teardown, and every backend has host state to unwind.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 async fn with_capture<F, S, Q>(service: S, name: &'static str, capture: F, shutdown: Q) -> eyre::Result<()>
 where
   F: Future<Output = eyre::Result<()>> + Send + 'static,
@@ -354,10 +376,12 @@ where
     },
     result = service => {
       handle.abort();
+      let _ = handle.await;
       result
     },
     result = shutdown => {
       handle.abort();
+      let _ = handle.await;
       result
     }
   }

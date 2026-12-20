@@ -11,16 +11,26 @@ use std::path::{Path, PathBuf};
 
 use arkham_config::{AppConfig, ProjectEntry, Registry, ResolvedConfig, SandboxDecoys, WriteProfile};
 use arkham_fnox::{FnoxSource, Leases};
-use arkham_pki::CertAuthority;
+use arkham_pki::{CertAuthority, ClientCertificateIssuer};
 
-use crate::Error;
 use crate::material::{HostMaterial, host_material};
-use arkham_launch_plan::{Bind, CA_DEST, LaunchPlan, PROGRAM_DEST, is_private_session};
+use crate::{CaKeySource, Error};
+use arkham_launch_plan::{Bind, LaunchPlan, is_private_session};
+#[cfg(not(windows))]
+use arkham_launch_plan::{CA_DEST, PROGRAM_DEST};
 use arkham_paths::{FileIdentity, Mount};
 use arkham_projection::{
   forged_bytes, indexed_aliases, inode_index, projected_files, protected_config_paths, push_with_aliases, scan_roots,
 };
 use arkham_workspace::{Selection, Workspace};
+
+mod env;
+#[cfg(windows)]
+mod windows_projection;
+
+use self::env::{env_contains, set_agent_env, set_env};
+#[cfg(windows)]
+pub use self::windows_projection::{PinnedWindowsFile, pin_windows_projection, uncovered_windows_material};
 
 /// A session ready to register. `resolved` holds real secrets and stays in
 /// the daemon. `plan` is what the wrapper is allowed to see.
@@ -79,8 +89,16 @@ impl ProjectLaunch {
   ) -> Result<LaunchPlan, Error> {
     let mut plan = self.plan.clone();
     set_agent_env(&mut plan, caller, &self.passthrough, profile, |name| {
-      self.managed_env.contains(name) || others.clone().any(|leaf| leaf.managed_env.contains(name))
-    });
+      if env_contains(&self.managed_env, name)? {
+        return Ok(true);
+      }
+      for leaf in others.clone() {
+        if env_contains(&leaf.managed_env, name)? {
+          return Ok(true);
+        }
+      }
+      Ok(false)
+    })?;
     let mut binds: BTreeMap<_, _> = plan.binds.drain(..).map(|bind| (bind.dest.clone(), (true, bind))).collect();
     let mut protected: BTreeSet<_> = plan.protected.drain(..).collect();
     for leaf in others {
@@ -144,11 +162,11 @@ fn same_source(left: &Path, right: &Path) -> Result<bool, Error> {
 #[derive(Debug, Clone, Copy)]
 pub struct SessionCa<'a> {
   /// The CA the proxy signs with; guest identities are minted from it.
-  pub authority: &'a CertAuthority,
+  pub authority: &'a dyn ClientCertificateIssuer,
   /// Certificate-only PEM passed into the sandbox.
   pub cert: &'a Path,
-  /// Daemon CA bundle whose contents must stay hidden.
-  pub source: &'a Path,
+  /// How the private CA is kept outside the sandbox.
+  pub source: CaKeySource<'a>,
 }
 
 /// What the proxy holds for a project: its grants and leases. `resolved`
@@ -193,8 +211,8 @@ pub async fn prepare_session(
   let inputs = MaterialInputs::single(root, scratch, entry)?;
   let mut prepared = Box::pin(prepare_plan(root, scratch, entry, profile, ca, claimed, inputs)).await?;
   set_agent_env(&mut prepared.plan, caller_env, &prepared.passthrough, profile, |name| {
-    prepared.rule_envs.contains(name)
-  });
+    env_contains(&prepared.rule_envs, name)
+  })?;
   Ok(prepared)
 }
 
@@ -315,16 +333,16 @@ async fn prepare_plan(
   // the private tmpfs.
   let private = is_private_session(root);
   let material_root = material_root.as_path();
-  let mut binds = Vec::new();
-  push_mounts(&mut binds, &material.mounts, &material.workspace, false);
-  push_mounts(&mut binds, &material.file_mounts, &material.workspace, true);
-  push_mounts(&mut binds, &tool_mounts, &material.workspace, false);
-  push_mounts(&mut binds, &guest, &material.workspace, true);
+  let mut binds = material_binds(&material, &tool_mounts, &guest);
   let forged_dir = scratch.join("forged");
   fs::create_dir_all(&forged_dir)?;
   let projected = projected_files(material_root, &material.mounts)?;
   let mut devices = HashSet::new();
   for path in projected.iter().chain(binds.iter().map(|bind| &bind.dest)) {
+    #[cfg(windows)]
+    if !windows_projection::native_path(path) {
+      continue;
+    }
     if let Some(identity) = FileIdentity::probe(path)? {
       devices.insert(identity.volume());
     }
@@ -341,6 +359,10 @@ async fn prepare_plan(
   }
   let existing = binds.clone();
   for bind in existing {
+    #[cfg(windows)]
+    if !windows_projection::native_path(&bind.dest) {
+      continue;
+    }
     for alias in indexed_aliases(&inodes, &bind.dest)? {
       if binds.iter().any(|existing| existing.dest == alias) {
         continue;
@@ -352,29 +374,48 @@ async fn prepare_plan(
       });
     }
   }
-  // The daemon's own executable is the arkham binary `arkham request` runs from.
+  // Linux mounts the daemon's binary at the guest path used by `arkham request`.
+  #[cfg(not(windows))]
   binds.push(Bind {
     source: std::env::current_exe()?,
     dest: PathBuf::from(PROGRAM_DEST),
     read_only: true,
   });
   let config_masks = protected_config_paths(projection_root, material_root, &binds, ca.source)?;
+  #[cfg(windows)]
+  let config_masks = {
+    let mut paths = config_masks;
+    paths.extend(material.rewrite_originals);
+    paths
+  };
   let mut env = Vec::new();
   for decoy in material.decoys {
     set_env(&mut env, &decoy.env, decoy.value);
   }
+  #[cfg(windows)]
+  for (name, value) in material.tool_env {
+    set_env(&mut env, name, value);
+  }
   let workspace = root.to_path_buf();
+  #[cfg(windows)]
+  let (ca_dest, workdir, default_shell) = (
+    ca.cert.to_path_buf(),
+    if private { material_root.to_path_buf() } else { workspace.clone() },
+    "cmd.exe",
+  );
+  #[cfg(not(windows))]
+  let (ca_dest, workdir, default_shell) = (PathBuf::from(CA_DEST), workspace.clone(), "sh");
   let plan = LaunchPlan {
     profile,
-    workspace: workspace.clone(),
+    workspace,
     binds,
     protected: config_masks,
     ca_host: ca.cert.to_path_buf(),
-    ca_dest: PathBuf::from(CA_DEST),
+    ca_dest,
     requests: entry.requests(),
     env,
-    workdir: workspace,
-    shell: material.shell.unwrap_or_else(|| "sh".to_string()),
+    workdir,
+    shell: material.shell.unwrap_or_else(|| default_shell.to_owned()),
   };
   Ok(PreparedSession {
     resolved: resolution.resolved,
@@ -473,7 +514,7 @@ impl MaterialInputs {
 async fn prepare_material(
   inputs: MaterialInputs,
   scratch: &Path,
-  ca: &CertAuthority,
+  ca: &dyn ClientCertificateIssuer,
   claimed: &[&'static str],
 ) -> Result<(HostMaterial, Resolution), Error> {
   let MaterialInputs {
@@ -533,6 +574,33 @@ async fn resolve_session(
   })
 }
 
+#[cfg(not(windows))]
+fn material_binds(material: &HostMaterial, tool_mounts: &[Mount], guest: &[Mount]) -> Vec<Bind> {
+  let mut binds = Vec::new();
+  push_mounts(&mut binds, &material.mounts, &material.workspace, false);
+  push_mounts(&mut binds, &material.file_mounts, &material.workspace, true);
+  push_mounts(&mut binds, tool_mounts, &material.workspace, false);
+  push_mounts(&mut binds, guest, &material.workspace, true);
+  binds
+}
+
+#[cfg(windows)]
+fn material_binds(material: &HostMaterial, tool_mounts: &[Mount], guest: &[Mount]) -> Vec<Bind> {
+  // Keep transformations for the Windows converter to validate, even when
+  // their targets cannot be represented as native paths.
+  let mut binds = Vec::new();
+  let includes = material
+    .mounts
+    .iter()
+    .filter(|mount| mount.host != material.workspace && (mount.host != mount.container || mount.ro));
+  windows_projection::push_mounts(&mut binds, includes, false);
+  windows_projection::push_mounts(&mut binds, &material.file_mounts, true);
+  windows_projection::push_mounts(&mut binds, tool_mounts, false);
+  windows_projection::push_mounts(&mut binds, guest, true);
+  binds
+}
+
+#[cfg(not(windows))]
 fn push_mounts(binds: &mut Vec<Bind>, mounts: &[Mount], workspace: &Path, force_read_only: bool) {
   for mount in mounts {
     if mount.container == workspace || mount.host == workspace {
@@ -546,59 +614,6 @@ fn push_mounts(binds: &mut Vec<Bind>, mounts: &[Mount], workspace: &Path, force_
       dest: mount.container.clone(),
       read_only: force_read_only || mount.ro,
     });
-  }
-}
-
-fn is_proxy_env(name: &str) -> bool {
-  matches!(name.to_ascii_lowercase().as_str(), "http_proxy" | "https_proxy" | "all_proxy")
-}
-
-fn set_env(env: &mut Vec<(String, String)>, key: &str, value: String) {
-  if is_proxy_env(key) {
-    return;
-  }
-  if let Some(slot) = env.iter_mut().find(|(name, _)| name == key) {
-    slot.1 = value;
-  } else {
-    env.push((key.to_string(), value));
-  }
-}
-
-fn set_agent_env(
-  plan: &mut LaunchPlan,
-  caller: &BTreeMap<String, String>,
-  passthrough: &[String],
-  profile: WriteProfile,
-  managed: impl Fn(&str) -> bool,
-) {
-  let mut env = caller_basics(caller, passthrough, managed);
-  for (key, value) in plan.env.drain(..) {
-    set_env(&mut env, &key, value);
-  }
-  plan_system_env(&mut env, profile);
-  plan.profile = profile;
-  plan.env = env;
-}
-
-fn caller_basics(caller: &BTreeMap<String, String>, passthrough: &[String], managed: impl Fn(&str) -> bool) -> Vec<(String, String)> {
-  let mut env = Vec::new();
-  let basics = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE"];
-  for name in basics.into_iter().chain(passthrough.iter().map(String::as_str)) {
-    if !managed(name)
-      && let Some(value) = caller.get(name)
-    {
-      set_env(&mut env, name, value.clone());
-    }
-  }
-  env
-}
-
-fn plan_system_env(env: &mut Vec<(String, String)>, profile: WriteProfile) {
-  if profile == WriteProfile::WorkspaceWrite {
-    set_env(env, "TMPDIR", "/tmp".to_string());
-  }
-  for name in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"] {
-    set_env(env, name, CA_DEST.to_string());
   }
 }
 
@@ -659,7 +674,7 @@ mod tests {
     let ca = SessionCa {
       authority: &authority,
       cert: &cert,
-      source: &cert,
+      source: CaKeySource::File(&cert),
     };
     let mut grants = Vec::new();
     let mut launches = Vec::new();
@@ -751,7 +766,7 @@ mod tests {
         binds,
         protected: Vec::new(),
         ca_host: dir.path().join("ca.pem"),
-        ca_dest: PathBuf::from(CA_DEST),
+        ca_dest: dir.path().join("ca.pem"),
         requests: dir.path().join("requests"),
         env: Vec::new(),
         workdir: dir.path().to_path_buf(),
@@ -885,7 +900,7 @@ mod tests {
         SessionCa {
           authority: &authority,
           cert: &ca,
-          source: &missing,
+          source: CaKeySource::File(&missing),
         },
         &caller_env,
         &[],
@@ -957,7 +972,7 @@ mod tests {
       SessionCa {
         authority: &CertAuthority::generate().unwrap(),
         cert: &scratch.path().join("ca.pem"),
-        source: &root.path().join("missing-ca"),
+        source: CaKeySource::File(&root.path().join("missing-ca")),
       },
       &BTreeMap::new(),
       &[],
@@ -1000,7 +1015,7 @@ mod tests {
       SessionCa {
         authority: &CertAuthority::generate().unwrap(),
         cert: &scratch.path().join("ca.pem"),
-        source: &root.join("missing-ca"),
+        source: CaKeySource::File(&root.join("missing-ca")),
       },
       &BTreeMap::new(),
       &[],
@@ -1035,7 +1050,7 @@ mod tests {
       SessionCa {
         authority: &CertAuthority::generate().unwrap(),
         cert: &scratch.path().join("ca.pem"),
-        source: &scratch.path().join("missing-ca"),
+        source: CaKeySource::File(&scratch.path().join("missing-ca")),
       },
       &BTreeMap::new(),
       &[],
@@ -1044,7 +1059,10 @@ mod tests {
     let _ = std::fs::remove_dir_all(&probe);
     let prepared = prepared.unwrap();
     assert_eq!(prepared.plan.workspace, Path::new("/tmp"));
+    #[cfg(not(windows))]
     assert_eq!(prepared.plan.workdir, Path::new("/tmp"));
+    #[cfg(windows)]
+    assert_eq!(prepared.plan.workdir, scratch.path().join("empty"));
     #[cfg(target_os = "linux")]
     assert_private_session_argv(&prepared.plan, &home);
     assert!(
@@ -1083,6 +1101,8 @@ mod tests {
     let mut caller = BTreeMap::new();
     caller.insert("PATH".to_string(), "/from-agent/bin".to_string());
     caller.insert("HOME".to_string(), "/from-agent/home".to_string());
+    #[cfg(windows)]
+    caller.insert("UserProfile".to_string(), r"C:\from-agent\profile".to_string());
     caller.insert("TERM".to_string(), "agent-term".to_string());
     caller.insert("FROM_AGENT".to_string(), "agent-value".to_string());
     let prepared = prepare_session(
@@ -1093,7 +1113,7 @@ mod tests {
       SessionCa {
         authority: &CertAuthority::generate().unwrap(),
         cert: &scratch.path().join("ca.pem"),
-        source: &root.path().join("missing-ca"),
+        source: CaKeySource::File(&root.path().join("missing-ca")),
       },
       &caller,
       &[],
@@ -1104,7 +1124,12 @@ mod tests {
     let process_path = std::env::var("PATH").unwrap();
     assert_ne!(process_path, "/from-agent/bin");
     assert_eq!(env.get("PATH").map(String::as_str), Some("/from-agent/bin"));
+    #[cfg(not(windows))]
     assert_eq!(env.get("HOME").map(String::as_str), Some("/from-agent/home"));
+    #[cfg(windows)]
+    assert_eq!(env.get("USERPROFILE").map(String::as_str), Some(r"C:\from-agent\profile"));
+    #[cfg(windows)]
+    assert!(!env.contains_key("HOME"));
     assert_eq!(env.get("TERM").map(String::as_str), Some("agent-term"));
     assert_eq!(env.get("FROM_AGENT").map(String::as_str), Some("agent-value"));
     assert_ne!(env.get("PATH").map(String::as_str), Some(process_path.as_str()));
@@ -1112,7 +1137,7 @@ mod tests {
 
   #[test_context(IsolatedHome)]
   #[tokio::test]
-  async fn the_plan_carries_the_requests_directory_and_the_binary(_ctx: &mut IsolatedHome) {
+  async fn the_plan_uses_the_platforms_launch_paths(_ctx: &mut IsolatedHome) {
     let root = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     std::fs::write(scratch.path().join("ca.pem"), "-----BEGIN CERTIFICATE-----\n").unwrap();
@@ -1125,7 +1150,7 @@ mod tests {
       SessionCa {
         authority: &CertAuthority::generate().unwrap(),
         cert: &scratch.path().join("ca.pem"),
-        source: &root.path().join("missing-ca"),
+        source: CaKeySource::File(&root.path().join("missing-ca")),
       },
       &BTreeMap::new(),
       &[],
@@ -1133,10 +1158,28 @@ mod tests {
     .await
     .unwrap();
     assert_eq!(prepared.plan.requests, project.requests());
-    let bind = |dest: &str| prepared.plan.binds.iter().find(|bind| bind.dest == Path::new(dest)).unwrap();
-    let program = bind(PROGRAM_DEST);
+    #[cfg(not(windows))]
+    assert_unix_plan_paths(&prepared.plan);
+    #[cfg(windows)]
+    assert_windows_plan_paths(&prepared.plan, scratch.path());
+  }
+
+  #[cfg(not(windows))]
+  fn assert_unix_plan_paths(plan: &LaunchPlan) {
+    let program = plan.binds.iter().find(|bind| bind.dest == Path::new(PROGRAM_DEST)).unwrap();
     assert!(program.read_only);
     assert_eq!(program.source, std::env::current_exe().unwrap());
+    assert_eq!(plan.ca_dest, Path::new(CA_DEST));
+  }
+
+  #[cfg(windows)]
+  fn assert_windows_plan_paths(plan: &LaunchPlan, scratch: &Path) {
+    assert_eq!(plan.ca_dest, scratch.join("ca.pem"));
+    assert_eq!(plan.shell, "cmd.exe");
+    for name in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"] {
+      let (_, value) = plan.env.iter().find(|(key, _)| key == name).unwrap();
+      assert_eq!(Path::new(value), plan.ca_dest);
+    }
   }
 
   #[cfg(target_os = "linux")]

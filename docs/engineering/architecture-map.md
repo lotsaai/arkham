@@ -30,6 +30,8 @@ Maps the code as it is on `main`. Locations are file paths and symbol names, not
 | `arkham-git-config` | Git config discovery | `resolve` |
 | `arkham-ebpf` | eBPF capture, userspace half | `run_ebpf` (`lib.rs`); `serve` (`tcp.rs`); `FlowTables` (`flow.rs`) |
 | `arkham-ebpf-programs` | Kernel-side programs, bpf target only | `connect4` / `connect6` hooks and map ABI |
+| `arkham-wfp` | WFP capture, userspace half | `Capture`, kernel-attributed redirect decoder |
+| `arkham-wfp-driver` | Windows kernel driver, built with the WDK | WFP callouts, filesystem minifilter, device ABI |
 | `arkham-test-support` | Test-only env isolation and the wire-machine split drivers | `IsolatedHome`; `run_split`, `run_split_parts`, `feed_parts`, `block_on`, `CutPend` (`wire.rs`) |
 
 A protocol crate (`arkham-postgres`, `arkham-redis`, `arkham-smtp`, `arkham-ldap`, `arkham-amqp`, `arkham-nats`, `arkham-ssh`) holds its whole protocol, including its tool config adapter when it has one. HTTP, HTTPS and TCP stay in `proxy/transports/<p>/`.

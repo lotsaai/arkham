@@ -22,11 +22,15 @@ use rama::tls::client::{ClientAuth, ClientAuthData};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+#[cfg(windows)]
+use tokio::net::TcpSocket;
 use tokio::net::{TcpStream, lookup_host};
 use tokio::time::{Instant, timeout};
 
 use crate::hello::{Hello, read_client_hello};
 use crate::mint::MintBucket;
+#[cfg(windows)]
+use crate::wfp::RedirectRecords;
 use crate::{Error, Result};
 
 /// Load an upstream client identity (mTLS) from the entry's material: the
@@ -65,94 +69,151 @@ pub fn client_identity(cert: &Material, key: &Material) -> Result<ClientAuth, Er
   }))
 }
 
-/// Dial upstream, applying the fwmark when set (TUN self-exclusion).
-/// Mark failures are fatal: silently unmarked dials would loop back into TUN.
-/// A name `resolve` lists dials its addresses there instead of DNS.
-///
-/// # Errors
-///
-/// Returns an error when DNS resolution fails, when every resolved address
-/// fails to connect within the overall budget, or when applying the fwmark
-/// fails.
-pub async fn dial_marked(host: &str, port: u16, fwmark: Option<u32>, resolve: &BTreeMap<String, Vec<IpAddr>>) -> IoResult<TcpStream> {
-  const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-  // One total budget across DNS + every address attempt: N blackholed
-  // addresses must cost 10s total, not 10s each.
-  let deadline = Instant::now()
-    .checked_add(DIAL_TIMEOUT)
-    .ok_or_else(|| IoError::new(ErrorKind::InvalidInput, "dial deadline overflows the clock"))?;
-  let mut last_err = IoError::new(ErrorKind::NotFound, "DNS returned no addresses");
-  let addrs: Vec<SocketAddr> = match resolve.iter().find(|(name, _)| name.eq_ignore_ascii_case(host)) {
-    Some((_, ips)) => ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
-    None => timeout(DIAL_TIMEOUT, lookup_host((host, port)))
-      .await
-      .map_err(|_elapsed| IoError::new(ErrorKind::TimedOut, "DNS lookup timed out"))??
-      .collect(),
-  };
-  for addr in addrs {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-      last_err = IoError::new(ErrorKind::TimedOut, "dial budget exhausted");
-      break;
+/// Upstream dialing policy for a single guest connection.
+#[derive(Debug, Clone, Copy)]
+pub struct Dial<'a> {
+  fwmark: Option<u32>,
+  resolve: &'a BTreeMap<String, Vec<IpAddr>>,
+  #[cfg(windows)]
+  redirect_records: Option<&'a RedirectRecords>,
+}
+
+impl<'a> Dial<'a> {
+  /// Use the given host overrides and, on Linux, socket mark for upstream dialing.
+  #[must_use]
+  pub fn new(fwmark: Option<u32>, resolve: &'a BTreeMap<String, Vec<IpAddr>>) -> Self {
+    Self {
+      fwmark,
+      resolve,
+      #[cfg(windows)]
+      redirect_records: None,
     }
-    match timeout(remaining, dial_one(addr, fwmark)).await {
-      Ok(Ok(stream)) => return Ok(stream),
-      Ok(Err(err)) => last_err = err,
-      Err(_) => {
-        last_err = IoError::new(ErrorKind::TimedOut, "TCP dial timed out");
+  }
+
+  /// Carry the accepted connection's WFP records to every upstream socket.
+  #[cfg(windows)]
+  #[must_use]
+  pub fn with_redirect_records(mut self, records: &'a RedirectRecords) -> Self {
+    self.redirect_records = Some(records);
+    self
+  }
+
+  /// Retain this policy independently of the guest connection's borrows.
+  #[must_use]
+  pub fn into_owned(self) -> OwnedDial {
+    OwnedDial {
+      fwmark: self.fwmark,
+      resolve: self.resolve.clone(),
+      #[cfg(windows)]
+      redirect_records: self.redirect_records.cloned(),
+    }
+  }
+
+  /// Dial upstream within a single budget for name resolution and address attempts.
+  ///
+  /// A host listed in the overrides uses those addresses instead of DNS.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if resolution fails or no upstream address can be connected
+  /// within the budget with the requested socket options.
+  pub async fn connect(self, host: &str, port: u16) -> IoResult<TcpStream> {
+    const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+    let deadline = Instant::now()
+      .checked_add(DIAL_TIMEOUT)
+      .ok_or_else(|| IoError::new(ErrorKind::InvalidInput, "dial deadline overflows the clock"))?;
+    if let Some((_, ips)) = self.resolve.iter().find(|(name, _)| name.eq_ignore_ascii_case(host)) {
+      return self.connect_addrs(ips.iter().map(|ip| SocketAddr::new(*ip, port)), deadline).await;
+    }
+    let addrs = timeout(DIAL_TIMEOUT, lookup_host((host, port)))
+      .await
+      .map_err(|_elapsed| IoError::new(ErrorKind::TimedOut, "DNS lookup timed out"))??;
+    self.connect_addrs(addrs, deadline).await
+  }
+
+  async fn connect_addrs(self, addrs: impl Iterator<Item = SocketAddr>, deadline: Instant) -> IoResult<TcpStream> {
+    let mut last_err = IoError::new(ErrorKind::NotFound, "DNS returned no addresses");
+    for addr in addrs {
+      let remaining = deadline.saturating_duration_since(Instant::now());
+      if remaining.is_zero() {
+        return Err(IoError::new(ErrorKind::TimedOut, "dial budget exhausted"));
+      }
+      match timeout(remaining, self.connect_one(addr)).await {
+        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Err(err)) => last_err = err,
+        Err(_) => last_err = IoError::new(ErrorKind::TimedOut, "TCP dial timed out"),
       }
     }
+    Err(last_err)
   }
-  Err(last_err)
+
+  async fn connect_one(self, addr: SocketAddr) -> IoResult<TcpStream> {
+    if self.fwmark.is_some() {
+      #[cfg(target_os = "linux")]
+      {
+        let opts = Arc::new(SocketOptions {
+          mark: self.fwmark,
+          ..SocketOptions::default_tcp()
+        });
+        // The mark lives on the fd, so the Tokio stream converts losslessly.
+        return opts.connect(addr).await.map(TokioTcpStream::from).map_err(IoError::other);
+      }
+      #[cfg(not(target_os = "linux"))]
+      return Err(IoError::new(ErrorKind::Unsupported, "fwmark requires Linux"));
+    }
+
+    #[cfg(windows)]
+    if let Some(records) = self.redirect_records {
+      let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+      } else {
+        TcpSocket::new_v6()?
+      };
+      records.apply(&socket)?;
+      return socket.connect(addr).await;
+    }
+
+    TcpStream::connect(addr).await
+  }
+
+  /// Copy bytes unchanged, replaying any bytes already read from the guest.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the dial fails or either side of the copy fails.
+  pub async fn splice<G>(self, mut guest: G, host: &str, port: u16, read: &[u8]) -> Result<()>
+  where
+    G: AsyncRead + AsyncWrite + Unpin,
+  {
+    let mut upstream = self.connect(host, port).await?;
+    if !read.is_empty() {
+      upstream.write_all(read).await?;
+    }
+    tokio::io::copy_bidirectional(&mut guest, &mut upstream).await?;
+    Ok(())
+  }
 }
 
-/// Copy bytes unchanged, replaying whatever was already read past the ingress
-/// head so no guest byte is dropped. Every arm that declines a stream hands
-/// it here.
-///
-/// # Errors
-///
-/// Returns an error when the dial fails or either side of the copy fails.
-pub async fn splice<G>(
-  mut guest: G,
-  dial_host: &str,
-  port: u16,
+/// Upstream dialing policy retained by a connection handler.
+#[derive(Debug)]
+pub struct OwnedDial {
   fwmark: Option<u32>,
-  resolve: &BTreeMap<String, Vec<IpAddr>>,
-  read: &[u8],
-) -> Result<()>
-where
-  G: AsyncRead + AsyncWrite + Unpin,
-{
-  let mut upstream = dial_marked(dial_host, port, fwmark, resolve).await?;
-  if !read.is_empty() {
-    upstream.write_all(read).await?;
-  }
-  tokio::io::copy_bidirectional(&mut guest, &mut upstream).await?;
-  Ok(())
+  resolve: BTreeMap<String, Vec<IpAddr>>,
+  #[cfg(windows)]
+  redirect_records: Option<RedirectRecords>,
 }
 
-#[cfg(target_os = "linux")]
-async fn dial_one(addr: SocketAddr, fwmark: Option<u32>) -> IoResult<TcpStream> {
-  if fwmark.is_none() {
-    return TcpStream::connect(addr).await;
+impl OwnedDial {
+  /// Borrow the retained policy for an upstream dial.
+  #[must_use]
+  pub fn as_dial(&self) -> Dial<'_> {
+    Dial {
+      fwmark: self.fwmark,
+      resolve: &self.resolve,
+      #[cfg(windows)]
+      redirect_records: self.redirect_records.as_ref(),
+    }
   }
-  let opts = Arc::new(SocketOptions {
-    mark: fwmark,
-    ..SocketOptions::default_tcp()
-  });
-  // The mark lives on the fd, so the tokio stream converts losslessly.
-  opts.connect(addr).await.map(TokioTcpStream::from).map_err(IoError::other)
-}
-
-/// `SO_MARK` is Linux-only. Refuse a marked dial instead of silently dropping
-/// the mark, so a capture loop can never form unnoticed.
-#[cfg(not(target_os = "linux"))]
-async fn dial_one(addr: SocketAddr, fwmark: Option<u32>) -> IoResult<TcpStream> {
-  if fwmark.is_some() {
-    return Err(IoError::new(ErrorKind::Unsupported, "fwmark requires Linux"));
-  }
-  TcpStream::connect(addr).await
 }
 
 /// A stream prefixed with already-read bytes (replays `initial_buf` first).

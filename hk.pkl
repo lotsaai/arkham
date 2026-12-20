@@ -2,13 +2,14 @@ amends "package://github.com/jdx/hk/releases/download/v2.5.0/hk@2.5.0#/Config.pk
 import "package://github.com/jdx/hk/releases/download/v2.5.0/hk@2.5.0#/Builtins.pkl"
 
 // Cover every host-compatible workspace crate, including each crate's tests.
+local cargoWorkspace = "bash .mise/cargo-workspace.sh"
 local windowsCargoWorkspace = "powershell.exe -NoProfile -File .mise/cargo-workspace.ps1"
 
 local rust_steps = new Mapping<String, Step> {
 
   ["cargo-check"] = (Builtins.cargo_check) {
     check = new Script {
-      other = "cargo check --workspace --exclude arkham-ebpf-programs --all-targets"
+      other = "\(cargoWorkspace) check --all-targets"
       windows = "\(windowsCargoWorkspace) check --all-targets"
     }
     fix = check
@@ -20,11 +21,11 @@ local rust_steps = new Mapping<String, Step> {
     glob = List("**/*.rs")
     stage = List("**/*.rs")
     check = new Script {
-      other = "cargo clippy --workspace --exclude arkham-ebpf-programs --all-targets -- -D warnings"
+      other = "\(cargoWorkspace) clippy --all-targets -- -D warnings"
       windows = "\(windowsCargoWorkspace) clippy --all-targets"
     }
     fix = new Script {
-      other = "cargo clippy --workspace --exclude arkham-ebpf-programs --all-targets --fix --allow-dirty --allow-staged -- -D warnings"
+      other = "\(cargoWorkspace) clippy --all-targets --fix --allow-dirty --allow-staged -- -D warnings"
       windows = "\(windowsCargoWorkspace) clippy --all-targets --fix --allow-dirty --allow-staged"
     }
     check_first = true
@@ -54,7 +55,7 @@ local rust_steps = new Mapping<String, Step> {
   ["no-pub-mod"] = new Step {
     glob = List("**/*.rs")
     check = new Script {
-      other = #"awk 'FNR == 1 { prev = "" } /^[[:space:]]*pub mod / && prev !~ /^[[:space:]]*\/\/([^\/!]|$)/ { print FILENAME ":" FNR ": pub mod without a justification comment"; bad = 1 } { prev = $0 } END { exit bad }' {{files}}"#
+      other = "bash .mise/check-public-modules.sh {{files}}"
       windows = "powershell.exe -NoProfile -File .mise/check-public-modules.ps1 {{files}}"
     }
   }

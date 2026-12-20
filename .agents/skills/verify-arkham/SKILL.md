@@ -9,7 +9,7 @@ Every drive is a mise task. Never run arkham, its helpers, docker fixtures, or t
 
 ## Launch
 
-Nothing to launch by hand. Each `verify:*` task depends on `build:debug` and stops what it started on exit. Upstreams are `python:3-alpine` containers on docker-assigned ports; `arkham serve` and `arkham daemon run` run natively on `127.0.0.1:0` and the task reads the bound port from their `serving` / `host daemon ready` line. No port is chosen ahead of time.
+Nothing to launch by hand. Each `verify:*` task depends on `build:debug` and stops what it started on exit. The HTTP and HTTPS checks use the same Python upstream: a `python:3-alpine` container on POSIX and native Python on Windows. The upstream and Arkham report their dynamically assigned ports. Live protocol integration still uses Linux containers.
 
 ## Doctor
 

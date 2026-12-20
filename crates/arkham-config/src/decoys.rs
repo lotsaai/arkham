@@ -353,7 +353,11 @@ mod windows {
       assert_ne!(status, 0);
       // SAFETY: Win32 reports the length of the allocated string, including its terminator.
       let units = unsafe { slice::from_raw_parts(text.0, usize::try_from(len).unwrap()) };
-      String::from_utf16(units.strip_suffix(&[0]).unwrap()).unwrap()
+      let sddl = String::from_utf16(units.strip_suffix(&[0]).unwrap()).unwrap();
+      let (control, aces) = sddl.split_once('(').unwrap();
+      // ReplaceFileW may mark that auto-inheritance has been processed.
+      // Keep comparing the protection flag and every ACE, including its inheritance flags.
+      format!("{}({aces}", control.replace("AI", ""))
     }
 
     #[test]

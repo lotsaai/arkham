@@ -10,7 +10,7 @@ use arkham_launch_plan::{LaunchPlan, is_private_session};
 use arkham_pki::CertAuthority;
 use arkham_proxy::ProxyState;
 use arkham_sandbox::{SessionSlot, Wrapper, release_session, session_cgroup, set_sandbox_frozen};
-use arkham_session::{ProjectLaunch, ScopedProject, SessionCa, prepare_scoped, scoped_source};
+use arkham_session::{CaKeySource, ProjectLaunch, ScopedProject, SessionCa, prepare_scoped, scoped_source};
 use arkham_session_protocol::{RegisterRequest, ReloadScope};
 use arkham_workspace::{discover_projects, project_root};
 use eyre::Result;
@@ -189,7 +189,7 @@ impl HostSandboxes {
       let ca = SessionCa {
         authority: &self.ca,
         cert: &cert,
-        source: &self.ca_file,
+        source: CaKeySource::File(&self.ca_file),
       };
       let project = ScopedProject {
         scope: &record.root,

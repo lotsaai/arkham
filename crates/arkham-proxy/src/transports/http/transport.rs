@@ -28,7 +28,7 @@ use crate::snapshot::Live;
 use crate::transports::engine::{H2, Http};
 use crate::transports::tcp::transport::raw_tcp_pair;
 use arkham_transport::Direction;
-use arkham_transport::{Error as TransportError, Hello, MintStore, Prefixed, dial_marked, read_client_hello, relay_guarded};
+use arkham_transport::{Error as TransportError, Hello, MintStore, Prefixed, read_client_hello, relay_guarded};
 use tokio::net::TcpStream;
 
 /// The `https://` transport: terminate the guest's TLS, dial upstream, and
@@ -60,6 +60,7 @@ impl HttpsTransport {
     let CandidateParams {
       state,
       snapshot,
+      dial,
       dial_host,
       port,
       host,
@@ -100,7 +101,7 @@ impl HttpsTransport {
       }));
     }
     let proven = match scope {
-      Some(scope) => match dial_marked(&identity, port, state.fwmark, &snapshot.proxy.resolve).await {
+      Some(scope) => match dial.connect(&identity, port).await {
         Ok(upstream) => Some((scope, upstream)),
         Err(err) => {
           tracing::warn!(%identity, %err, "arkham cannot reach the granted host; forwarding unchanged to the dialled address");
@@ -119,7 +120,7 @@ impl HttpsTransport {
     } else {
       let upstream = match dialled {
         Some(upstream) => upstream,
-        None => dial_marked(dial_host, port, state.fwmark, &snapshot.proxy.resolve).await?,
+        None => dial.connect(dial_host, port).await?,
       };
       // A granted name arkham did not reach keys the pump by the dialled
       // address instead, which no grant of that name covers.
@@ -173,6 +174,7 @@ impl Transport for HttpTransport {
     let CandidateParams {
       state,
       snapshot,
+      dial,
       dial_host,
       port,
       raw_host,
@@ -195,7 +197,7 @@ impl Transport for HttpTransport {
         .iter()
         .any(|grant| grant.endpoint(Scheme::Tcp, Some(raw_host), port).is_some());
     let proven = if named {
-      match dial_marked(&head_host, head_port, state.fwmark, &snapshot.proxy.resolve).await {
+      match dial.connect(&head_host, head_port).await {
         Ok(upstream) => Some(upstream),
         Err(err) => {
           tracing::warn!(host = %head_host, %err, "arkham cannot reach the granted host; forwarding unchanged to the dialled address");
@@ -208,7 +210,7 @@ impl Transport for HttpTransport {
     let reached = proven.is_some();
     let upstream = match proven {
       Some(upstream) => upstream,
-      None => dial_marked(dial_host, port, state.fwmark, &snapshot.proxy.resolve).await?,
+      None => dial.connect(dial_host, port).await?,
     };
     // A granted name arkham did not reach keys the pair by the dialled
     // address instead, which no grant of that name covers.

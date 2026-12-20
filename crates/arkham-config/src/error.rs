@@ -31,6 +31,30 @@ pub enum Error {
     #[source]
     source: IoError,
   },
+  /// The Windows IPC grant snapshot cannot be encoded.
+  #[cfg(any(windows, test))]
+  #[error("encode Windows IPC grant snapshot")]
+  GrantSnapshotEncode(#[source] JsonError),
+  /// The Windows IPC grant snapshot has invalid syntax or fields.
+  #[cfg(any(windows, test))]
+  #[error("invalid Windows IPC grant snapshot at line {line}, column {column}")]
+  GrantSnapshotDecode {
+    /// Line containing the error.
+    line: usize,
+    /// Column containing the error.
+    column: usize,
+  },
+  /// A material reference does not name a member of the snapshot.
+  #[cfg(any(windows, test))]
+  #[error("invalid material reference {index} in Windows IPC grant snapshot")]
+  GrantSnapshotMaterial {
+    /// The invalid material index.
+    index: usize,
+  },
+  /// A connection rule does not match a protocol enabled in the daemon.
+  #[cfg(any(windows, test))]
+  #[error("unclaimed connection scheme in Windows IPC grant snapshot")]
+  GrantSnapshotScheme,
   /// A file does not parse as TOML.
   #[error("parse {}: {source}", path.display())]
   ParseFile {

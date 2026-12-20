@@ -72,6 +72,9 @@ pub enum Error {
     /// Offending query key.
     key: String,
   },
+  /// A TLS file named in the real string could not be resolved.
+  #[error("real connection string: {0}")]
+  UpstreamMaterial(#[source] Box<arkham_config::Error>),
   /// The real string carries a query key redis does not know.
   #[error("real connection string: unknown query `{key}`")]
   UnknownQuery {

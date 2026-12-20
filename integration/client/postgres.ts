@@ -1,5 +1,4 @@
 // postgres scenarios through arkham's transparent capture. The client holds only decoys.
-import { connect } from "node:net";
 import { Client as PgClient } from "pg";
 import { ATTEMPT_TIMEOUT_MS, race, stage, retry, ca, errorText, finish } from "./lib.ts";
 

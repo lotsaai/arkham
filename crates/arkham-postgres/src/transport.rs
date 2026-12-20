@@ -3,15 +3,14 @@
 //! `sslmode` states the upstream leg, so both settle here and the machines
 //! work on plaintext whichever way either arrived.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkham_config::{GuestTlsMode, RootCert};
+use arkham_config::{GuestTlsMode, Material, RootCert};
 use arkham_transport::Direction;
 use arkham_transport::{
-  Conn, Error as TransportError, FlaggedOpen, GuestStream, TlsCache, TlsHalves, cached_roots, dial_marked, guest_tls_opening,
-  relay_guarded, relay_settled,
+  Conn, Error as TransportError, FlaggedOpen, GuestStream, TlsCache, TlsHalves, cached_roots, guest_tls_opening, relay_guarded,
+  relay_settled,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{WantsClientCert, verify_server_cert_signed_by_trust_anchor, verify_server_name};
@@ -74,8 +73,8 @@ impl TlsHalves for PostgresLegs<'_> {
     scope.root_cert.as_ref()
   }
 
-  fn client_paths<'a>(&self, scope: &'a PostgresScope) -> Option<(&'a Path, &'a Path)> {
-    Some((scope.client_cert.as_deref()?, scope.client_key.as_deref()?))
+  fn client_materials<'a>(&self, scope: &'a PostgresScope) -> Option<(&'a Material, &'a Material)> {
+    scope.client_cert.as_ref().zip(scope.client_key.as_ref())
   }
 
   fn guest_tls(&self, scope: &PostgresScope) -> GuestTlsMode {
@@ -126,7 +125,8 @@ impl PostgresRoute {
     let (guest_head, guest_tls) = match opening {
       GuestOpening::Cleartext(buf) => (buf, None),
       GuestOpening::Tls(buf) => {
-        let Some((hello_buf, identity, _)) = guest_tls_opening(&mut guest, &buf, conn.budget, conn.host, conn.mint).await? else {
+        let authority = conn.host.or(Some(scope.downstream.host.as_str()));
+        let Some((hello_buf, identity, _)) = guest_tls_opening(&mut guest, &buf, conn.budget, authority, conn.mint).await? else {
           return Ok(());
         };
         (Vec::new(), Some((hello_buf, identity)))
@@ -135,7 +135,7 @@ impl PostgresRoute {
 
     // The real string states the far end: the dial follows its host and
     // port, not the destination the guest aimed at.
-    let mut upstream = dial_marked(&scope.upstream.host, scope.upstream.port, conn.fwmark, conn.resolve).await?;
+    let mut upstream = conn.dial.connect(&scope.upstream.host, scope.upstream.port).await?;
     // `disable` never asks. `allow` mimics libpq statelessly: the guest's
     // own escalation decides the upstream leg. A cleartext guest gets
     // cleartext upstream — a hostssl-only refusal is relayed honestly, and
@@ -294,7 +294,9 @@ mod tests {
     install_crypto_provider();
     let ca = CertAuthority::generate().unwrap();
     let spy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = spy.local_addr().unwrap().port();
+    let addr = spy.local_addr().unwrap();
+    let port = addr.port();
+    let resolve = BTreeMap::from([("localhost".into(), vec![addr.ip()])]);
     let bytes = Arc::new(AtomicUsize::new(0));
     let recorded = Arc::clone(&bytes);
     let spy_task = tokio::spawn(async move {
@@ -332,8 +334,7 @@ mod tests {
           initial: &initial,
           budget: Duration::from_secs(1),
           mint: &mint,
-          fwmark: None,
-          resolve: &BTreeMap::new(),
+          dial: arkham_transport::Dial::new(None, &resolve),
           tls: &tls,
         },
       )

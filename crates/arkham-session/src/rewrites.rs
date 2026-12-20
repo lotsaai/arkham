@@ -7,11 +7,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use arkham_config::{FileRewrite, RewriteFormat, SandboxDecoys};
+#[cfg(test)]
 use arkham_pki::CertAuthority;
+use arkham_pki::ClientCertificateIssuer;
 use xpanda::Xpanda;
 
 use crate::error::Error;
 use crate::format::sniff;
+#[cfg(windows)]
+use arkham_paths::FileIdentity;
 use arkham_paths::{Mount, expand};
 use arkham_tool_config::{Decoy, RewriteAdapted, apply_rewrites, rewrite_file_name};
 use arkham_tool_kube as kube;
@@ -83,7 +87,7 @@ pub(crate) struct RewriteInputs<'a> {
   /// Host home relative sources and `~` expand against.
   pub(crate) host_home: Option<&'a Path>,
   /// The CA the format adapters mint guest identities from.
-  pub(crate) ca: &'a CertAuthority,
+  pub(crate) ca: &'a dyn ClientCertificateIssuer,
   /// The sandbox's decoy table the format adapters read.
   pub(crate) table: &'a mut SandboxDecoys,
 }
@@ -96,6 +100,12 @@ pub(crate) struct RewriteOutputs {
   pub(crate) mounts: Vec<Mount>,
   /// Grants adapted from kubeconfig and talosconfig sources.
   pub(crate) grants: Vec<RewriteAdapted>,
+  /// Real originals outside their projected destination.
+  #[cfg(windows)]
+  pub(crate) originals: Vec<PathBuf>,
+  /// Native tool configuration pointers for the workload.
+  #[cfg(windows)]
+  pub(crate) env: Vec<(&'static str, String)>,
 }
 
 /// Rewrite each `file_rewrite` source with decoys and write the outputs under
@@ -128,6 +138,10 @@ pub(crate) async fn write_rewrites(inputs: RewriteInputs<'_>) -> Result<RewriteO
     return Ok(RewriteOutputs {
       mounts: Vec::new(),
       grants: Vec::new(),
+      #[cfg(windows)]
+      originals: Vec::new(),
+      #[cfg(windows)]
+      env: Vec::new(),
     });
   }
   let by_env: BTreeMap<&str, &str> = decoys.iter().map(|decoy| (decoy.env.as_str(), decoy.value.as_str())).collect();
@@ -157,6 +171,10 @@ pub(crate) struct RewriteCollector {
   pub(crate) mounts: Vec<Mount>,
   /// Grants adapted from the documents.
   pub(crate) grants: Vec<RewriteAdapted>,
+  #[cfg(windows)]
+  originals: Vec<PathBuf>,
+  #[cfg(windows)]
+  env: Vec<(&'static str, String)>,
 }
 
 impl RewriteCollector {
@@ -174,6 +192,10 @@ impl RewriteCollector {
       files_dir: files_dir.to_path_buf(),
       mounts: Vec::new(),
       grants: Vec::new(),
+      #[cfg(windows)]
+      originals: Vec::new(),
+      #[cfg(windows)]
+      env: Vec::new(),
     })
   }
 
@@ -234,11 +256,30 @@ impl RewriteCollector {
     Ok(())
   }
 
+  /// Keep an original that isn't covered by the projected destination's file ID.
+  #[cfg(windows)]
+  pub(crate) fn protect_original(&mut self, source: PathBuf, dest: &Path) -> Result<(), Error> {
+    if !dest.is_absolute() || FileIdentity::probe(dest)? != Some(FileIdentity::at(&source)?) {
+      self.originals.push(source);
+    }
+    Ok(())
+  }
+
+  /// Point a native tool to the name at which its configuration is projected.
+  #[cfg(windows)]
+  pub(crate) fn set_env(&mut self, name: &'static str, value: String) {
+    self.env.push((name, value));
+  }
+
   /// The collected mounts and grants.
   pub(crate) fn outputs(self) -> RewriteOutputs {
     RewriteOutputs {
       mounts: self.mounts,
       grants: self.grants,
+      #[cfg(windows)]
+      originals: self.originals,
+      #[cfg(windows)]
+      env: self.env,
     }
   }
 }
@@ -254,7 +295,7 @@ struct ExplicitRewrites<'a> {
   /// Container home for `{home}` substitution.
   home: &'a str,
   /// The CA the adapters mint guest identities from.
-  ca: &'a CertAuthority,
+  ca: &'a dyn ClientCertificateIssuer,
   /// The sandbox's decoy table the adapters read.
   table: &'a mut SandboxDecoys,
   /// Real value to decoy of every managed secret.
@@ -340,14 +381,17 @@ impl ExplicitRewrites<'_> {
       source,
     })?;
     let container = expand_value(self.expander, &rewrite.dest)?.replace("{home}", self.home);
-    if !container.starts_with('/') {
+    let dest = PathBuf::from(&container);
+    if !container.starts_with('/') && !dest.is_absolute() {
       return Err(Error::RewriteDestNotAbsolute {
         dest: rewrite.dest.clone(),
       });
     }
+    #[cfg(windows)]
+    self.collector.protect_original(host, &dest)?;
     self.collector.mounts.push(Mount {
       host: out_path,
-      container: PathBuf::from(container),
+      container: dest,
       ro: !writable,
     });
     Ok(())
@@ -383,6 +427,10 @@ mod tests {
     let env = HashMap::from([("NPM_TOKEN".to_string(), "real-secret-1".to_string())]);
     let expander = build_expander(HashMap::new());
     let files = dir.path().join("files");
+    let home = if cfg!(windows) { dir.path().to_str().unwrap() } else { "/home/eng" };
+    let dest = Path::new(home).join(".npmrc");
+    #[cfg(windows)]
+    fs::write(&dest, "existing destination").unwrap();
     let outputs = write_rewrites(RewriteInputs {
       files_dir: &files,
       root: dir.path(),
@@ -390,7 +438,7 @@ mod tests {
       decoys: &decoys,
       env: &env,
       expander: &expander,
-      home: "/home/eng",
+      home,
       host_home: None,
       ca: &CertAuthority::generate().unwrap(),
       table: &mut SandboxDecoys::new("/fixture".into()),
@@ -399,7 +447,9 @@ mod tests {
     .unwrap();
     assert_eq!(outputs.mounts.len(), 1);
     assert!(outputs.mounts[0].ro);
-    assert_eq!(outputs.mounts[0].container, PathBuf::from("/home/eng/.npmrc"));
+    assert_eq!(outputs.mounts[0].container, dest);
+    #[cfg(windows)]
+    assert_eq!(outputs.originals, vec![source.clone()]);
     let body = fs::read_to_string(&outputs.mounts[0].host).unwrap();
     assert!(body.contains("decoy-9"), "{body}");
     assert!(!body.contains("real-secret-1"), "{body}");

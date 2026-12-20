@@ -6,6 +6,7 @@
     "@nats-io/transport-node": "latest",
     "amqplib": "latest",
     "ldapts": "latest",
+    "nodemailer": "latest",
     "pg": "latest",
     "rhea": "latest"
   }

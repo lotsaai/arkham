@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -86,7 +85,7 @@ pub trait TlsHalves: Send + Sync {
   fn root_cert<'a>(&self, scope: &'a Self::Scope) -> Option<&'a RootCert>;
 
   /// Client certificate and key, present together or not at all.
-  fn client_paths<'a>(&self, scope: &'a Self::Scope) -> Option<(&'a Path, &'a Path)>;
+  fn client_materials<'a>(&self, scope: &'a Self::Scope) -> Option<(&'a Material, &'a Material)>;
 
   /// How the guest leg treats client certificates.
   fn guest_tls(&self, scope: &Self::Scope) -> GuestTlsMode;
@@ -129,7 +128,7 @@ pub trait TlsHalves: Send + Sync {
   ///
   /// Returns an error when the trust anchor or the client identity cannot be read.
   fn client_config(&self, scope: &Self::Scope) -> Result<ClientConfig, Error> {
-    with_client_identity(self.client_builder(scope)?, self.client_paths(scope))
+    with_client_identity(self.client_builder(scope)?, self.client_materials(scope))
   }
 
   /// Terminate the guest's TLS with a leaf minted for `name`.
@@ -260,24 +259,26 @@ async fn bound<T>(protocol: &'static str, budget: Option<Duration>, step: impl F
   }
 }
 
-/// Install a client certificate when the scope names both paths.
+/// Install a client certificate when the scope supplies both pieces of material.
 ///
 /// # Errors
 ///
 /// Returns an error when the identity cannot be read or rustls rejects it.
 fn with_client_identity(
   builder: ConfigBuilder<ClientConfig, WantsClientCert>,
-  identity: Option<(&Path, &Path)>,
+  identity: Option<(&Material, &Material)>,
 ) -> Result<ClientConfig, Error> {
   match identity {
     Some((cert, key)) => {
-      let (cert, key) = (Material::File(cert.to_path_buf()), Material::File(key.to_path_buf()));
-      let ClientAuth::Single(data) = client_identity(&cert, &key)? else {
-        return Err(Error::EmptyClientIdentity { material: cert });
+      let ClientAuth::Single(data) = client_identity(cert, key)? else {
+        return Err(Error::EmptyClientIdentity { material: cert.clone() });
       };
       builder
         .with_client_auth_cert(data.cert_chain.clone(), data.private_key.clone_key())
-        .map_err(|source| Error::ClientIdentity { material: cert, source })
+        .map_err(|source| Error::ClientIdentity {
+          material: cert.clone(),
+          source,
+        })
     }
     None => Ok(builder.with_no_client_auth()),
   }
@@ -285,11 +286,10 @@ fn with_client_identity(
 
 #[cfg(test)]
 mod tests {
-  use std::path::{Path, PathBuf};
   use std::sync::Arc;
   use std::time::Duration;
 
-  use arkham_config::{GuestTlsMode, RootCert};
+  use arkham_config::{GuestTlsMode, Material as InputMaterial, RootCert};
   use arkham_pki::{CertAuthority, client_pair_pem, crypto_provider, generate_domain_pair, install_crypto_provider};
   use rustls::pki_types::ServerName;
   use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -302,8 +302,8 @@ mod tests {
 
   struct Material {
     root: Option<RootCert>,
-    cert: Option<PathBuf>,
-    key: Option<PathBuf>,
+    cert: Option<InputMaterial>,
+    key: Option<InputMaterial>,
   }
 
   #[derive(Debug, Clone)]
@@ -335,11 +335,8 @@ mod tests {
       scope.root.as_ref()
     }
 
-    fn client_paths<'a>(&self, scope: &'a Material) -> Option<(&'a Path, &'a Path)> {
-      match (&scope.cert, &scope.key) {
-        (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
-        _ => None,
-      }
+    fn client_materials<'a>(&self, scope: &'a Material) -> Option<(&'a InputMaterial, &'a InputMaterial)> {
+      Some((scope.cert.as_ref()?, scope.key.as_ref()?))
     }
 
     fn guest_tls(&self, scope: &Material) -> GuestTlsMode {
@@ -371,7 +368,7 @@ mod tests {
           tls: TlsCache::new(&ca).expect("tls"),
           alpn,
         },
-        root: RootCert::Path(path),
+        root: RootCert::Source(InputMaterial::File(path)),
         dir,
       }
     }
@@ -382,7 +379,7 @@ mod tests {
         let (cert, key) = (self.dir.path().join("proxy.pem"), self.dir.path().join("proxy.key"));
         std::fs::write(&cert, cert_pem).expect("cert");
         std::fs::write(&key, key_pem).expect("key");
-        (Some(cert), Some(key))
+        (Some(InputMaterial::File(cert)), Some(InputMaterial::File(key)))
       } else {
         (None, None)
       };

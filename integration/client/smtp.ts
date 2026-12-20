@@ -1,13 +1,16 @@
 // smtp scenarios through arkham's transparent capture. The client holds only decoys.
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { stage, retry, finish } from "./lib.ts";
 
 const SMTP_URL = process.env.SMTP_URL ?? "";
 const SMTPS_URL = process.env.SMTPS_URL ?? "";
+const directEvidence = "/out/smtp-direct.txt";
 function runSmtp(mode: string, url: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn("python3", ["/srv/smtp.py", mode, url], { env: process.env });
+    const script = fileURLToPath(new URL("./smtp.py", import.meta.url));
+    const child = spawn("python3", [script, mode, url], { env: process.env });
     let out = "";
     child.stdout.on("data", (chunk: Buffer) => {
       out += chunk.toString();
@@ -27,7 +30,7 @@ if (SMTP_URL) {
   await retry("smtp", "smtp STARTTLS AUTH PLAIN and LOGIN swap the password", async () => {
     const out = await runSmtp("smtp", SMTP_URL);
     stage(out.trim());
-    const direct = await readFile("/out/smtp-direct.txt", "utf8").catch(() => "");
+    const direct = await readFile(directEvidence, "utf8").catch(() => "");
     return direct.includes("decoy refused 587") && direct.includes("decoy refused 465") && out.includes("before-starttls refused") && out.includes("plain ok") && out.includes("login ok") && out.includes("login mechanism ok") && out.includes("wrong refused") && out.includes("smtp ok");
   });
 } else {
@@ -42,7 +45,7 @@ if (SMTPS_URL) {
     if (!SMTP_URL) {
       return authed;
     }
-    const direct = await readFile("/out/smtp-direct.txt", "utf8").catch(() => "");
+    const direct = await readFile(directEvidence, "utf8").catch(() => "");
     return authed && direct.includes("decoy refused 465");
   });
 } else {

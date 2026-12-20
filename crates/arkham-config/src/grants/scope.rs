@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::str::FromStr;
 
 use secrecy::SecretString;
@@ -162,12 +161,12 @@ impl SshScope {
   }
 }
 
-/// Upstream trust anchor an entry names with `sslrootcert`: a PEM path, or
-/// libpq's `system` spelling for the platform trust store.
+/// Upstream trust anchor an entry names with `sslrootcert`: a PEM source,
+/// or libpq's `system` spelling for the platform trust store.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RootCert {
-  /// PEM trust anchors read from this path.
-  Path(PathBuf),
+  /// PEM trust anchors, either a local file or operator-held bytes.
+  Source(Material),
   /// The platform trust store.
   System,
 }

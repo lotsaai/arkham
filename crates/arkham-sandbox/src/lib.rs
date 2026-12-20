@@ -1,4 +1,4 @@
-//! Linux confinement and process execution.
+//! Host confinement and process lifetime.
 
 #[cfg(target_os = "linux")]
 mod cgroup;
@@ -10,6 +10,8 @@ mod linux;
 mod plan;
 #[cfg(target_os = "linux")]
 mod systemd;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(target_os = "linux")]
 pub use cgroup::{
@@ -22,6 +24,11 @@ pub use identity::{cgroup_is_confined, parse_starttime, peer_uid_allowed};
 pub use linux::{landlock_exec, spawn};
 #[cfg(target_os = "linux")]
 pub use plan::bwrap_argv;
+#[cfg(windows)]
+pub use windows::{
+  WindowsAgentStdio, WindowsCapability, WindowsDesktop, WindowsJob, WindowsPrivateTemp, WindowsProcessWait, WindowsRestrictedToken,
+  WindowsRunningProcess, WindowsSuspendedProcess, WindowsWorkspaceWrite, WindowsWritePolicy,
+};
 
 /// Result of sandbox enforcement.
 pub type Result<T> = std::result::Result<T, Error>;

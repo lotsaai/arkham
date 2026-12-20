@@ -1,7 +1,6 @@
 // redis scenarios through arkham's transparent capture. The client holds only decoys.
-import { connect } from "node:net";
 import { RedisClient } from "bun";
-import { CERT_DIR, ATTEMPT_TIMEOUT_MS, stage, retry, ca, errorText, finish } from "./lib.ts";
+import { CERT_DIR, ATTEMPT_TIMEOUT_MS, stage, retry, errorText, finish } from "./lib.ts";
 
 const REDIS_URL = process.env.REDIS_URL ?? "";
 const REDIS_TLS_URL = process.env.REDIS_TLS_URL ?? "";
@@ -27,7 +26,7 @@ function openRedis(raw: string, tls: boolean): RedisClient {
   };
   if (tls) {
     options.tls = {
-      ca: Bun.file(`${CERT_DIR}/ca.crt`),
+      ca: Bun.file(process.env.PROTOCOL_CLIENT_CA ?? `${CERT_DIR}/ca.crt`),
       rejectUnauthorized: true,
     };
   }

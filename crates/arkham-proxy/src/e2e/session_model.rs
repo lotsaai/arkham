@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Error;
 
-use arkham_config::{Origin, ProjectEntry, ProjectRecord, ProxyCfg, Sandbox as StoredSandbox, SandboxRecord, WriteProfile};
+use arkham_config::{Origin, ProjectEntry, ProjectRecord, ProxyCfg, Sandbox as StoredSandbox, SandboxRecord, SandboxStore, WriteProfile};
 use quint_connect::{Driver, Result, State, Step, quint_run};
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -240,14 +240,18 @@ impl Run {
     Ok(self.daemon.as_ref().ok_or_else(|| missing("running daemon"))?)
   }
 
+  fn state_config(&self) -> ProxyCfg {
+    ProxyCfg {
+      state_dir: Some(self.dir.path().to_path_buf()),
+      ..proxy_cfg()
+    }
+  }
+
   /// The daemon's state as `ProxyState::new` loads it from the state
   /// directory: the sandboxes its store kept, each pending with no grants.
   fn load_state(&self) -> Result<ProxyState> {
     let base = ResolvedConfig {
-      proxy: ProxyCfg {
-        state_dir: Some(self.dir.path().to_path_buf()),
-        ..proxy_cfg()
-      },
+      proxy: self.state_config(),
       grants: Vec::new(),
       connections: Vec::new(),
       plugins: Vec::new(),
@@ -433,9 +437,8 @@ impl Run {
         }
       }
     } else {
-      let state = self.load_state()?;
-      let store = state.store();
-      for id in state.registered_ids() {
+      let store = SandboxStore::open(&self.state_config())?;
+      for id in store.project_ids()? {
         let entry = store.project(id)?;
         let record = store
           .sandbox(entry.sandbox_id())

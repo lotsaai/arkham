@@ -12,13 +12,13 @@ Every subcommand, flag, and environment variable, as the binary accepts them. `s
 
 Serve the proxy. At startup it prepares the project the way the daemon prepares a sandbox: besides your rules, it grants the credentials in your git, ssh, NATS, kubectl and talosctl configs. Real key material it reads stays in memory; only decoys are kept in its state directory.
 
-On Windows, use the explicit TCP listener. The Unix-socket handoff settings (`--handoff-socket`, `--handoff-uid`) are Unix only.
+The Unix-socket handoff settings (`--handoff-socket`, `--handoff-uid`) are Unix only.
 
 | Flag | Environment | Meaning |
 | --- | --- | --- |
 | `--listen <ADDR>` | `ARKHAM_LISTEN` | Explicit-proxy listen address. Default `127.0.0.1:8080`. |
 | `--ca-file <PATH>` | `ARKHAM_CA_FILE` | CA PEM path (certificate followed by key). Default `<config-dir>/arkham/ca.pem`. |
-| `--proxy-backend <BACKEND>` | `ARKHAM_PROXY_BACKEND` | Transparent capture backend: `none` (default, explicit listener only) or `ebpf` (Linux only). |
+| `--proxy-backend <BACKEND>` | `ARKHAM_PROXY_BACKEND` | Transparent capture backend: `none` (default) or `ebpf` (Linux). |
 | `--ebpf-cgroup <PATH>` | `ARKHAM_EBPF_CGROUP` | With `--proxy-backend ebpf`, the cgroup v2 directory whose member processes get captured, or `enclosing` for the enclosing cgroup. Required for that backend; otherwise arkham itself must live outside the named cgroup. |
 | `--ebpf-bypass <CIDR>` | `ARKHAM_EBPF_BYPASS` | With `--proxy-backend ebpf`, extra CIDRs that are never captured. Repeat the flag, or separate values with commas. Linux only. |
 | `--ebpf-bypass-file <PATH>` | `ARKHAM_EBPF_BYPASS_FILE` | With `--proxy-backend ebpf`, a file of bypass CIDRs, one per line, re-read while capture runs. |
@@ -27,7 +27,7 @@ The eBPF backend uses cgroup v2 socket hooks to redirect traffic to arkham's loo
 
 The kernel floor for `ebpf` is 5.15. It captures IPv4 and IPv6. Hosts without IPv6 support run IPv4-only and log that once; IPv6 listener or hook failures on a capable host stop startup. Capture is scoped to arkham's own network namespace. Containers the agent spawns with separate network namespaces are left alone, while egress through the agent's namespace stays captured. Loopback and configured bypass destinations are excluded.
 
-With `--proxy-backend ebpf`, the `serving` log appears only after capture is active. A failed capture leg ends the process.
+With transparent capture, the `serving` log appears only after capture is active. A failed capture leg ends the process.
 
 ## `arkham fake <ENV> [--pattern <PATTERN>]`
 
@@ -55,7 +55,7 @@ Import an OAuth2 issuer from a saved discovery or OpenAPI document. A `client_cr
 
 ## `arkham daemon`
 
-Linux only. One loopback proxy and a per-user control socket for host-confined agents. A non-loopback `ARKHAM_LISTEN` is refused, and a second daemon exits when one is already listening. Prints `daemon: ready` on stderr once the socket is bound and capture is active.
+On Linux, the daemon runs one loopback proxy and a per-user control socket for host-confined agents. It refuses a non-loopback `ARKHAM_LISTEN` and exits if another daemon is already listening. It prints `daemon: ready` on stderr once the socket is bound and capture is active.
 
 With no subcommand, prints help without starting anything. `arkham daemon run`
 runs in the foreground. The Linux service commands use
@@ -88,11 +88,15 @@ Run `arkham daemon install`, then `arkham daemon enable` and
 `arkham daemon start`. The user manager normally starts at login; running without
 a login requires an administrator to enable lingering for the account.
 
+On Windows, `arkham daemon install` requires an administrator and the signed Arkham driver package alongside `arkham.exe` in an administrator-protected installation directory. Start the installed service with `arkham daemon start` or `arkham daemon run --background`. No PID or proxy setting is required.
+
 ## `arkham agent [WORKSPACE] [--write-profile <PROFILE>] [-- <COMMAND>...]`
 
-Linux only. Requires a running `arkham daemon` under the same user. Runs the configured shell or `COMMAND` under bubblewrap with a decoy environment and forged secret files. `--write-profile` is `workspace-write` (the default), `read-only`, or `danger-full-access`. Stderr reports `runner: bwrap` and `enforcement: full`. With no daemon, when bubblewrap cannot run the profile, or when Landlock does not fully enforce it, the command starts nothing. `danger-full-access` does not apply Landlock.
+Runs the configured shell or `COMMAND` with a decoy environment and projected credential files. `WORKSPACE` defaults to the current directory. Without a running daemon or the required confinement, no command starts.
 
-`WORKSPACE` defaults to the current directory. A new sandbox includes workspace roots at its scope and up to four directory levels below it. An agent joining an open sandbox uses the deepest included project containing its starting directory, or global credentials only when outside every included project. The last agent to exit closes the sandbox.
+On Linux, the daemon runs under the same user. `--write-profile` is `workspace-write` (the default), `read-only`, or `danger-full-access`. Stderr reports `runner: bwrap` and `enforcement: full`. `danger-full-access` does not apply Landlock. A new sandbox includes workspace roots at its scope and up to four directory levels below it. An agent joining an open sandbox uses the deepest included project containing its starting directory, or global credentials only when outside every included project. The last agent to exit closes the sandbox.
+
+On Windows, the installed Arkham service must be running. `workspace-write` (the default) and `read-only` are supported. `danger-full-access` is rejected. Stopping the service ends active workload trees.
 
 See [how to secure your workspace](../how-to/confine-a-workspace.md).
 

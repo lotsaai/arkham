@@ -17,7 +17,9 @@ use std::error::Error as StdError;
 use std::path::Path;
 
 use arkham_config::{Decoys, EndpointScope, GuestTlsMode, HostPat, Origin, RewriteFormat, RuleCfg, SandboxDecoys, Scheme};
+#[cfg(test)]
 use arkham_pki::CertAuthority;
+use arkham_pki::ClientCertificateIssuer;
 use arkham_tool_config::context_label;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http::{Request, Uri};
@@ -80,7 +82,7 @@ impl Error {
 pub async fn adapt(
   source: &Path,
   content: &[u8],
-  ca: &CertAuthority,
+  ca: &dyn ClientCertificateIssuer,
   decoys: &mut SandboxDecoys,
   managed: &BTreeMap<&str, &Decoy>,
 ) -> Result<Option<RewriteAdapted>> {
@@ -439,12 +441,18 @@ fn render(file: &Path, origin: &Origin, opened: &[Opened], users: &[Subject], cl
 /// Edits the source YAML in place so unmodeled fields round-trip. An existing
 /// `certificate-authority-data` becomes arkham's CA. A granted user gets a decoy
 /// bearer; an ungranted token or password gets a placeholder from `table`.
-fn decoy_doc(text: &str, source: &Path, ca: &CertAuthority, decoys: &BTreeMap<String, String>, table: &mut Decoys) -> Result<String> {
+fn decoy_doc(
+  text: &str,
+  source: &Path,
+  ca: &dyn ClientCertificateIssuer,
+  decoys: &BTreeMap<String, String>,
+  table: &mut Decoys,
+) -> Result<String> {
   let mut root: Value = from_str(text).map_err(|err| Error::RewriteYaml {
     file: source.to_path_buf(),
     source: err,
   })?;
-  let guest_ca = Value::String(STANDARD.encode(ca.cert_pem()));
+  let guest_ca = Value::String(STANDARD.encode(ca.certificate_pem()));
   for cluster in entries_mut(&mut root, "clusters") {
     let Some(inner) = cluster
       .get_mut(Value::String("cluster".to_string()))

@@ -10,18 +10,33 @@ use crate::{Error, indexed_aliases, projection_files};
 use arkham_launch_plan::Bind;
 use arkham_paths::{FileIdentity, Mount};
 
+/// Where the private CA is held relative to the process preparing the launch.
+#[derive(Debug, Clone, Copy)]
+pub enum CaKeySource<'a> {
+  /// Local bundle and adjacent key must be added to the protected files.
+  File(&'a Path),
+  /// On Windows the authenticated builder only has the public certificate.
+  #[cfg(windows)]
+  DaemonOnly,
+}
+
 /// Find protected configuration files and their aliases.
 ///
 /// # Errors
 ///
 /// Returns an error if protected files or mount information cannot be read.
-pub fn protected_config_paths(workspace: &Path, config_root: &Path, binds: &[Bind], ca_source: &Path) -> Result<Vec<PathBuf>, Error> {
-  let mut candidates = vec![
-    config_root.join(".config/arkham"),
-    config_root.join(".config/arkham.toml"),
-    ca_source.to_path_buf(),
-    ca_source.with_extension("key"),
-  ];
+pub fn protected_config_paths(
+  workspace: &Path,
+  config_root: &Path,
+  binds: &[Bind],
+  ca_source: CaKeySource<'_>,
+) -> Result<Vec<PathBuf>, Error> {
+  let mut candidates = vec![config_root.join(".config/arkham"), config_root.join(".config/arkham.toml")];
+  match ca_source {
+    CaKeySource::File(source) => candidates.extend([source.to_path_buf(), source.with_extension("key")]),
+    #[cfg(windows)]
+    CaKeySource::DaemonOnly => {}
+  }
   if let Some(home) = dirs::home_dir() {
     candidates.push(home.join(".config/arkham"));
   }
@@ -398,7 +413,7 @@ mod tests {
       dest: dest.clone(),
       read_only: false,
     }];
-    let protected = protected_config_paths(&workspace, &workspace, &binds, &workspace.join("missing-ca")).unwrap();
+    let protected = protected_config_paths(&workspace, &workspace, &binds, CaKeySource::File(&workspace.join("missing-ca"))).unwrap();
     assert!(protected.contains(&workspace.join("real-config")));
     assert!(protected.contains(&config));
     assert!(protected.contains(&dest.join("alias")));
@@ -424,7 +439,7 @@ mod tests {
       dest: dest.clone(),
       read_only: true,
     }];
-    let protected = protected_config_paths(&workspace, &workspace, &binds, &bundle).unwrap();
+    let protected = protected_config_paths(&workspace, &workspace, &binds, CaKeySource::File(&bundle)).unwrap();
     let requests = base.path().join("requests");
     std::fs::create_dir(&requests).unwrap();
     let plan = LaunchPlan {

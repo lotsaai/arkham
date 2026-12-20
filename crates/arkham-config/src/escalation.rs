@@ -542,16 +542,14 @@ mod tests {
   #[test]
   fn a_global_approval_writes_the_global_config(ctx: &mut IsolatedHome) {
     assert_eq!(
-      global_config_path().unwrap(),
-      dirs::config_dir().unwrap().join("arkham").join("config.toml")
+      global_config_path(),
+      dirs::config_dir().map(|dir| dir.join("arkham").join("config.toml"))
     );
-    // Windows known folders do not use the fixture's HOME override.
-    if cfg!(windows) {
-      // SAFETY: The IsolatedHome fixture serializes and restores this variable.
-      unsafe { std::env::set_var("ARKHAM_CONFIG", ctx.path().join("config.toml")) };
-    }
+    let target = ctx.path().join(".config/arkham/config.toml");
+    // SAFETY: The IsolatedHome fixture serializes and restores this variable.
+    unsafe { std::env::set_var("ARKHAM_CONFIG", &target) };
     let global = global_config_path().unwrap();
-    assert!(global.starts_with(ctx.path()), "{}", global.display());
+    assert_eq!(global, target);
     request().apply(&global).unwrap();
     let written: Parsed = toml::from_str(&read_to_string(&global).unwrap()).unwrap();
     assert!(written["proxy"]["resolve"].get("api.example.test").is_some(), "{written:?}");

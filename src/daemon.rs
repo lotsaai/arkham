@@ -1,12 +1,14 @@
-//! Foreground daemon entrypoint and systemd user-service commands.
+//! Foreground daemon entrypoint and native service management.
 
 #[cfg(target_os = "linux")]
 mod systemd;
+#[cfg(windows)]
+mod windows;
 
 use arkham_config::{Cli, CliCommand};
 use clap::{Args, Subcommand};
 
-/// Arguments for daemon execution and user-service management.
+/// Arguments for daemon execution and service management.
 #[derive(Args, Debug, Clone)]
 #[command(arg_required_else_help = true)]
 pub struct DaemonArgs {
@@ -17,33 +19,52 @@ pub struct DaemonArgs {
 
 #[derive(Subcommand, Debug, Clone, Copy)]
 enum DaemonCommand {
-  /// Run the host daemon, optionally through the installed user service.
+  /// Run the host daemon, optionally through the installed service.
+  #[cfg_attr(
+    windows,
+    command(
+      long_about = "Start the installed Arkham service with --background. Foreground execution requires a LocalSystem console and the Arkham WFP driver already loaded."
+    )
+  )]
   Run {
-    /// Start the installed systemd user service instead of running in the foreground.
+    /// Start the installed service instead of running in the foreground.
     #[arg(long)]
     background: bool,
   },
   /// Print a systemd user unit using this executable's absolute path.
+  #[cfg(target_os = "linux")]
   Unit,
-  /// Write the user unit and reload systemd without enabling or starting it.
+  /// Install the service without enabling or starting it.
+  #[cfg_attr(
+    windows,
+    command(
+      long_about = "Install Arkham and its signed minifilter package from an administrator-protected installation directory. Run this command from an elevated terminal. Neither service is started."
+    )
+  )]
   Install,
-  /// Start the installed user service.
+  /// Start the installed service.
   Start,
-  /// Stop the user service and pause its agent sessions.
+  /// Stop the installed service.
   Stop,
-  /// Restart the user service and resume its agent sessions.
+  /// Restart the installed service.
   Restart,
-  /// Show the service status; inactive services return systemctl's exit code.
+  /// Show whether the installed service is running.
   Status,
-  /// Enable the installed service at user-manager startup.
+  /// Enable automatic startup without starting the service.
   Enable,
   /// Disable automatic startup without stopping the running service.
   Disable,
   /// Follow service logs in the user journal.
+  #[cfg(target_os = "linux")]
   Logs,
   /// Pause sandboxes after the systemd service stops.
+  #[cfg(target_os = "linux")]
   #[command(hide = true)]
   Freeze,
+  /// Dispatch the Windows service through SCM.
+  #[cfg(windows)]
+  #[command(name = windows::SERVICE_SUBCOMMAND, hide = true)]
+  ServiceRun,
 }
 
 impl CliCommand for DaemonArgs {
@@ -66,11 +87,16 @@ impl CliCommand for DaemonArgs {
     }
   }
 
-  #[cfg(not(target_os = "linux"))]
-  fn run(self, _cli: &Cli, arkham_version: &str) -> impl Future<Output = Result<(), Self::Error>> + Send {
+  #[cfg(windows)]
+  async fn run(self, _cli: &Cli, _arkham_version: &str) -> Result<(), Self::Error> {
+    windows::run(self.command).await
+  }
+
+  #[cfg(not(any(target_os = "linux", windows)))]
+  async fn run(self, _cli: &Cli, arkham_version: &str) -> Result<(), Self::Error> {
     let _ = self.command;
-    std::future::ready(Err(eyre::eyre!(
-      "the host daemon runs on Linux, not this arkham {arkham_version} build"
-    )))
+    Err(eyre::eyre!(
+      "the host daemon runs on Linux and Windows, not this arkham {arkham_version} build"
+    ))
   }
 }

@@ -9,7 +9,7 @@ mod leases;
 
 pub use error::Error;
 pub use layers::chain_files;
-pub use leases::{Lease, Leases, Obtained, declare_client_credentials};
+pub use leases::{Lease, LeaseOwner, LeaseReply, LeaseRequest, Leases, Obtained, declare_client_credentials};
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};

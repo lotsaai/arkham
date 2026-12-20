@@ -2,9 +2,7 @@
 //! connection string states its own leg's transport, so both legs settle
 //! here and the machines work on plaintext whichever way either arrived.
 
-use std::path::Path;
-
-use arkham_config::{GuestTlsMode, RootCert};
+use arkham_config::{GuestTlsMode, Material, RootCert};
 use arkham_transport::{
   Conn, Error as TransportError, FlaggedScope, GuestStream, Settled, TlsCache, TlsHalves, open_flagged, relay_guarded,
 };
@@ -34,8 +32,8 @@ impl TlsHalves for RedisTransport<'_> {
     scope.root_cert.as_ref()
   }
 
-  fn client_paths<'a>(&self, scope: &'a RedisScope) -> Option<(&'a Path, &'a Path)> {
-    Some((scope.client_cert.as_deref()?, scope.client_key.as_deref()?))
+  fn client_materials<'a>(&self, scope: &'a RedisScope) -> Option<(&'a Material, &'a Material)> {
+    scope.client_cert.as_ref().zip(scope.client_key.as_ref())
   }
 
   fn guest_tls(&self, scope: &RedisScope) -> GuestTlsMode {

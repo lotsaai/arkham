@@ -4,10 +4,8 @@
 //! returns. The proxy holds `&dyn Protocol` and `Box<dyn Route>` and names
 //! no protocol crate.
 
-use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt::Debug;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -16,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::halves::TlsCache;
 use crate::mint::MintBucket;
-use crate::{Error, Result};
+use crate::{Dial, Error, Result};
 
 /// The future [`Route::serve`] returns.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -47,10 +45,8 @@ pub struct Conn<'a> {
   pub budget: Duration,
   /// Burst guard on leaf issuance.
   pub mint: &'a MintBucket,
-  /// `SO_MARK` for upstream dials (`None` = unmarked).
-  pub fwmark: Option<u32>,
-  /// The operator's resolution overrides every upstream dial honours.
-  pub resolve: &'a BTreeMap<String, Vec<IpAddr>>,
+  /// Upstream dial policy for this guest connection.
+  pub dial: Dial<'a>,
   /// Guest leaves and upstream trust anchors every TLS leg shares.
   pub tls: &'a TlsCache,
 }

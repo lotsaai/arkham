@@ -1,7 +1,6 @@
 use arkham_config::Scheme;
 
-use arkham_transport::Raw;
-use arkham_transport::{dial_marked, relay_guarded};
+use arkham_transport::{Raw, relay_guarded};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::super::PairCtx;
@@ -19,7 +18,7 @@ impl Transport for TcpTransport {
   where
     G: AsyncRead + AsyncWrite + Unpin,
   {
-    let upstream = dial_marked(params.dial_host, params.port, params.state.fwmark, &params.snapshot.proxy.resolve).await?;
+    let upstream = params.dial.connect(params.dial_host, params.port).await?;
     let ctx = PairCtx::new(&params, params.raw_host);
     let (mut downstream_machine, mut upstream_machine) = raw_tcp_pair(&ctx);
     relay_guarded(guest, upstream, &mut downstream_machine, &mut upstream_machine, params.initial, &[]).await?;

@@ -780,16 +780,17 @@ async fn token_request_whose_refresh_token_cannot_be_kept_never_reaches_the_issu
   fs::write(&values, format!("ISSUER_REFRESH={REFRESH_ONE}\n")).unwrap();
   fs::write(
     project.path().join("fnox.toml"),
-    format!(
-      "[providers.file]\ntype = \"plain\"\nfile = \"{}\"\nformat = \"env\"\n\n[secrets]\nISSUER_REFRESH = {{ provider = \"file\", value = \"ISSUER_REFRESH\" }}\n",
-      values.display()
-    ),
+    "[providers.file]\ntype = \"plain\"\nfile = \"secrets.env\"\nformat = \"env\"\n\n[secrets]\nISSUER_REFRESH = { provider = \"file\", value = \"ISSUER_REFRESH\" }\n",
   )
   .unwrap();
   let fnox = FnoxSource::open_from(project.path())
     .unwrap()
     .expect("the project has a fnox config");
   let handle = fnox.leases(project.path()).await.unwrap();
+  assert_eq!(
+    handle.stored_secret("ISSUER_REFRESH").await.unwrap().unwrap().expose_secret(),
+    REFRESH_ONE
+  );
   let mut rule = plain_rule("ISSUER_REFRESH", REFRESH_ONE, issuer);
   rule.oauth2 = Some(refresh_flow(issuer));
   let state = world.state_leasing(vec![(11, resolved(vec![rule]), Some(handle))]);

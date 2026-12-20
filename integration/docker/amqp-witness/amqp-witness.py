@@ -168,7 +168,7 @@ def main() -> None:
     fault = ""
     dev = ""
     try:
-        dev = iface()
+        dev = os.environ.get("AMQP_SPLICE_IFACE") or iface()
     except RuntimeError as err:
         fault = str(err)
     os.makedirs(root, exist_ok=True)

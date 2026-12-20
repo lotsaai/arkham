@@ -24,7 +24,7 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 
 | Crate | Role | Dependencies Allowed |
 |---|---|---|
-| `arkham` (binary) | Face: CLI dispatch, `with_capture`, allocator | `arkham-agent`, `arkham-amqp`, `arkham-config`, `arkham-fnox`, `arkham-launch-plan`, `arkham-ldap`, `arkham-nats`, `arkham-pki`, `arkham-postgres`, `arkham-proxy`, `arkham-redis`, `arkham-sandbox`, `arkham-session`, `arkham-session-protocol`, `arkham-smtp`, `arkham-ssh`, `arkham-transport`, `arkham-workspace`, `arkham-ebpf` |
+| `arkham` (binary) | Face: CLI dispatch, `with_capture`, allocator | `arkham-agent`, `arkham-amqp`, `arkham-config`, `arkham-fnox`, `arkham-launch-plan`, `arkham-ldap`, `arkham-nats`, `arkham-pki`, `arkham-postgres`, `arkham-proxy`, `arkham-redis`, `arkham-sandbox`, `arkham-session`, `arkham-session-protocol`, `arkham-smtp`, `arkham-ssh`, `arkham-transport`, `arkham-wfp`, `arkham-workspace`, `arkham-ebpf` |
 | `arkham-agent` | Wrapper registration and lifecycle | `arkham-config`, `arkham-paths`, `arkham-session-protocol`, `arkham-sandbox` |
 | `arkham-amqp` | AMQP protocol: connection-string config, 0-9-1 and 1.0 SASL credential swap, transport | `arkham-config`, `arkham-transport`; external `amq-protocol`, `fe2o3-amqp-types`, `percent-encoding`, `secrecy`, `serde_amqp`, `thiserror`, `tokio`, `url`; dev `arkham-test-support` |
 | `arkham-config` | Config overlay, grants, registry, decoy table, sandbox store, escalation requests, held material, CLI types | No workspace crates; external `base62`, `clap`, `code-workspace`, `confique`, `dirs`, `hex`, `libc`, `rand`, `secrecy`, `serde`, `serde_json`, `sha2`, `strum`, `toml`, `toml_edit`, `tracing`, `url`, `validator`, `thiserror`, `windows-sys` (Windows only) |
@@ -41,9 +41,9 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 | `arkham-plugin` | WASM rewrite-guest host | `arkham-config`; external `wasmtime`, `wasmtime-wasi`, `tracing`, `thiserror` |
 | `arkham-profiles` | Profile mount selection | `arkham-config`, `arkham-paths` |
 | `arkham-projection` | Protected configuration projection | `arkham-config`, `arkham-paths`, `arkham-launch-plan` |
-| `arkham-sandbox` | Confinement and process execution | `arkham-config`, `arkham-launch-plan` |
-| `arkham-session` | Session preparation for the daemon and `serve` | `arkham-config`, `arkham-fnox`, `arkham-nats`, `arkham-ssh`, `arkham-pki`, `arkham-paths`, `arkham-launch-plan`, `arkham-tool-config`, all four `arkham-tool-*`, `arkham-profiles`, `arkham-workspace`, `arkham-projection`; dev `quint-connect` |
-| `arkham-session-protocol` | Registration messages and socket checks | `arkham-config`, `arkham-launch-plan` |
+|`arkham-sandbox`|Confinement and process execution|`arkham-config`, `arkham-launch-plan`; external `dunce`, `windows-sys` (Windows only)|
+|`arkham-session`|Session preparation for the daemon and `serve`|`arkham-config`, `arkham-fnox`, `arkham-nats`, `arkham-ssh`, `arkham-pki`, `arkham-paths`, `arkham-launch-plan`, `arkham-tool-config`, all four `arkham-tool-*`, `arkham-profiles`, `arkham-workspace`, `arkham-projection`; external `windows-sys` (Windows only); dev `quint-connect`|
+| `arkham-session-protocol` | Registration framing and control peer authentication | `arkham-config`, `arkham-launch-plan`; external `windows-sys` (Windows only) |
 | `arkham-smtp` | SMTP protocol: connection-string config, AUTH credential swap, STARTTLS opening, transport | `arkham-config`, `arkham-transport`; external `base64`, `percent-encoding`, `secrecy`, `smtp-proto`, `strum`, `thiserror`, `tokio`, `tokio-rustls`, `url`; dev `arkham-test-support` |
 | `arkham-ssh` | SSH protocol: decoy-key guest leg, real-identity upstream leg with `accept-new` host keys, ssh config adapter | `arkham-config`, `arkham-paths`, `arkham-pki`, `arkham-tool-config`, `arkham-transport`; external `dashmap`, `russh`, `thiserror`, `tokio`, `tracing` |
 | `arkham-test-support` | Test-only harnesses: environment isolation and the wire-machine split drivers (dev-dependency only) | `arkham-transport`; external `tempfile`, `test-context`, `tokio` |
@@ -52,7 +52,10 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 | `arkham-tool-jj` | jj configuration adaptation | `arkham-config`, `arkham-tool-config`, `arkham-git-config` |
 | `arkham-tool-kube` | Kubernetes configuration adaptation | `arkham-config`, `arkham-pki`, `arkham-tool-config` |
 | `arkham-tool-talos` | Talos configuration adaptation | `arkham-config`, `arkham-pki`, `arkham-tool-config` |
-| `arkham-transport` | Protocol-blind transport layer: `Protocol` and `Route` contract, shared TLS leg, dial, relay, needle engine, leaf issuance guard | `arkham-config`, `arkham-pki`; external `dashmap`, `rama`, `rustls`, `rustls-native-certs`, `secrecy`, `thiserror`, `tokio`, `tokio-rustls`, `tracing` |
+| `arkham-transport` | Protocol-blind transport layer: `Protocol` and `Route` contract, shared TLS leg, dial, relay, needle engine, leaf issuance guard | `arkham-config`, `arkham-pki`; external `dashmap`, `rama`, `rustls`, `rustls-native-certs`, `secrecy`, `thiserror`, `tokio`, `tokio-rustls`, `tracing`, `windows-sys` (Windows only) |
+| `arkham-wdk-sys` | Generated kernel-mode WDK bindings | No workspace crates; build-dependency `bindgen` only |
+| `arkham-wfp` | Windows capture backend: scoped driver control and WFP context reader | `arkham-proxy`; external `rama`, `thiserror`, `tokio`, `windows-sys` |
+| `arkham-wfp-driver` | Windows kernel-side capture and filesystem projection | `arkham-wdk-sys` only |
 | `arkham-workspace` | Workspace discovery, secret selection and layout | `arkham-config`, `arkham-fnox`, `arkham-pki`, `arkham-paths`, `arkham-tool-config`, `arkham-launch-plan` |
 | `arkham-ebpf` | eBPF capture backend (userspace half) | `arkham-config`, `arkham-proxy`; external `aya`, `dashmap`, `etherparse`, `libc`, `tokio`, `tracing`, `thiserror` (`aya-build` build-dep only) |
 | `arkham-ebpf-programs` | Kernel-side BPF programs | No workspace crates, no host crates; `aya-ebpf` only |
@@ -69,7 +72,7 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 8. **`arkham-config` is the sole grant gate.** Only `arkham-config` (`grants/`) implements `EndpointScope` parsing / `uri_match` / `Grant::matches` / `SshScope::covers` / `downstream_covers`; proxy, plugin, protocol crates, and backends call it and never reimplement host matching.
 9. **Capture depends on the proxy core, never the reverse.** `arkham-ebpf` may depend on `arkham-proxy` and `arkham-config`; `arkham-proxy` never imports the capture backend.
 10. **`arkham-sandbox` never touches the relay.** Its dependencies are listed above; it never imports `arkham-proxy`, `arkham-plugin`, or any capture backend.
-11. **`arkham-ebpf-programs` is fully isolated.** It depends on `aya-ebpf` only, inherits no workspace lints, ships no host code, and every host-wide command excludes it (`--exclude arkham-ebpf-programs`); `dist = false` keeps it out of releases.
+11. **Kernel crates are isolated from host builds.** `arkham-ebpf-programs` depends on `aya-ebpf` only and inherits no workspace lints. `arkham-wfp-driver` builds with the root `wfp-driver` profile and installed WDK. Every host-wide build, check, and test excludes `arkham-ebpf-programs`, `arkham-wfp-driver`, and `arkham-wdk-sys`. `dist = false` keeps these packages out of cargo-dist's host build.
 12. **No workspace-hack crate.** This workspace deliberately has no `<name>-workspace-hack` crate; `[workspace.dependencies]` (one declaration per external dependency) is the version-dedup mechanism, and `cargo sort --grouped` keeps it ordered.
 
 ## Non-negotiable Rules

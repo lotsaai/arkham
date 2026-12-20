@@ -4,9 +4,7 @@
 //! `smtps` leg, and a `starttls=required` leg after it upgrades, verify the
 //! chain and the host name.
 
-use std::path::Path;
-
-use arkham_config::{GuestTlsMode, RootCert};
+use arkham_config::{GuestTlsMode, Material, RootCert};
 use arkham_transport::{
   Conn, Error as TransportError, FlaggedScope, GuestStream, Settled, TlsCache, TlsHalves, matched_host, open_flagged,
 };
@@ -34,8 +32,8 @@ impl TlsHalves for SmtpTransport<'_> {
     scope.root_cert.as_ref()
   }
 
-  fn client_paths<'a>(&self, scope: &'a SmtpScope) -> Option<(&'a Path, &'a Path)> {
-    Some((scope.client_cert.as_deref()?, scope.client_key.as_deref()?))
+  fn client_materials<'a>(&self, scope: &'a SmtpScope) -> Option<(&'a Material, &'a Material)> {
+    Some((scope.client_cert.as_ref()?, scope.client_key.as_ref()?))
   }
 
   fn guest_tls(&self, scope: &SmtpScope) -> GuestTlsMode {

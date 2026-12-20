@@ -10,7 +10,7 @@
 //! vertical under `transports/` or in a protocol crate behind [`Route`].
 
 use arkham_config::{Grant, ResolvedConfig, Scheme};
-use arkham_transport::{Conn, Route};
+use arkham_transport::{Conn, Dial, Route};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
 use std::time::Duration;
@@ -26,10 +26,12 @@ use crate::transports::Transport;
 /// material, and the replay buffer. A struct, not eight params.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CandidateParams<'a> {
-  /// Shared proxy state (mint guard, plugins, dial mark).
+  /// Shared proxy state (mint guard and plugins).
   pub(crate) state: &'a ProxyState,
   /// Live config snapshot.
   pub(crate) snapshot: &'a ResolvedConfig,
+  /// Upstream socket options and resolution overrides.
+  pub(crate) dial: Dial<'a>,
   /// Upstream TCP target.
   pub(crate) dial_host: &'a str,
   /// Upstream port.
@@ -61,8 +63,7 @@ impl<'a> CandidateParams<'a> {
       initial: self.initial,
       budget: Duration::from_secs(self.snapshot.proxy.handshake_timeout_secs),
       mint: &self.state.mint,
-      fwmark: self.state.fwmark,
-      resolve: &self.snapshot.proxy.resolve,
+      dial: self.dial,
       tls: &self.state.tls,
     }
   }

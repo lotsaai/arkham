@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use arkham_config::{SandboxStore, WriteProfile};
 use arkham_pki::load_or_generate;
-use arkham_session::{SessionCa, prepare_session};
+use arkham_session::{CaKeySource, SessionCa, prepare_session};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     SessionCa {
       authority: &authority,
       cert: &cert,
-      source: &ca_file,
+      source: CaKeySource::File(&ca_file),
     },
     &BTreeMap::new(),
     // The fixtures read the plan's mounts; no rule reaches a proxy here.

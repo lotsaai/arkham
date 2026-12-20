@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use std::str::Utf8Error;
 
-use arkham_config::{ConnectionRule, GuestTlsMode, RootCert, TlsRow, apply_guest_tls};
+use arkham_config::{ConnectionRule, GuestTlsMode, Material, MaterialAccess, RootCert, TlsRow, apply_guest_tls};
 use percent_encoding::percent_decode_str;
 use secrecy::{ExposeSecret as _, SecretString};
 use url::Url;
@@ -82,12 +82,12 @@ pub struct PostgresScope {
   /// How TLS is asked for.
   pub negotiation: SslNegotiation,
   /// Trust anchor for server verification, when the real string names one:
-  /// a PEM path, or the platform store via `sslrootcert=system`.
+  /// PEM material, or the platform store via `sslrootcert=system`.
   pub root_cert: Option<RootCert>,
   /// PEM client certificate for upstream mTLS, when the real string names one.
-  pub client_cert: Option<PathBuf>,
+  pub client_cert: Option<Material>,
   /// PEM client key for upstream mTLS, when the real string names one.
-  pub client_key: Option<PathBuf>,
+  pub client_key: Option<Material>,
   /// How the guest leg treats client certificates (rule table, not the URL).
   pub guest_tls: GuestTlsMode,
 }
@@ -187,7 +187,7 @@ impl PgUri {
   }
 
   /// libpq's TLS parameters from this string's query.
-  fn tls(&self) -> Result<PgTls> {
+  fn tls(&self) -> Result<PgTls<'_>> {
     let mut tls = PgTls {
       ssl: SslMode::Prefer,
       negotiation: SslNegotiation::Postgres,
@@ -215,13 +215,7 @@ impl PgUri {
             _ => return Err(Error::SslNegotiation),
           };
         }
-        "sslrootcert" => {
-          tls.root_cert = Some(match value.as_str() {
-            "" => return Err(Error::EmptyQueryPath { key: "sslrootcert" }),
-            "system" => RootCert::System,
-            path => RootCert::Path(PathBuf::from(path)),
-          });
-        }
+        "sslrootcert" => tls.root_cert = Some(query_path("sslrootcert", value)?),
         "sslcert" => tls.client_cert = Some(query_path("sslcert", value)?),
         "sslkey" => tls.client_key = Some(query_path("sslkey", value)?),
         _ => return Err(Error::UnknownQuery { key: key.clone() }),
@@ -237,20 +231,20 @@ impl PgUri {
   }
 }
 
-fn query_path(key: &'static str, value: &str) -> Result<PathBuf> {
+fn query_path<'url>(key: &'static str, value: &'url str) -> Result<&'url str> {
   if value.is_empty() {
     return Err(Error::EmptyQueryPath { key });
   }
-  Ok(PathBuf::from(value))
+  Ok(value)
 }
 
-/// libpq's TLS parameters from the real string's query.
-struct PgTls {
+/// libpq's TLS parameters from the real string's query, before resolving files.
+struct PgTls<'url> {
   ssl: SslMode,
   negotiation: SslNegotiation,
-  root_cert: Option<RootCert>,
-  client_cert: Option<PathBuf>,
-  client_key: Option<PathBuf>,
+  root_cert: Option<&'url str>,
+  client_cert: Option<&'url str>,
+  client_key: Option<&'url str>,
 }
 
 impl PostgresScope {
@@ -258,12 +252,18 @@ impl PostgresScope {
   /// the rule states, the real the secret source resolved. The real
   /// string's libpq query states the upstream policy.
   ///
+  /// This parser is for local use: TLS paths become local file references.
+  ///
   /// # Errors
   ///
   /// Either string is not a `postgres://` connection string, or the real
   /// one's query breaks libpq's grammar or names a verifying `sslmode` with
   /// no `sslrootcert`.
   pub fn from_urls(fake: &PostgresUrl, real: &PostgresUrl) -> Result<Self> {
+    Self::parse_urls(fake, real, |path, _| Ok(Material::File(PathBuf::from(path))))
+  }
+
+  fn parse_urls(fake: &PostgresUrl, real: &PostgresUrl, material: impl Fn(&str, MaterialAccess) -> Result<Material>) -> Result<Self> {
     let downstream = fake.parse()?;
     let upstream = real.parse()?;
     let PgTls {
@@ -273,6 +273,13 @@ impl PostgresScope {
       client_cert,
       client_key,
     } = upstream.tls()?;
+    let certificate = |path| material(path, MaterialAccess::Public);
+    let root_cert = match root_cert {
+      Some("system") => Some(RootCert::System),
+      path => path.map(certificate).transpose()?.map(RootCert::Source),
+    };
+    let client_cert = client_cert.map(certificate).transpose()?;
+    let client_key = client_key.map(|path| material(path, MaterialAccess::Private)).transpose()?;
     Ok(Self {
       downstream: downstream.leg(),
       upstream: upstream.leg(),
@@ -301,12 +308,14 @@ impl PostgresRoute {
   ///
   /// # Errors
   ///
-  /// Returns an error when either string fails the postgres law, or when a
-  /// `tls` row states what only the real string may state.
+  /// Returns an error when either string fails the postgres law, a TLS file
+  /// cannot be resolved, or a `tls` row states what only the real string may state.
   pub(crate) fn parse(rule: &ConnectionRule) -> Result<Self> {
     let fake = PostgresUrl::new(Leg::Fake, SecretString::from(rule.fake()));
     let real = PostgresUrl::new(Leg::Real, rule.real().clone());
-    let mut scope = PostgresScope::from_urls(&fake, &real)?;
+    let mut scope = PostgresScope::parse_urls(&fake, &real, |path, access| {
+      rule.upstream_material(path.into(), access).map_err(Error::UpstreamMaterial)
+    })?;
     scope.guest_tls = apply_guest_tls(rule.rule()).map_err(|row| match row {
       TlsRow::Mismatch { key, env } => Error::TlsEnvMismatch { key, env },
       TlsRow::Identity => Error::Identity,
@@ -325,7 +334,7 @@ mod tests {
   use std::path::PathBuf;
 
   use arkham_config::{AppConfig, HostTlsCfg};
-  use arkham_config::{GuestTlsMode, RootCert, SandboxDecoys, resolve};
+  use arkham_config::{GuestTlsMode, Material, RootCert, SandboxDecoys, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use secrecy::{ExposeSecret as _, SecretString};
 
@@ -395,7 +404,7 @@ mod tests {
     assert_eq!(scope.upstream.password.expose_secret(), "real");
     assert_eq!(scope.upstream.database.as_deref(), Some("main"));
     assert_eq!(scope.ssl, SslMode::VerifyFull);
-    assert_eq!(scope.root_cert, Some(RootCert::Path(PathBuf::from("/ca.pem"))));
+    assert_eq!(scope.root_cert, Some(RootCert::Source(Material::File("/ca.pem".into()))));
   }
 
   #[test]
@@ -426,14 +435,68 @@ mod tests {
       "postgres://app:fake@db.internal:5432/main", // betterleaks:allow
       "postgres://app:real@db.internal:5432/main?sslmode=require&sslcert=/c.pem&sslkey=/c.key&sslnegotiation=direct", // betterleaks:allow
     );
-    assert_eq!(identity.client_cert, Some(PathBuf::from("/c.pem")));
-    assert_eq!(identity.client_key, Some(PathBuf::from("/c.key")));
+    assert_eq!(identity.client_cert, Some(Material::File("/c.pem".into())));
+    assert_eq!(identity.client_key, Some(Material::File("/c.key".into())));
     assert_eq!(identity.negotiation, SslNegotiation::Direct);
     let system = scope(
       "postgres://app:fake@db.internal:5432/main",                         // betterleaks:allow
       "postgres://app:real@h:5432?sslmode=verify-full&sslrootcert=system", // betterleaks:allow
     );
     assert_eq!(system.root_cert, Some(RootCert::System));
+  }
+
+  #[test]
+  fn literal_urls_keep_local_tls_paths() {
+    let fake = PostgresUrl::new(Leg::Fake, "postgres://app:fake@db.internal/main".into()); // betterleaks:allow
+    let real = PostgresUrl::new(
+      Leg::Real,
+      "postgres://app:real@db/main?sslmode=verify-ca&sslrootcert=ca%20bundle.pem&sslcert=client.pem&sslkey=client.key".into(), // betterleaks:allow
+    );
+    let scope = PostgresScope::from_urls(&fake, &real).unwrap();
+    assert_eq!(scope.root_cert, Some(RootCert::Source(Material::File("ca bundle.pem".into()))));
+    assert_eq!(scope.client_cert, Some(Material::File("client.pem".into())));
+    assert_eq!(scope.client_key, Some(Material::File("client.key".into())));
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn snapshot_resolves_the_final_tls_paths_with_the_operator() {
+    use std::io;
+    use std::path::Path;
+
+    use arkham_config::{Held, MaterialAccess, OperatorMaterialReader, decode_grant_snapshot, encode_grant_snapshot};
+
+    let cfg = cfg_with_db(
+      "postgres://app:fake@db/main", // betterleaks:allow
+      "postgres://app:real@db/main?sslmode=verify-full&sslrootcert=unused.pem&sslrootcert=ca%20bundle.pem&sslcert=client.pem&sslkey=client.key", // betterleaks:allow
+    );
+    let resolved = resolve(&cfg, Postgres.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap();
+    let snapshot = encode_grant_snapshot(&resolved.grants, &resolved.connections).unwrap();
+    let reader = OperatorMaterialReader::new(|path, access| {
+      let (name, bytes): (&str, &[u8]) = match (path.to_str(), access) {
+        (Some("ca bundle.pem"), MaterialAccess::Public) => ("root", b"operator root"),
+        (Some("client.pem"), MaterialAccess::Public) => ("cert", b"operator certificate"),
+        (Some("client.key"), MaterialAccess::Private) => ("key", b"operator key"),
+        _ => return Err(io::Error::new(io::ErrorKind::PermissionDenied, path.display().to_string())),
+      };
+      Ok(Held::new(name, bytes.to_vec()))
+    });
+    let (_, rules) = decode_grant_snapshot(&snapshot, Postgres.schemes(), &reader).unwrap();
+    let scope = PostgresRoute::parse(&rules[0]).unwrap().scope;
+    let Some(RootCert::Source(root)) = scope.root_cert else {
+      panic!("expected the operator's root bundle");
+    };
+    assert_eq!(root.read().unwrap().as_ref(), b"operator root");
+    assert_eq!(scope.client_cert.unwrap().read().unwrap().as_ref(), b"operator certificate");
+    assert_eq!(scope.client_key.unwrap().read().unwrap().as_ref(), b"operator key");
+
+    let reader = OperatorMaterialReader::new(|_, _| Err(io::ErrorKind::PermissionDenied.into()));
+    let (_, rules) = decode_grant_snapshot(&snapshot, Postgres.schemes(), &reader).unwrap();
+    assert!(matches!(
+      PostgresRoute::parse(&rules[0]),
+      Err(crate::Error::UpstreamMaterial(error))
+        if matches!(&*error, arkham_config::Error::ReadFile { path, .. } if path == Path::new("ca bundle.pem"))
+    ));
   }
 
   #[test]

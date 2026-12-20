@@ -9,13 +9,15 @@ publish = false
 
 [dependencies]
 arkham-config = { workspace = true }
-arkham-paths = { workspace = true }
 arkham-sandbox = { workspace = true }
 arkham-session-protocol = { workspace = true }
 clap = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arkham-paths = { workspace = true }
 
 [dev-dependencies]
 arkham-workspace = { workspace = true }

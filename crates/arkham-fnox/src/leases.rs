@@ -14,7 +14,8 @@ use fnox_core::config::{Config, SecretConfig, find_local_config_walk_up};
 use fnox_core::lease::{DEFAULT_LEASE_DURATION, TempEnvGuard, load_backend_secrets, parse_duration, resolve_lease};
 use fnox_core::lease_backends::LeaseBackendConfig;
 use fnox_core::providers::{Provider, ProviderCapability, get_provider_resolved};
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -31,64 +32,192 @@ static BACKEND_ENV: Mutex<()> = Mutex::const_new(());
 /// The profile whose leases every profile sees.
 const DEFAULT_PROFILE: &str = "default";
 
+type LeaseFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
+type LeaseExchange = dyn Fn(LeaseRequest) -> LeaseFuture<'static, LeaseReply> + Send + Sync;
+
 /// The leases one project declares that a client obtains from an endpoint.
 pub struct Leases {
+  access: LeaseAccess,
+}
+
+enum LeaseAccess {
+  Local(Box<LeaseOwner>),
+  Delegated {
+    declared: Vec<Lease>,
+    exchange: Box<LeaseExchange>,
+  },
+}
+
+impl Debug for Leases {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    f.debug_list().entries(self.declared().iter().map(Lease::name)).finish()
+  }
+}
+
+/// The operator-owned fnox configuration and providers for one project.
+pub struct LeaseOwner {
   config: Config,
   profiles: Vec<String>,
   project_dir: PathBuf,
   declared: Vec<Lease>,
+  backends: BTreeMap<String, LeaseBackendConfig>,
 }
 
-impl Debug for Leases {
-  /// Lease names only: the fnox config holds secret values.
+impl Debug for LeaseOwner {
   fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-    f.debug_list().entries(self.declared.iter().map(|lease| &lease.name)).finish()
+    f.debug_list().entries(self.declared.iter().map(Lease::name)).finish()
   }
 }
 
-/// One declared lease and the endpoint its credential is issued from.
+/// Metadata for matching an issuer request and rendering its decoy response.
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Lease {
   name: String,
-  config: LeaseBackendConfig,
-  issuing: Url,
+  issuing: IssuingEndpoint,
+  shape: LeaseReplyShape,
 }
 
 impl Debug for Lease {
-  /// Name and endpoint only: a backend config can hold a token.
   fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-    f.debug_struct("Lease")
-      .field("name", &self.name)
-      .field("issuing", &self.issuing.as_str())
-      .finish_non_exhaustive()
+    f.debug_struct("Lease").field("name", &self.name).finish_non_exhaustive()
   }
 }
 
+/// Only the parts of the endpoint needed for matching; no userinfo or query.
+#[derive(Clone, Deserialize, Serialize)]
+struct IssuingEndpoint {
+  scheme: String,
+  host: Option<String>,
+  port: Option<u16>,
+  path: String,
+}
+
+impl From<&Url> for IssuingEndpoint {
+  fn from(url: &Url) -> Self {
+    Self {
+      scheme: url.scheme().to_string(),
+      host: url.host_str().map(str::to_string),
+      port: url.port_or_known_default(),
+      path: url.path().to_string(),
+    }
+  }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LeaseReplyShape {
+  Oauth2ClientCredentials { env_var: String, scope: Option<String> },
+  GithubApp { env_var: String },
+  GithubOauth { env_var: String, scope: String },
+  Gitlab { env_var: String, scopes: Vec<String> },
+  Tailscale { env_var: String },
+  Cloudflare { env_var: String },
+  GcpIam { env_var: String },
+  Vault { env_map: Vec<(String, String)> },
+}
+
+/// An operation on the operator's fnox, scoped to the project owning the exchange.
+///
+/// Serialized store requests contain the real value; only send them over
+/// authenticated operator IPC.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseRequest {
+  /// Obtain a lease listed in the project's metadata.
+  Obtain {
+    /// Declared lease name.
+    name: String,
+  },
+  /// Read the value of a declared fnox secret.
+  Read {
+    /// Secret key.
+    key: String,
+  },
+  /// Check whether a declared secret can be written through its provider.
+  CheckStore {
+    /// Secret key.
+    key: String,
+  },
+  /// Write the new value through the secret's declared provider.
+  Store {
+    /// Secret key.
+    key: String,
+    /// Real value, redacted in debug output.
+    #[serde(serialize_with = "serialize_secret")]
+    value: SecretString,
+  },
+}
+
+/// A successful result of an operator's fnox operation.
+///
+/// Serialized read and issuance results contain real values; only send them
+/// over authenticated operator IPC.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseReply {
+  /// Issued values and their lifetime.
+  Obtained(Obtained),
+  /// The stored value, or none when fnox does not declare the key.
+  Read(#[serde(serialize_with = "serialize_read")] Option<SecretString>),
+  /// The secret's provider supports writing it.
+  CanStore,
+  /// The secret was written.
+  Stored,
+}
+
 /// A lease fnox issued: each produced variable with its real value, and how
-/// long the lease lasts.
-#[derive(Debug)]
+/// long the lease lasts. The serialized form contains the real values.
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Obtained {
   /// Produced variable and real value, in fnox's order.
+  #[serde(serialize_with = "serialize_credentials")]
   pub credentials: Vec<(String, SecretString)>,
   /// Lifetime in seconds.
   pub expires_in: u64,
 }
 
+fn serialize_secret<S: Serializer>(value: &SecretString, serializer: S) -> Result<S::Ok, S::Error> {
+  serializer.serialize_str(value.expose_secret())
+}
+
+fn serialize_read<'a, S: Serializer>(value: impl Into<Option<&'a SecretString>>, serializer: S) -> Result<S::Ok, S::Error> {
+  value.into().map(ExposeSecret::expose_secret).serialize(serializer)
+}
+
+fn serialize_credentials<S: Serializer>(credentials: &[(String, SecretString)], serializer: S) -> Result<S::Ok, S::Error> {
+  serializer.collect_seq(credentials.iter().map(|(name, secret)| (name, secret.expose_secret())))
+}
+
 impl FnoxSource {
-  /// The leases this source declares whose backend issues from one endpoint.
-  /// Each backend is built with its parent credentials loaded, as fnox builds
-  /// it to obtain one, so the endpoint is the one it calls.
+  /// Prepare this project's leases with access to fnox in this process.
+  ///
+  /// # Errors
+  ///
+  /// Returns the setup errors documented by [`Self::lease_owner`].
+  pub async fn leases(&self, project_dir: &Path) -> Result<Leases, Error> {
+    let owner = self.lease_owner(project_dir).await?;
+    Ok(Leases {
+      access: LeaseAccess::Local(Box::new(owner)),
+    })
+  }
+
+  /// Prepare fnox and derive safe metadata for a separate lease consumer.
+  ///
+  /// Run this in the operator process: finding the issuing endpoints requires
+  /// resolving parent credentials just as fnox does when it issues a lease.
   ///
   /// # Errors
   ///
   /// Returns an error when the declared leases do not list, when a lease's
   /// parent credentials do not resolve, when its backend cannot be built, or
   /// when its endpoint is not a URL.
-  pub async fn leases(&self, project_dir: &Path) -> Result<Leases, Error> {
+  pub async fn lease_owner(&self, project_dir: &Path) -> Result<LeaseOwner, Error> {
     let all = self
       .config
       .get_leases(&self.profiles)
       .map_err(|source| Error::ListLeases { source: Box::new(source) })?;
     let mut declared = Vec::new();
+    let mut backends = BTreeMap::new();
     for (name, config) in all {
       let failed = |source| Error::Lease {
         name: name.clone(),
@@ -105,38 +234,85 @@ impl FnoxSource {
       let Some(url) = issuing else {
         continue;
       };
+      let Some(shape) = LeaseReplyShape::from_backend(&config) else {
+        continue;
+      };
       let issuing = Url::parse(&url).map_err(|source| Error::IssuingUrl {
         name: name.clone(),
-        url,
         source,
       })?;
-      declared.push(Lease { name, config, issuing });
+      backends.insert(name.clone(), config);
+      declared.push(Lease {
+        name,
+        issuing: IssuingEndpoint::from(&issuing),
+        shape,
+      });
     }
-    Ok(Leases {
+    Ok(LeaseOwner {
       config: self.config.clone(),
       profiles: self.profiles.clone(),
       project_dir: project_dir.to_path_buf(),
       declared,
+      backends,
     })
   }
 }
 
 impl Leases {
+  /// Match and render leases locally, delegating all fnox operations to `exchange`.
+  ///
+  /// Bind the exchange to the operator who provided `metadata` for this
+  /// project. It must return [`Error::OperatorDisconnected`] when that
+  /// connection is lost; this handle never falls back to local providers.
+  #[must_use]
+  pub fn delegated<F, Fut>(metadata: Vec<Lease>, exchange: F) -> Self
+  where
+    F: Fn(LeaseRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<LeaseReply, Error>> + Send + 'static,
+  {
+    Self {
+      access: LeaseAccess::Delegated {
+        declared: metadata,
+        exchange: Box::new(move |request| Box::pin(exchange(request))),
+      },
+    }
+  }
+
+  /// Recover the owner from a handle prepared with [`FnoxSource::leases`].
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::NotLeaseOwner`] if this handle delegates to an operator.
+  pub fn into_owner(self) -> Result<LeaseOwner, Error> {
+    match self.access {
+      LeaseAccess::Local(owner) => Ok(*owner),
+      LeaseAccess::Delegated { .. } => Err(Error::NotLeaseOwner),
+    }
+  }
+
+  fn declared(&self) -> &[Lease] {
+    match &self.access {
+      LeaseAccess::Local(owner) => owner.metadata(),
+      LeaseAccess::Delegated { declared, .. } => declared,
+    }
+  }
+
   /// The lease issued at `scheme://host:port` + `path`, when one is.
   #[must_use]
   pub fn issued_at(&self, scheme: &str, host: &str, port: u16, path: &str) -> Option<&Lease> {
-    self.declared.iter().find(|lease| {
-      lease.issuing.scheme().eq_ignore_ascii_case(scheme)
-        && lease.issuing.host_str().is_some_and(|issuer| issuer.eq_ignore_ascii_case(host))
-        && lease.issuing.port_or_known_default() == Some(port)
-        && lease.issuing.path() == path
+    self.declared().iter().find(|lease| {
+      let issuing = &lease.issuing;
+      issuing.scheme.eq_ignore_ascii_case(scheme)
+        && issuing.host.as_deref().is_some_and(|issuer| issuer.eq_ignore_ascii_case(host))
+        && issuing.port == Some(port)
+        && issuing.path == path
     })
   }
 
   /// The declared lease named `name`.
   #[must_use]
   pub fn named(&self, name: &str) -> Option<&Lease> {
-    self.declared.iter().find(|lease| lease.name == name)
+    self.declared().iter().find(|lease| lease.name == name)
   }
 
   /// Obtain `lease` from fnox, reusing a cached one it still holds.
@@ -147,41 +323,20 @@ impl Leases {
   ///
   /// # Errors
   ///
-  /// Returns an error when the lease's parent credentials do not resolve, or
-  /// when fnox cannot issue the lease.
-  pub fn obtain<'a>(&'a self, lease: &'a Lease) -> Pin<Box<dyn Future<Output = Result<Obtained, Error>> + Send + 'a>> {
+  /// Returns an error if the owner disconnects, the lease is not declared,
+  /// its parent credentials do not resolve, or fnox cannot issue it.
+  pub fn obtain<'a>(&'a self, lease: &'a Lease) -> LeaseFuture<'a, Obtained> {
     Box::pin(async move {
-      let failed = |source| Error::Lease {
-        name: lease.name.clone(),
-        source: Box::new(source),
-      };
-      let duration = parse_duration(lease.config.duration().unwrap_or(DEFAULT_LEASE_DURATION)).map_err(failed)?;
-      let credentials = {
-        let _env = BACKEND_ENV.lock().await;
-        let mut guard = TempEnvGuard::default();
-        let _files = load_backend_secrets(&lease.config, &self.config, &self.profiles, &mut guard)
-          .await
-          .map_err(failed)?;
-        resolve_lease(
-          &lease.name,
-          &lease.config,
-          &self.config,
-          &self.profiles,
-          &self.project_dir,
-          None,
-          "arkham",
-          false,
-        )
-        .await
-        .map_err(failed)?
-      };
-      Ok(Obtained {
-        credentials: credentials
-          .into_iter()
-          .map(|(key, value)| (key, SecretString::from(value)))
-          .collect(),
-        expires_in: duration.as_secs(),
-      })
+      match &self.access {
+        LeaseAccess::Local(owner) => owner.obtain(lease.name()).await,
+        LeaseAccess::Delegated { exchange, .. } => {
+          let reply = exchange(LeaseRequest::Obtain { name: lease.name.clone() }).await?;
+          match reply {
+            LeaseReply::Obtained(obtained) => Ok(obtained),
+            _ => Err(Error::OperatorLeaseUnexpectedReply),
+          }
+        }
+      }
     })
   }
 
@@ -189,12 +344,16 @@ impl Leases {
   ///
   /// # Errors
   ///
-  /// Returns an error when the declared secret cannot be resolved.
-  pub fn stored_secret<'a>(&'a self, key: &'a str) -> Pin<Box<dyn Future<Output = Result<Option<SecretString>, Error>> + Send + 'a>> {
+  /// Returns an error if the owner disconnects or the secret cannot be resolved.
+  pub fn stored_secret<'a>(&'a self, key: &'a str) -> LeaseFuture<'a, Option<SecretString>> {
     Box::pin(async move {
-      resolve_value(&self.config, &self.profiles, key)
-        .await
-        .map(|value| value.map(SecretString::from))
+      match &self.access {
+        LeaseAccess::Local(owner) => owner.stored_secret(key).await,
+        LeaseAccess::Delegated { exchange, .. } => match exchange(LeaseRequest::Read { key: key.to_string() }).await? {
+          LeaseReply::Read(value) => Ok(value),
+          _ => Err(Error::OperatorLeaseUnexpectedReply),
+        },
+      }
     })
   }
 
@@ -205,8 +364,16 @@ impl Leases {
   /// # Errors
   ///
   /// Returns the error [`Leases::store_secret`] would return before writing.
-  pub fn can_store<'a>(&'a self, key: &'a str) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
-    Box::pin(async move { self.writable(key).await.map(drop) })
+  pub fn can_store<'a>(&'a self, key: &'a str) -> LeaseFuture<'a, ()> {
+    Box::pin(async move {
+      match &self.access {
+        LeaseAccess::Local(owner) => owner.can_store(key).await,
+        LeaseAccess::Delegated { exchange, .. } => match exchange(LeaseRequest::CheckStore { key: key.to_string() }).await? {
+          LeaseReply::CanStore => Ok(()),
+          _ => Err(Error::OperatorLeaseUnexpectedReply),
+        },
+      }
+    })
   }
 
   /// Write `value` as the new value of the fnox secret `key` the way `fnox
@@ -216,31 +383,111 @@ impl Leases {
   ///
   /// # Errors
   ///
-  /// Returns an error when no config file declares the secret, when it has no
-  /// provider that stores values, when its provider cannot store the value,
-  /// or when the file cannot be written.
-  pub fn store_secret<'a>(&'a self, key: &'a str, value: &'a SecretString) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+  /// Returns an error if the owner disconnects, no config file declares the
+  /// secret, its provider cannot store the value, or the file cannot be written.
+  pub fn store_secret<'a>(&'a self, key: &'a str, value: &'a SecretString) -> LeaseFuture<'a, ()> {
     Box::pin(async move {
-      let Writable {
-        mut secret,
-        file,
-        provider,
-      } = self.writable(key).await?;
-      let failed = |source| Error::StoreSecret {
-        key: key.to_string(),
-        source: Box::new(source),
-      };
-      // A remote store keeps the value under the name the secret already
-      // holds; an encrypting provider ignores the name.
-      let remote_name = secret.value().unwrap_or(key).to_string();
-      let stored = provider.put_secret(&remote_name, value.expose_secret()).await.map_err(failed)?;
-      secret.set_value(Some(stored));
-      let profile = match (secret.source_is_profile, secret.source_profile.clone()) {
-        (true, Some(profile)) => profile,
-        _ => DEFAULT_PROFILE.to_string(),
-      };
-      self.config.save_secret_to_source(key, &secret, &profile, &file).map_err(failed)
+      match &self.access {
+        LeaseAccess::Local(owner) => owner.store_secret(key, value).await,
+        LeaseAccess::Delegated { exchange, .. } => {
+          let request = LeaseRequest::Store {
+            key: key.to_string(),
+            value: value.clone(),
+          };
+          match exchange(request).await? {
+            LeaseReply::Stored => Ok(()),
+            _ => Err(Error::OperatorLeaseUnexpectedReply),
+          }
+        }
+      }
     })
+  }
+}
+
+impl LeaseOwner {
+  /// The endpoint and reply metadata this operator can hand to a lease consumer.
+  #[must_use]
+  pub fn metadata(&self) -> &[Lease] {
+    &self.declared
+  }
+
+  /// Execute an operation using only this project's operator-owned fnox.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error for an unknown lease, a provider or resolution failure,
+  /// or an unwritable secret. The caller should keep these diagnostics in the
+  /// operator process, not serialize the underlying provider error.
+  pub fn execute(&self, request: LeaseRequest) -> LeaseFuture<'_, LeaseReply> {
+    Box::pin(async move {
+      match request {
+        LeaseRequest::Obtain { name } => self.obtain(&name).await.map(LeaseReply::Obtained),
+        LeaseRequest::Read { key } => self.stored_secret(&key).await.map(LeaseReply::Read),
+        LeaseRequest::CheckStore { key } => self.can_store(&key).await.map(|()| LeaseReply::CanStore),
+        LeaseRequest::Store { key, value } => self.store_secret(&key, &value).await.map(|()| LeaseReply::Stored),
+      }
+    })
+  }
+
+  async fn obtain(&self, name: &str) -> Result<Obtained, Error> {
+    let config = self
+      .backends
+      .get(name)
+      .ok_or_else(|| Error::LeaseNotDeclared { name: name.to_string() })?;
+    let failed = |source| Error::Lease {
+      name: name.to_string(),
+      source: Box::new(source),
+    };
+    let duration = parse_duration(config.duration().unwrap_or(DEFAULT_LEASE_DURATION)).map_err(failed)?;
+    let credentials = {
+      let _env = BACKEND_ENV.lock().await;
+      let mut guard = TempEnvGuard::default();
+      let _files = load_backend_secrets(config, &self.config, &self.profiles, &mut guard)
+        .await
+        .map_err(failed)?;
+      resolve_lease(name, config, &self.config, &self.profiles, &self.project_dir, None, "arkham", false)
+        .await
+        .map_err(failed)?
+    };
+    Ok(Obtained {
+      credentials: credentials
+        .into_iter()
+        .map(|(key, value)| (key, SecretString::from(value)))
+        .collect(),
+      expires_in: duration.as_secs(),
+    })
+  }
+
+  async fn stored_secret(&self, key: &str) -> Result<Option<SecretString>, Error> {
+    resolve_value(&self.config, &self.profiles, key)
+      .await
+      .map(|value| value.map(SecretString::from))
+  }
+
+  async fn can_store(&self, key: &str) -> Result<(), Error> {
+    self.writable(key).await.map(drop)
+  }
+
+  async fn store_secret(&self, key: &str, value: &SecretString) -> Result<(), Error> {
+    let Writable {
+      mut secret,
+      file,
+      provider,
+    } = self.writable(key).await?;
+    let failed = |source| Error::StoreSecret {
+      key: key.to_string(),
+      source: Box::new(source),
+    };
+    // A remote store keeps the value under the name the secret already
+    // holds; an encrypting provider ignores the name.
+    let remote_name = secret.value().unwrap_or(key).to_string();
+    let stored = provider.put_secret(&remote_name, value.expose_secret()).await.map_err(failed)?;
+    secret.set_value(Some(stored));
+    let profile = match (secret.source_is_profile, secret.source_profile.clone()) {
+      (true, Some(profile)) => profile,
+      _ => DEFAULT_PROFILE.to_string(),
+    };
+    self.config.save_secret_to_source(key, &secret, &profile, &file).map_err(failed)
   }
 
   /// The fnox secret `key` as declared, the file declaring it, and the
@@ -292,6 +539,37 @@ struct Writable {
   provider: Box<dyn Provider>,
 }
 
+impl LeaseReplyShape {
+  fn from_backend(config: &LeaseBackendConfig) -> Option<Self> {
+    Some(match config {
+      LeaseBackendConfig::Oauth2ClientCredentials { env_var, scope, .. } => Self::Oauth2ClientCredentials {
+        env_var: env_var.clone(),
+        scope: scope.clone(),
+      },
+      LeaseBackendConfig::GithubApp { env_var, .. } => Self::GithubApp { env_var: env_var.clone() },
+      LeaseBackendConfig::GithubOauth { env_var, scope, .. } => Self::GithubOauth {
+        env_var: env_var.clone(),
+        scope: scope.clone(),
+      },
+      LeaseBackendConfig::Gitlab { env_var, scopes, .. } => Self::Gitlab {
+        env_var: env_var.clone(),
+        scopes: scopes.clone(),
+      },
+      LeaseBackendConfig::Tailscale { env_var, .. } => Self::Tailscale { env_var: env_var.clone() },
+      LeaseBackendConfig::Cloudflare { env_var, .. } => Self::Cloudflare { env_var: env_var.clone() },
+      LeaseBackendConfig::GcpIam { env_var, .. } => Self::GcpIam { env_var: env_var.clone() },
+      LeaseBackendConfig::Vault { env_map, .. } => Self::Vault {
+        env_map: env_map.iter().map(|(field, var)| (field.clone(), var.clone())).collect(),
+      },
+      // These backends have no issuing endpoint.
+      LeaseBackendConfig::AwsSts { .. }
+      | LeaseBackendConfig::AzureToken { .. }
+      | LeaseBackendConfig::Kubernetes { .. }
+      | LeaseBackendConfig::Command { .. } => return None,
+    })
+  }
+}
+
 impl Lease {
   /// The lease's name in fnox.
   #[must_use]
@@ -307,14 +585,22 @@ impl Lease {
   // backends' request bodies once a client asks for less than a lease gives.
   #[must_use]
   pub fn answers(&self, body: &[u8]) -> bool {
-    let LeaseBackendConfig::Oauth2ClientCredentials { scope, .. } = &self.config else {
+    let LeaseReplyShape::Oauth2ClientCredentials { scope, .. } = &self.shape else {
       return true;
     };
-    let fields: BTreeMap<String, String> = form_urlencoded::parse(body).into_owned().collect();
-    if fields.get("grant_type").is_some_and(|grant| grant != "client_credentials") {
+    let mut grant = None;
+    let mut requested = None;
+    for (key, value) in form_urlencoded::parse(body) {
+      match key.as_ref() {
+        "grant_type" => grant = Some(value),
+        "scope" => requested = Some(value),
+        _ => {}
+      }
+    }
+    if grant.is_some_and(|grant| grant != "client_credentials") {
       return false;
     }
-    let Some(requested) = fields.get("scope") else {
+    let Some(requested) = requested else {
       return true;
     };
     let given = scope.as_deref().unwrap_or_default();
@@ -328,43 +614,38 @@ impl Lease {
   /// the reply carries has no decoy.
   #[must_use]
   pub fn reply(&self, decoys: &BTreeMap<String, String>, expires_in: u64) -> Option<Vec<u8>> {
-    let decoy = |var: &str| decoys.get(var).cloned();
-    let expires_at = rfc3339_in(expires_in);
-    let body = match &self.config {
-      LeaseBackendConfig::Oauth2ClientCredentials { env_var, scope, .. } => {
+    let decoy = |var: &str| decoys.get(var).map(String::as_str);
+    let expires_at = || rfc3339_in(expires_in);
+    let body = match &self.shape {
+      LeaseReplyShape::Oauth2ClientCredentials { env_var, scope } => {
         let mut body = json!({"access_token": decoy(env_var)?, "token_type": "Bearer", "expires_in": expires_in});
         if let (Some(scope), Some(object)) = (scope, body.as_object_mut()) {
           object.insert("scope".to_string(), Value::from(scope.as_str()));
         }
         body
       }
-      LeaseBackendConfig::GithubApp { env_var, .. } => json!({"token": decoy(env_var)?, "expires_at": expires_at}),
-      LeaseBackendConfig::GithubOauth { env_var, scope, .. } => {
+      LeaseReplyShape::GithubApp { env_var } => json!({"token": decoy(env_var)?, "expires_at": expires_at()}),
+      LeaseReplyShape::GithubOauth { env_var, scope } => {
         json!({"access_token": decoy(env_var)?, "token_type": "bearer", "scope": scope, "expires_in": expires_in})
       }
-      LeaseBackendConfig::Gitlab { env_var, scopes, .. } => {
-        json!({"token": decoy(env_var)?, "scopes": scopes, "expires_at": expires_at.get(..10).unwrap_or_default()})
+      LeaseReplyShape::Gitlab { env_var, scopes } => {
+        json!({"token": decoy(env_var)?, "scopes": scopes, "expires_at": expires_at().get(..10).unwrap_or_default()})
       }
-      LeaseBackendConfig::Tailscale { env_var, .. } => json!({"key": decoy(env_var)?, "expires": expires_at}),
-      LeaseBackendConfig::Cloudflare { env_var, .. } => json!({
+      LeaseReplyShape::Tailscale { env_var } => json!({"key": decoy(env_var)?, "expires": expires_at()}),
+      LeaseReplyShape::Cloudflare { env_var } => json!({
         "success": true,
         "errors": [],
         "messages": [],
-        "result": {"value": decoy(env_var)?, "expires_on": expires_at},
+        "result": {"value": decoy(env_var)?, "expires_on": expires_at()},
       }),
-      LeaseBackendConfig::GcpIam { env_var, .. } => json!({"accessToken": decoy(env_var)?, "expireTime": expires_at}),
-      LeaseBackendConfig::Vault { env_map, .. } => {
+      LeaseReplyShape::GcpIam { env_var } => json!({"accessToken": decoy(env_var)?, "expireTime": expires_at()}),
+      LeaseReplyShape::Vault { env_map } => {
         let mut data = Map::new();
         for (field, var) in env_map {
           data.insert(field.clone(), Value::from(decoy(var)?));
         }
         json!({"lease_duration": expires_in, "renewable": false, "data": data})
       }
-      // Backends without an issuing endpoint never become a `Lease`.
-      LeaseBackendConfig::AwsSts { .. }
-      | LeaseBackendConfig::AzureToken { .. }
-      | LeaseBackendConfig::Kubernetes { .. }
-      | LeaseBackendConfig::Command { .. } => return None,
     };
     Some(body.to_string().into_bytes())
   }
@@ -430,6 +711,8 @@ pub fn declare_client_credentials(dir: &Path, name: &str, token_url: &str, clien
 
 #[cfg(test)]
 mod tests {
+  use std::sync::Arc;
+
   use arkham_test_support::IsolatedHome;
   use test_context::test_context;
 
@@ -447,7 +730,7 @@ mod tests {
     let path = declare_client_credentials(
       dir.path(),
       "issuer",
-      "https://auth.example.com/oauth/token",
+      "https://auth.example.com/oauth/token?private=issuer-query",
       "agent",
       "ISSUER_TOKEN",
     )
@@ -460,6 +743,43 @@ mod tests {
       .issued_at("https", "auth.example.com", 443, "/oauth/token")
       .expect("fnox lists the declared lease at its token endpoint");
     assert_eq!(lease.name(), "issuer");
+
+    let owner = leases.into_owner().unwrap();
+    let metadata = serde_json::to_string(owner.metadata()).unwrap();
+    assert!(!metadata.contains("issuer-query"));
+    assert!(!metadata.contains("client-secret"));
+    assert!(!metadata.contains("client_id"));
+    let delegated = Leases::delegated(serde_json::from_str(&metadata).unwrap(), |_| async {
+      Err(Error::OperatorDisconnected)
+    });
+    assert!(delegated.issued_at("https", "auth.example.com", 80, "/oauth/token").is_none());
+    let lease = delegated
+      .issued_at("HTTPS", "AUTH.EXAMPLE.COM", 443, "/oauth/token")
+      .expect("metadata retains the issuer path and effective port");
+    assert!(lease.answers(b"grant_type=client_credentials"));
+    assert!(!lease.answers(b"grant_type=refresh_token"));
+    assert!(!lease.answers(b"scope=write"));
+    let decoys = BTreeMap::from([("ISSUER_TOKEN".to_string(), "guest-decoy".to_string())]);
+    let body = lease.reply(&decoys, 60).expect("metadata retains the reply shape");
+    assert_eq!(
+      serde_json::from_slice::<Value>(&body).unwrap(),
+      json!({"access_token": "guest-decoy", "token_type": "Bearer", "expires_in": 60}),
+    );
+    assert!(matches!(delegated.obtain(lease).await, Err(Error::OperatorDisconnected)));
+    assert!(matches!(
+      delegated.stored_secret("ISSUER_TOKEN").await,
+      Err(Error::OperatorDisconnected)
+    ));
+    assert!(matches!(
+      delegated.can_store("ISSUER_TOKEN").await,
+      Err(Error::OperatorDisconnected)
+    ));
+    assert!(matches!(
+      delegated.store_secret("ISSUER_TOKEN", &SecretString::from("new-value")).await,
+      Err(Error::OperatorDisconnected)
+    ));
+    assert!(matches!(delegated.into_owner(), Err(Error::NotLeaseOwner)));
+
     let again = declare_client_credentials(
       dir.path(),
       "issuer",
@@ -490,5 +810,27 @@ mod tests {
     assert_eq!(value.as_deref(), Some("refresh-two"));
     let undeclared = handle.store_secret("NOT_DECLARED", &SecretString::from("x")).await;
     assert!(matches!(undeclared, Err(Error::StoreUndeclared { .. })), "{undeclared:?}");
+
+    let owner = Arc::new(again.lease_owner(dir.path()).await.unwrap());
+    let delegated = Leases::delegated(owner.metadata().to_vec(), move |request| {
+      let owner = Arc::clone(&owner);
+      async move {
+        let request = serde_json::to_vec(&request).unwrap();
+        let reply = owner.execute(serde_json::from_slice(&request).unwrap()).await?;
+        let reply = serde_json::to_vec(&reply).unwrap();
+        Ok(serde_json::from_slice(&reply).unwrap())
+      }
+    });
+    let read = delegated.stored_secret("ISSUER_REFRESH").await.unwrap();
+    assert_eq!(read.as_ref().map(ExposeSecret::expose_secret), Some("refresh-two"));
+    let undeclared = delegated.can_store("NOT_DECLARED").await;
+    assert!(matches!(undeclared, Err(Error::StoreUndeclared { .. })), "{undeclared:?}");
+    delegated.can_store("ISSUER_REFRESH").await.unwrap();
+    delegated
+      .store_secret("ISSUER_REFRESH", &SecretString::from("refresh-three"))
+      .await
+      .unwrap();
+    let reopened = FnoxSource::open_from(dir.path()).unwrap().unwrap();
+    assert_eq!(reopened.value("ISSUER_REFRESH").await.unwrap().as_deref(), Some("refresh-three"));
   }
 }
