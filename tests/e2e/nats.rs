@@ -117,6 +117,14 @@ async fn expect_connect<S: AsyncRead + Unpin>(conn: &mut S, pass: &str, absent: 
   assert!(!contains(&connect, absent.as_bytes()), "CONNECT still carries {absent}");
 }
 
+/// The stub answers the guest's handshake PING; async-nats finishes connecting
+/// only on that PONG.
+async fn answer_ping<S: AsyncRead + AsyncWrite + Unpin>(conn: &mut S) {
+  while read_line(conn).await != b"PING\r\n" {}
+  conn.write_all(b"PONG\r\n").await.unwrap();
+  conn.flush().await.unwrap();
+}
+
 async fn splice_guest<S>(upstream: S) -> SocketAddr
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -160,6 +168,7 @@ async fn nats_cleartext_server_leg_receives_the_real_password() {
     conn.write_all(&opening).await.unwrap();
     conn.flush().await.unwrap();
     expect_connect(&mut conn, VALUE, FAKE).await;
+    answer_ping(&mut conn).await;
   });
   let upstream = connect_through_proxy(proxy_addr, port).await;
   let splice = splice_guest(upstream).await;
@@ -309,6 +318,7 @@ async fn nats_handshake_first_settles_both_legs_before_info() {
     expect_connect(&mut tls, VALUE, FAKE).await;
     tls.write_all(b"+OK\r\n").await.unwrap();
     tls.flush().await.unwrap();
+    answer_ping(&mut tls).await;
   });
   let upstream = connect_through_proxy(proxy_addr, port).await;
   let splice = splice_guest(upstream).await;
@@ -430,6 +440,7 @@ async fn signed_round_trip(handshake_first: bool, user_jwt: bool) {
       expect_signed(&mut tls, field, &expect, &public, &absent).await;
       tls.write_all(b"+OK\r\n").await.unwrap();
       tls.flush().await.unwrap();
+      answer_ping(&mut tls).await;
     } else {
       let mut plain = conn;
       plain.write_all(NONCE_INFO).await.unwrap();
@@ -438,6 +449,7 @@ async fn signed_round_trip(handshake_first: bool, user_jwt: bool) {
       expect_signed(&mut tls, field, &expect, &public, &absent).await;
       tls.write_all(b"+OK\r\n").await.unwrap();
       tls.flush().await.unwrap();
+      answer_ping(&mut tls).await;
     }
   });
   let upstream = connect_through_proxy(proxy_addr, port).await;

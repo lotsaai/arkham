@@ -212,7 +212,7 @@ async fn resolve_value(config: &Config, profiles: &[String], key: &str) -> Resul
   let Some(secret) = config.get_secret(profiles, key).map_err(failed)? else {
     return Ok(None);
   };
-  let resolved = fnox_core::secret_resolver::resolve_secret(config, profiles, key, secret)
+  let resolved = Box::pin(fnox_core::secret_resolver::resolve_secret(config, profiles, key, secret))
     .await
     .map_err(failed)?;
   let Some(value) = resolved else {

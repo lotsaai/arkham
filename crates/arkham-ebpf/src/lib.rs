@@ -631,7 +631,7 @@ fn write_config_map(bpf: &mut Ebpf, config: &Config) -> Result<(), Error> {
     name: "CONFIG",
     origin: err,
   })?;
-  map.set(0, *config, 0).map_err(|err| Error::SetConfig { origin: err })
+  map.set(0, config, 0).map_err(|err| Error::SetConfig { origin: err })
 }
 
 /// Live bypass-file tracking: re-reads the file, rebuilds the merged list,

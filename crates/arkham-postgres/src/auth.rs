@@ -178,7 +178,7 @@ where
   let salt = base64::engine::general_purpose::STANDARD
     .decode(random_nonce())
     .map_err(scram_err)?;
-  let salted = gen_salted_password(fake, &salt, SCRAM_ITERATIONS);
+  let salted = gen_salted_password(fake, &salt, SCRAM_ITERATIONS).map_err(scram_err)?;
   let (server_first, waiting) = ScramServerAuth::new()
     .on_client_first_message(&client_first, Password::new(Some(salt), salted))
     .map_err(scram_err)?;
@@ -734,7 +734,7 @@ mod tests {
       };
       let initial = family.into_sasl_initial_response().expect("sasl initial");
       let salt = base64::engine::general_purpose::STANDARD.decode(random_nonce()).expect("salt");
-      let salted = gen_salted_password(REAL, &salt, SCRAM_ITERATIONS);
+      let salted = gen_salted_password(REAL, &salt, SCRAM_ITERATIONS).expect("salted");
       let (server_first, _) = ScramServerAuth::new()
         .on_client_first_message(initial.data.as_deref().expect("client first"), Password::new(Some(salt), salted))
         .expect("server first");
@@ -843,7 +843,7 @@ mod tests {
     };
     let initial = family.into_sasl_initial_response().expect("sasl initial");
     let salt = base64::engine::general_purpose::STANDARD.decode(random_nonce()).expect("salt");
-    let salted = gen_salted_password(REAL, &salt, SCRAM_ITERATIONS);
+    let salted = gen_salted_password(REAL, &salt, SCRAM_ITERATIONS).expect("salted");
     let (server_first, waiting) = ScramServerAuth::new()
       .on_client_first_message(initial.data.as_deref().expect("client first"), Password::new(Some(salt), salted))
       .expect("server first");

@@ -442,7 +442,7 @@ pub fn load(cli: &Cli, proxy: Option<&<ProxyCfg as Config>::Layer>) -> Result<(A
     cli_layer.proxy = proxy.clone();
   }
 
-  let mut builder = AppConfig::builder().preloaded(cli_layer).env();
+  let mut builder = AppConfig::builder().layer(cli_layer).env();
   let project = match &cli.config {
     Some(path) => Some(path.clone()),
     None => discover_project_config(&cwd),

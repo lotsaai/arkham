@@ -15,7 +15,7 @@ base64 = { workspace = true }
 pem = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
-serde_yaml = { workspace = true }
+serde_norway = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

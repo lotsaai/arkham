@@ -16,7 +16,7 @@ publish = false
 dist = false
 
 [dependencies]
-aya-ebpf = "0.2"
+aya-ebpf = "0.3"
 
 [[bin]]
 name = "arkham-ebpf-programs"

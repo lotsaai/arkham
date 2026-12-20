@@ -47,7 +47,7 @@ Grant-scoped MITM proxy. Terminates client TLS with per-domain leaf certificates
 | `arkham-smtp` | SMTP protocol: connection-string config, AUTH credential swap, STARTTLS opening, transport | `arkham-config`, `arkham-transport`; external `base64`, `percent-encoding`, `secrecy`, `smtp-proto`, `strum`, `thiserror`, `tokio`, `tokio-rustls`, `url`; dev `arkham-test-support` |
 | `arkham-ssh` | SSH protocol: decoy-key guest leg, real-identity upstream leg with `accept-new` host keys, ssh config adapter | `arkham-config`, `arkham-paths`, `arkham-pki`, `arkham-tool-config`, `arkham-transport`; external `dashmap`, `russh`, `thiserror`, `tokio`, `tracing` |
 | `arkham-test-support` | Test-only harnesses: environment isolation and the wire-machine split drivers (dev-dependency only) | `arkham-transport`; external `tempfile`, `test-context`, `tokio` |
-| `arkham-tool-config` | Shared tool adaptation types, serialization, and per-context identity | `arkham-config`, `arkham-paths`; external `base64`, `hex`, `secrecy`, `serde`, `serde_yaml`, `sha2`, `thiserror` |
+| `arkham-tool-config` | Shared tool adaptation types, serialization, and per-context identity | `arkham-config`, `arkham-paths`; external `base64`, `hex`, `secrecy`, `serde`, `serde_norway`, `sha2`, `thiserror` |
 | `arkham-tool-git` | Git configuration adaptation | `arkham-config`, `arkham-pki`, `arkham-paths`, `arkham-tool-config`, `arkham-git-config` |
 | `arkham-tool-jj` | jj configuration adaptation | `arkham-config`, `arkham-tool-config`, `arkham-git-config` |
 | `arkham-tool-kube` | Kubernetes configuration adaptation | `arkham-config`, `arkham-pki`, `arkham-tool-config` |

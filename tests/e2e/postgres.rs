@@ -103,7 +103,7 @@ struct RealPassword;
 impl AuthSource for RealPassword {
   async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
     let salt = STANDARD.decode(random_nonce()).expect("nonce is standard base64");
-    let password = gen_salted_password(VALUE, &salt, SCRAM_ITERATIONS);
+    let password = gen_salted_password(VALUE, &salt, SCRAM_ITERATIONS)?;
     Ok(Password::new(Some(salt), password))
   }
 }

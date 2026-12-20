@@ -19,7 +19,7 @@ use arkham_config::{Origin, RewriteFormat, SandboxDecoys};
 use arkham_pki::{CertAuthority, client_pair_pem};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
-use serde_yaml::{Mapping, Value, from_str};
+use serde_norway::{Mapping, Value, from_str};
 
 use arkham_tool_config::context_label;
 use arkham_tool_config::{DerivedRule, Error as ToolError, RewriteAdapted, decode, held_client_tls, origin, render_decoy};
@@ -44,7 +44,7 @@ pub enum Error {
     file: PathBuf,
     /// Underlying parse failure.
     #[source]
-    source: serde_yaml::Error,
+    source: serde_norway::Error,
   },
 }
 
@@ -660,13 +660,13 @@ mod tests {
   }
 
   fn crt_values(decoy: &str) -> Vec<String> {
-    let value: serde_yaml::Value = serde_yaml::from_str(decoy).unwrap();
-    let Some(contexts) = value.get("contexts").and_then(serde_yaml::Value::as_mapping) else {
+    let value: serde_norway::Value = serde_norway::from_str(decoy).unwrap();
+    let Some(contexts) = value.get("contexts").and_then(serde_norway::Value::as_mapping) else {
       return Vec::new();
     };
     contexts
       .values()
-      .filter_map(|context| context.get("crt").and_then(serde_yaml::Value::as_str).map(str::to_string))
+      .filter_map(|context| context.get("crt").and_then(serde_norway::Value::as_str).map(str::to_string))
       .collect()
   }
 }

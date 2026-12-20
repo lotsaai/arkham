@@ -24,6 +24,7 @@
 
 use aya_ebpf::{
   EbpfContext as _,
+  bindings::__sk_buff,
   helpers::{bpf_get_current_cgroup_id, bpf_get_current_pid_tgid, bpf_get_netns_cookie, bpf_get_socket_cookie},
   macros::{cgroup_skb, cgroup_sock, cgroup_sock_addr, map},
   maps::{Array, LruHashMap, RingBuf},
@@ -226,7 +227,7 @@ fn emit_udp(ctx: &SkBuffContext, cookie: u64, orig: OrigDst, key: FlowKey) -> bo
     return false;
   }
   // SAFETY: the kernel supplies a live skb context.
-  let gso_size = unsafe { (*ctx.skb.skb).gso_size };
+  let gso_size = unsafe { (*ctx.as_ptr().cast::<__sk_buff>()).gso_size };
   let header = UdpPacketHeader {
     cookie,
     orig,
@@ -400,7 +401,7 @@ fn redirect<const FAMILY: u32>(ctx: &SockAddrContext, listener_port: u32) -> i32
     _pad: [0; 10],
     cgroup_id,
   };
-  if ORIG_DST.insert(cookie, orig, 0).is_err() {
+  if ORIG_DST.insert(&cookie, &orig, 0).is_err() {
     return 1;
   }
   // SAFETY: as above; only the destination being rewritten.
@@ -503,7 +504,7 @@ fn recvmsg<const FAMILY: u32>(ctx: SockAddrContext) -> i32 {
   }
   // SAFETY: the map is not shared mutably with userspace while a datagram is
   // being received, and the value is copied out before use.
-  let Some(orig) = (unsafe { ORIG_DST.get(cookie) }) else {
+  let Some(orig) = (unsafe { ORIG_DST.get(&cookie) }) else {
     return 1;
   };
   // SAFETY: as above; only the reported source is being restored.
@@ -547,19 +548,20 @@ pub fn capture_egress(ctx: SkBuffContext) -> i32 {
   }
   // SAFETY: the entry is copied out before use. The cgroup id inside it was
   // stored by `connect4`, so this insert does not sample `current`.
-  let Some(orig) = (unsafe { ORIG_DST.get(cookie) }) else {
+  let Some(orig) = (unsafe { ORIG_DST.get(&cookie) }) else {
     return 1;
   };
+  let skb = ctx.as_ptr().cast::<__sk_buff>();
   let key = FlowKey {
     ip: if family == AF_INET {
-      [unsafe { core::ptr::read_volatile(&raw const (*ctx.skb.skb).local_ip4) }, 0, 0, 0]
+      [unsafe { core::ptr::read_volatile(&raw const (*skb).local_ip4) }, 0, 0, 0]
     } else {
       unsafe {
         [
-          core::ptr::read_volatile(&raw const (*ctx.skb.skb).local_ip6[0]),
-          core::ptr::read_volatile(&raw const (*ctx.skb.skb).local_ip6[1]),
-          core::ptr::read_volatile(&raw const (*ctx.skb.skb).local_ip6[2]),
-          core::ptr::read_volatile(&raw const (*ctx.skb.skb).local_ip6[3]),
+          core::ptr::read_volatile(&raw const (*skb).local_ip6[0]),
+          core::ptr::read_volatile(&raw const (*skb).local_ip6[1]),
+          core::ptr::read_volatile(&raw const (*skb).local_ip6[2]),
+          core::ptr::read_volatile(&raw const (*skb).local_ip6[3]),
         ]
       }
     },
@@ -569,10 +571,10 @@ pub fn capture_egress(ctx: SkBuffContext) -> i32 {
   if orig.proto == IPPROTO_UDP as u8 {
     return i32::from(emit_udp(&ctx, cookie, *orig, key));
   }
-  let _ = COOKIE_FLOW.insert(cookie, key, 0);
+  let _ = COOKIE_FLOW.insert(&cookie, &key, 0);
   let _ = FLOW.insert(
-    key,
-    FlowRecord {
+    &key,
+    &FlowRecord {
       cookie,
       cgroup_id: orig.cgroup_id,
     },
@@ -598,7 +600,7 @@ pub fn release_flow(ctx: SockContext) -> i32 {
     return 1;
   }
   // SAFETY: the value is copied out before either map is updated.
-  if let Some(key) = unsafe { COOKIE_FLOW.get(cookie) }.copied() {
+  if let Some(key) = unsafe { COOKIE_FLOW.get(&cookie) }.copied() {
     // SAFETY: the record is read before the map is modified.
     if unsafe { FLOW.get(&key) }.is_some_and(|record| record.cookie == cookie) {
       let _ = FLOW.remove(&key);

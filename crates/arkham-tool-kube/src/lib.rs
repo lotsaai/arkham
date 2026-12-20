@@ -24,7 +24,7 @@ use http::{Request, Uri};
 use kube_client::client::{AuthError, ConfigExt};
 use kube_client::config::{AuthInfo, Kubeconfig};
 use secrecy::{ExposeSecret, SecretString};
-use serde_yaml::{Mapping, Value, from_str};
+use serde_norway::{Mapping, Value, from_str};
 use tower::{ServiceBuilder, ServiceExt};
 
 use arkham_tool_config::{Decoy, DerivedRule, Error as ToolError, RewriteAdapted, decode, held_client_tls, origin, render_decoy};
@@ -48,7 +48,7 @@ pub enum Error {
     file: std::path::PathBuf,
     /// Underlying parse failure.
     #[source]
-    source: serde_yaml::Error,
+    source: serde_norway::Error,
   },
 }
 
