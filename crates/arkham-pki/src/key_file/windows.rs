@@ -13,9 +13,9 @@ use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJEC
 use windows_sys::Win32::Security::{
   ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation, AddAccessAllowedAce,
   DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSidLengthRequired, GetTokenInformation,
-  InitializeAcl, InitializeSecurityDescriptor, IsValidSid, OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
-  SECURITY_DESCRIPTOR, SID, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER,
-  TokenUser,
+  InitializeAcl, InitializeSecurityDescriptor, IsValidAcl, IsValidSid, OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
+  SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SID, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+  TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
   CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -226,6 +226,10 @@ impl LocalDescriptor {
     if !dacl.addr().get().is_multiple_of(align_of::<u32>()) {
       return Err(invalid("file DACL is misaligned"));
     }
+    // SAFETY: The descriptor owns this live, DWORD-aligned DACL.
+    if unsafe { IsValidAcl(dacl.as_ptr()) } == 0 {
+      return Err(invalid("invalid file DACL"));
+    }
     let mut info = ACL_SIZE_INFORMATION::default();
     let info_size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
     // SAFETY: dacl is a live, DWORD-aligned ACL and info is writable for info_size bytes.
@@ -245,43 +249,48 @@ impl LocalDescriptor {
       return Err(invalid("file DACL returned a missing or misaligned ACE"));
     }
     let acl_size = usize::try_from(info.AclBytesInUse).map_err(io::Error::other)?;
-    let available = ace
+    // SAFETY: self owns the validated DACL, whose initialized extent is AclBytesInUse.
+    let acl = unsafe { std::slice::from_raw_parts(dacl.as_ptr().cast::<u8>(), acl_size) };
+    let ace = ace
       .addr()
-      .checked_sub(dacl.as_ptr().addr())
+      .checked_sub(acl.as_ptr().addr())
       .filter(|&offset| offset >= size_of::<ACL>())
-      .and_then(|offset| acl_size.checked_sub(offset))
-      .filter(|&bytes| bytes >= size_of::<ACE_HEADER>())
+      .and_then(|offset| acl.get(offset..))
       .ok_or_else(|| invalid("file ACE header lies outside the DACL"))?;
-    // SAFETY: GetAce returned an aligned header within the DACL owned by self.
-    let header = unsafe { ace.cast::<ACE_HEADER>().read() };
-    let size = usize::from(header.AceSize);
-    if size < size_of::<ACE_HEADER>() || size > available || !size.is_multiple_of(size_of::<u32>()) {
-      return Err(invalid("file ACE has an invalid size"));
-    }
-    if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags != 0 {
+    let &[kind, flags, size_lo, size_hi] = ace
+      .first_chunk::<{ size_of::<ACE_HEADER>() }>()
+      .ok_or_else(|| invalid("file ACE header lies outside the DACL"))?;
+    let size = usize::from(u16::from_le_bytes([size_lo, size_hi]));
+    let ace = ace
+      .get(..size)
+      .filter(|_| size >= size_of::<ACE_HEADER>() && size.is_multiple_of(size_of::<u32>()))
+      .ok_or_else(|| invalid("file ACE has an invalid size"))?;
+    if u32::from(kind) != ACCESS_ALLOWED_ACE_TYPE || flags != 0 {
       return Ok(false);
     }
-    if size < SID_OFFSET + SID_HEADER {
-      return Err(invalid("file ACE does not contain a SID header"));
-    }
-
-    let ace = ace.cast::<u8>();
-    let ace_sid: PSID = ace.wrapping_add(SID_OFFSET).cast();
-    // SAFETY: the fixed part of the SID is within the validated ACE.
-    let count = unsafe { ace_sid.cast::<u8>().add(offset_of!(SID, SubAuthorityCount)).read() };
+    let sid_bytes = ace
+      .get(SID_OFFSET..)
+      .filter(|bytes| bytes.len() >= SID_HEADER)
+      .ok_or_else(|| invalid("file ACE does not contain a SID header"))?;
+    let &count = sid_bytes
+      .get(offset_of!(SID, SubAuthorityCount))
+      .ok_or_else(|| invalid("file ACE does not contain a SID header"))?;
     // SAFETY: GetSidLengthRequired takes a count by value and reads no SID memory.
     let sid_size = unsafe { GetSidLengthRequired(count) } as usize;
-    if SID_OFFSET + sid_size > size {
+    if sid_size > sid_bytes.len() {
       return Err(invalid("file ACE contains a truncated SID"));
     }
+    let ace_sid: PSID = sid_bytes.as_ptr().cast_mut().cast();
     // SAFETY: the complete, DWORD-aligned SID lies within the live ACE.
     if unsafe { IsValidSid(ace_sid) } == 0 {
       return Err(invalid("file ACE contains an invalid SID"));
     }
 
-    // SAFETY: this ACE layout has a DWORD-aligned mask before the validated SID.
-    let mask = unsafe { ace.add(offset_of!(ACCESS_ALLOWED_ACE, Mask)).cast::<[u8; 4]>().read() };
-    let mask = u32::from_ne_bytes(mask);
+    let mask = ace
+      .get(offset_of!(ACCESS_ALLOWED_ACE, Mask)..SID_OFFSET)
+      .and_then(<[u8]>::first_chunk)
+      .ok_or_else(|| invalid("file ACE does not contain an access mask"))?;
+    let mask = u32::from_le_bytes(*mask);
     // SAFETY: both SIDs are valid and are live in the descriptor and token buffer, respectively.
     Ok(mask == FILE_ALL_ACCESS && unsafe { EqualSid(ace_sid, sid) } != 0)
   }

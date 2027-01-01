@@ -2,7 +2,6 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::marker::PhantomData;
 use std::mem::offset_of;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
 use std::ptr::{NonNull, null_mut};
@@ -38,7 +37,7 @@ pub(super) fn prepare_workspace(handle: BorrowedHandle<'_>, capability: &Windows
   let mut has_owner = false;
   for index in 0..source.count() {
     let ace = source.ace(index)?;
-    let flags = u32::from(ace.header().AceFlags);
+    let flags = ace.flags();
     let mask = ace.mask();
     let sid = ace.sid();
     if flags & INHERITED_ACE != 0 {
@@ -134,7 +133,7 @@ fn label_matches(descriptor: &Descriptor, low: &Sid) -> io::Result<bool> {
       if label.kind() != SYSTEM_MANDATORY_LABEL_ACE_TYPE || label.mask() != SYSTEM_MANDATORY_LABEL_NO_WRITE_UP {
         return Err(invalid("directory has an unsupported mandatory label policy"));
       }
-      return Ok(same_sid(label.sid(), low.as_ptr()) && u32::from(label.header().AceFlags) == INHERIT);
+      return Ok(same_sid(label.sid(), low.as_ptr()) && label.flags() == INHERIT);
     }
   }
   Ok(false)
@@ -276,8 +275,9 @@ impl Acl {
   }
 
   fn copy(&mut self, ace: Ace<'_>) -> io::Result<()> {
-    // SAFETY: The initialized ACL and the complete ACE from GetAce are live.
-    if unsafe { AddAce(self.ptr(), ACL_REVISION, u32::MAX, ace.raw.cast(), u32::from(ace.header().AceSize)) } == 0 {
+    let size = u32::try_from(ace.bytes.len()).map_err(io::Error::other)?;
+    // SAFETY: The initialized destination ACL and complete source ACE are live.
+    if unsafe { AddAce(self.ptr(), ACL_REVISION, u32::MAX, ace.bytes.as_ptr().cast(), size) } == 0 {
       return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -287,8 +287,7 @@ impl Acl {
 struct AclRef<'a> {
   raw: NonNull<ACL>,
   count: u32,
-  size: usize,
-  borrow: PhantomData<&'a Descriptor>,
+  bytes: &'a [u8],
 }
 
 impl<'a> AclRef<'a> {
@@ -312,11 +311,13 @@ impl<'a> AclRef<'a> {
     if size < size_of::<ACL>() {
       return Err(invalid("directory ACL size does not include its header"));
     }
+    // SAFETY: The borrowed descriptor owns this validated ACL, and AclBytesInUse
+    // is the initialized length, excluding unused ACL storage.
+    let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), size) };
     Ok(Self {
       raw,
       count: info.AceCount,
-      size,
-      borrow: PhantomData,
+      bytes,
     })
   }
 
@@ -325,7 +326,7 @@ impl<'a> AclRef<'a> {
   }
 
   fn size(&self) -> usize {
-    self.size
+    self.bytes.len()
   }
 
   fn ace(&self, index: u32) -> io::Result<Ace<'_>> {
@@ -337,44 +338,56 @@ impl<'a> AclRef<'a> {
     if raw.is_null() || !raw.cast::<u32>().is_aligned() {
       return Err(invalid("directory ACL returned a missing or misaligned ACE"));
     }
-    let available = raw
+    let ace = raw
       .addr()
-      .checked_sub(self.raw.as_ptr().addr())
+      .checked_sub(self.bytes.as_ptr().addr())
       .filter(|&offset| offset >= size_of::<ACL>())
-      .and_then(|offset| self.size.checked_sub(offset))
-      .filter(|&bytes| bytes >= size_of::<ACE_HEADER>())
+      .and_then(|offset| self.bytes.get(offset..))
       .ok_or_else(|| invalid("directory ACE header lies outside the ACL"))?;
-    // SAFETY: GetAce returned an aligned header within the borrowed ACL.
-    let header = unsafe { raw.cast::<ACE_HEADER>().read() };
-    let size = usize::from(header.AceSize);
+    let &[kind, flags, size_lo, size_hi] = ace
+      .first_chunk::<{ size_of::<ACE_HEADER>() }>()
+      .ok_or_else(|| invalid("directory ACE header lies outside the ACL"))?;
+    let kind = u32::from(kind);
+    let size = usize::from(u16::from_le_bytes([size_lo, size_hi]));
     if !matches!(
-      u32::from(header.AceType),
+      kind,
       ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE | SYSTEM_MANDATORY_LABEL_ACE_TYPE
     ) || size < SID_OFFSET + SID_HEADER
     {
       return Err(invalid("directory contains an unsupported ACL entry"));
     }
-    if size > available || !size.is_multiple_of(size_of::<u32>()) {
-      return Err(invalid("directory ACE has an invalid size"));
-    }
+    let bytes = ace
+      .get(..size)
+      .filter(|_| size.is_multiple_of(size_of::<u32>()))
+      .ok_or_else(|| invalid("directory ACE has an invalid size"))?;
 
-    let raw = raw.cast::<u8>();
-    let sid: PSID = raw.wrapping_add(SID_OFFSET).cast();
-    // SAFETY: The fixed part of the SID is within the validated ACE.
-    let count = unsafe { sid.cast::<u8>().add(offset_of!(SID, SubAuthorityCount)).read() };
+    // The three supported ACE types share the header, mask, and SID layout.
+    let sid_bytes = bytes
+      .get(SID_OFFSET..)
+      .ok_or_else(|| invalid("directory ACE does not contain a SID header"))?;
+    let &count = sid_bytes
+      .get(offset_of!(SID, SubAuthorityCount))
+      .ok_or_else(|| invalid("directory ACE does not contain a SID header"))?;
     // SAFETY: GetSidLengthRequired takes a count by value and reads no SID memory.
     let sid_size = unsafe { GetSidLengthRequired(count) } as usize;
-    if SID_OFFSET + sid_size > size {
+    if sid_size > sid_bytes.len() {
       return Err(invalid("directory contains a truncated SID"));
     }
+    let sid: PSID = sid_bytes.as_ptr().cast_mut().cast();
     // SAFETY: The complete, DWORD-aligned SID lies within the live ACE.
     if unsafe { IsValidSid(sid) } == 0 {
       return Err(invalid("directory contains an invalid SID"));
     }
+    let mask = bytes
+      .get(offset_of!(ACCESS_ALLOWED_ACE, Mask)..SID_OFFSET)
+      .and_then(<[u8]>::first_chunk)
+      .ok_or_else(|| invalid("directory ACE does not contain an access mask"))?;
     Ok(Ace {
-      raw,
-      header,
-      borrow: PhantomData,
+      bytes,
+      kind,
+      flags: u32::from(flags),
+      mask: u32::from_le_bytes(*mask),
+      sid,
     })
   }
 }
@@ -384,28 +397,28 @@ const SID_HEADER: usize = offset_of!(SID, SubAuthority);
 
 #[derive(Clone, Copy)]
 struct Ace<'a> {
-  raw: *mut u8,
-  header: ACE_HEADER,
-  borrow: PhantomData<&'a ACL>,
+  bytes: &'a [u8],
+  kind: u32,
+  flags: u32,
+  mask: u32,
+  sid: PSID,
 }
 
 impl Ace<'_> {
-  fn header(self) -> ACE_HEADER {
-    self.header
+  fn flags(self) -> u32 {
+    self.flags
   }
 
   fn kind(self) -> u32 {
-    self.header.AceType.into()
+    self.kind
   }
 
   fn mask(self) -> u32 {
-    // SAFETY: The validated ACE has a DWORD-aligned mask before its SID.
-    let mask = unsafe { self.raw.add(offset_of!(ACCESS_ALLOWED_ACE, Mask)).cast::<[u8; 4]>().read() };
-    u32::from_ne_bytes(mask)
+    self.mask
   }
 
   fn sid(self) -> PSID {
-    self.raw.wrapping_add(SID_OFFSET).cast()
+    self.sid
   }
 }
 

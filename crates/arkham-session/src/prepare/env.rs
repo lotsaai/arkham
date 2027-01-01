@@ -8,25 +8,41 @@ use arkham_launch_plan::LaunchPlan;
 
 use crate::Result;
 
-pub(super) fn set_env(env: &mut Vec<(String, String)>, key: &str, value: String) -> io::Result<()> {
-  if ["http_proxy", "https_proxy", "all_proxy"]
+#[cfg(windows)]
+pub(super) fn set_env(env: &mut Vec<(String, String)>, key: impl AsRef<str> + Into<String>, value: String) -> io::Result<()> {
+  if !is_proxy_override(key.as_ref()) {
+    let mut existing = None;
+    for (index, (name, _)) in env.iter().enumerate() {
+      if windows_env_eq(name, key.as_ref())? {
+        existing = Some(index);
+        break;
+      }
+    }
+    replace_or_append(env, existing, key, value);
+  }
+  Ok(())
+}
+
+#[cfg(not(windows))]
+pub(super) fn set_env(env: &mut Vec<(String, String)>, key: impl AsRef<str> + Into<String>, value: String) {
+  if !is_proxy_override(key.as_ref()) {
+    let existing = env.iter().position(|(name, _)| name == key.as_ref());
+    replace_or_append(env, existing, key, value);
+  }
+}
+
+fn is_proxy_override(key: &str) -> bool {
+  ["http_proxy", "https_proxy", "all_proxy"]
     .iter()
     .any(|name| key.eq_ignore_ascii_case(name))
-  {
-    return Ok(());
+}
+
+fn replace_or_append(env: &mut Vec<(String, String)>, existing: Option<usize>, key: impl Into<String>, value: String) {
+  if let Some((_, current)) = existing.and_then(|index| env.get_mut(index)) {
+    *current = value;
+  } else {
+    env.push((key.into(), value));
   }
-  for (name, current) in &mut *env {
-    #[cfg(windows)]
-    let matches = windows_env_eq(name, key)?;
-    #[cfg(not(windows))]
-    let matches = name == key;
-    if matches {
-      *current = value;
-      return Ok(());
-    }
-  }
-  env.push((key.to_string(), value));
-  Ok(())
 }
 
 pub(super) fn set_agent_env(
@@ -42,14 +58,20 @@ pub(super) fn set_agent_env(
     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CA path is not Unicode"))?;
   let mut env = caller_basics(caller, passthrough, managed)?;
   for (key, value) in plan.env.drain(..) {
-    set_env(&mut env, &key, value)?;
+    #[cfg(windows)]
+    set_env(&mut env, key, value)?;
+    #[cfg(not(windows))]
+    set_env(&mut env, key, value);
   }
   #[cfg(not(windows))]
   if profile == WriteProfile::WorkspaceWrite {
-    set_env(&mut env, "TMPDIR", "/tmp".to_string())?;
+    set_env(&mut env, "TMPDIR", "/tmp".to_string());
   }
   for name in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"] {
+    #[cfg(windows)]
     set_env(&mut env, name, ca.to_owned())?;
+    #[cfg(not(windows))]
+    set_env(&mut env, name, ca.to_owned());
   }
   plan.profile = profile;
   plan.env = env;
@@ -86,7 +108,10 @@ fn caller_basics(
     #[cfg(not(windows))]
     let value = caller.get(name);
     if let Some(value) = value {
+      #[cfg(windows)]
       set_env(&mut env, name, value.clone())?;
+      #[cfg(not(windows))]
+      set_env(&mut env, name, value.clone());
     }
   }
   Ok(env)

@@ -4,7 +4,7 @@
 //! in memory and is never written where the agent can open it.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -357,23 +357,7 @@ async fn prepare_plan(
     fs::write(&source, forged_bytes(&path))?;
     push_with_aliases(&mut binds, &inodes, source, path)?;
   }
-  let existing = binds.clone();
-  for bind in existing {
-    #[cfg(windows)]
-    if !windows_projection::native_path(&bind.dest) {
-      continue;
-    }
-    for alias in indexed_aliases(&inodes, &bind.dest)? {
-      if binds.iter().any(|existing| existing.dest == alias) {
-        continue;
-      }
-      binds.push(Bind {
-        source: bind.source.clone(),
-        dest: alias,
-        read_only: true,
-      });
-    }
-  }
+  add_bind_aliases(&mut binds, &inodes)?;
   // Linux mounts the daemon's binary at the guest path used by `arkham request`.
   #[cfg(not(windows))]
   binds.push(Bind {
@@ -390,7 +374,10 @@ async fn prepare_plan(
   };
   let mut env = Vec::new();
   for decoy in material.decoys {
-    set_env(&mut env, &decoy.env, decoy.value)?;
+    #[cfg(windows)]
+    set_env(&mut env, decoy.env, decoy.value)?;
+    #[cfg(not(windows))]
+    set_env(&mut env, decoy.env, decoy.value);
   }
   #[cfg(windows)]
   for (name, value) in material.tool_env {
@@ -424,6 +411,28 @@ async fn prepare_plan(
     rule_envs: resolution.rule_envs,
     passthrough: material.passthrough,
   })
+}
+
+fn add_bind_aliases(binds: &mut Vec<Bind>, inodes: &HashMap<FileIdentity, Vec<PathBuf>>) -> Result<(), Error> {
+  let mut aliases = Vec::new();
+  for bind in &*binds {
+    #[cfg(windows)]
+    if !windows_projection::native_path(&bind.dest) {
+      continue;
+    }
+    for alias in indexed_aliases(inodes, &bind.dest)? {
+      if binds.iter().chain(&aliases).any(|existing| existing.dest == alias) {
+        continue;
+      }
+      aliases.push(Bind {
+        source: bind.source.clone(),
+        dest: alias,
+        read_only: true,
+      });
+    }
+  }
+  binds.extend(aliases);
+  Ok(())
 }
 
 /// Prepare a running project again from `root` into `scratch`, after the
@@ -943,10 +952,17 @@ mod tests {
   #[test]
   fn proxy_environment_names_are_filtered_case_insensitively() {
     let mut env = Vec::new();
-    for name in ["HTTP_PROXY", "Https_Proxy", "all_proxy"] {
-      set_env(&mut env, name, "secret".to_string()).unwrap();
+    for (name, value) in [
+      ("HTTP_PROXY", "secret"),
+      ("Https_Proxy", "secret"),
+      ("all_proxy", "secret"),
+      ("NO_PROXY", "localhost"),
+    ] {
+      #[cfg(windows)]
+      set_env(&mut env, name, value.to_string()).unwrap();
+      #[cfg(not(windows))]
+      set_env(&mut env, name, value.to_string());
     }
-    set_env(&mut env, "NO_PROXY", "localhost".to_string()).unwrap();
     assert_eq!(env, vec![("NO_PROXY".to_string(), "localhost".to_string())]);
   }
 

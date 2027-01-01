@@ -1,5 +1,5 @@
-# Ensure consistent line endings
-* text=auto
+# Default text files to LF even on Windows. Batch files opt into CRLF below.
+* text=auto eol=lf
 
 # Treat common binary formats as binary to avoid diff noise
 *.jpg binary

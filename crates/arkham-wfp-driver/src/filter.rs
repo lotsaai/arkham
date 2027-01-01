@@ -244,13 +244,38 @@ impl Drop for ClassifyHandle {
   }
 }
 
+/// Holds the non-null buffer returned by a successful WFP CONNECT_REDIRECT acquisition.
+struct WritableConnectRequest<'a> {
+  classify: &'a mut ClassifyHandle,
+  request: ptr::NonNull<w::FWPS_CONNECT_REQUEST0>,
+}
+
+impl WritableConnectRequest<'_> {
+  fn request_mut(&mut self) -> Option<&mut w::FWPS_CONNECT_REQUEST0> {
+    if !self.request.as_ptr().is_aligned() {
+      return None;
+    }
+    // SAFETY: WFP supplies a live, initialized, exclusively writable connect request
+    // until apply. The pointer is non-null and aligned, and the borrow cannot outlive this guard.
+    Some(unsafe { self.request.as_mut() })
+  }
+}
+
+impl Drop for WritableConnectRequest<'_> {
+  fn drop(&mut self) {
+    // SAFETY: Pass the exact buffer returned by WFP, even if unchanged, before releasing
+    // the classify handle. No Rust reference to the request remains.
+    unsafe { w::FwpsApplyModifiedLayerData0(self.classify.0, self.request.as_ptr().cast(), 0) };
+  }
+}
+
 fn block(out: &mut w::FWPS_CLASSIFY_OUT0) {
   out.actionType = w::FWP_ACTION_BLOCK;
   out.rights &= !w::FWPS_RIGHT_ACTION_WRITE;
 }
 
 /// # Safety
-/// The classify context and output must be supplied by WFP for this redirect callback.
+/// The context, filter and output must belong to the active WFP CONNECT_REDIRECT callback.
 unsafe fn rewrite(
   meta: &w::FWPS_INCOMING_METADATA_VALUES0,
   context: *const c_void,
@@ -278,31 +303,37 @@ unsafe fn rewrite(
     }
     return;
   }
-  let classify = ClassifyHandle(classify);
+  let mut classify = ClassifyHandle(classify);
   let original = *out;
-  let mut writable = ptr::null_mut();
+  let mut writable = mem::MaybeUninit::<*mut c_void>::uninit();
   // SAFETY: This is the active filter, acquired handle and caller-owned classify output.
-  let status = unsafe { w::FwpsAcquireWritableLayerDataPointer0(classify.0, filter.filterId, 0, &mut writable, out) };
+  // The writable layer data parameter is an out-only pointer slot.
+  let status = unsafe { w::FwpsAcquireWritableLayerDataPointer0(classify.0, filter.filterId, 0, writable.as_mut_ptr(), out) };
   *out = original;
-  if status < 0 {
+  if status != w::AK_SUCCESS {
     if route.capture_tcp() {
       block(out);
     }
     return;
   }
-  if writable.is_null() {
+  // SAFETY: STATUS_SUCCESS guarantees WFP initialized the pointer slot.
+  let writable = unsafe { writable.assume_init() }.cast::<w::FWPS_CONNECT_REQUEST0>();
+  let Some(request) = ptr::NonNull::new(writable) else {
     // No buffer to apply or to inspect for earlier redirects. Deny the connection.
     block(out);
     return;
-  }
-  // SAFETY: On successful CONNECT_REDIRECT acquisition WFP provides a live,
-  // aligned, exclusively writable connect request; the pointer was checked above.
-  let request = unsafe { &mut *writable.cast::<w::FWPS_CONNECT_REQUEST0>() };
-  // SAFETY: The prior versions, if any, form a WFP-owned chain valid for this request.
-  let action = unsafe { rewrite_request(request, &scope, handle, state, meta) };
-  // SAFETY: This is the exact buffer WFP returned; apply once even if unchanged,
-  // before the guard releases the classify handle.
-  unsafe { w::FwpsApplyModifiedLayerData0(classify.0, writable, 0) };
+  };
+  let action = {
+    let mut writable = WritableConnectRequest {
+      classify: &mut classify,
+      request,
+    };
+    match writable.request_mut() {
+      // SAFETY: The prior versions, if any, form a WFP-owned chain valid until apply.
+      Some(request) => unsafe { rewrite_request(request, &scope, handle, state, meta) },
+      None => Rewrite::Block,
+    }
+  };
   match action {
     Rewrite::Pass => (),
     Rewrite::Block => block(out),
