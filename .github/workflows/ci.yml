@@ -5,6 +5,9 @@ on:
   push:
     branches: [main, master]
 
+permissions:
+  contents: read
+
 # mise reads `mise.<env>.toml` alongside `mise.toml`, so this is what selects
 # mise.ci.toml. Workflow-level so mise-action's `mise install --locked` and
 # every `run:` step see the same environment.
@@ -211,15 +214,20 @@ jobs:
           Join-Path $env:RUNNER_TEMP 'nasm-3.02' | Add-Content -LiteralPath $env:GITHUB_PATH
           "LIBCLANG_PATH=$(Join-Path $env:ProgramFiles 'LLVM\bin')" | Add-Content -LiteralPath $env:GITHUB_ENV
 
-      - uses: jdx/mise-action@v4
-        with:
-          experimental: true
-          install_args: >-
-            rust@stable cmake hk pkl mr-boxington
-            cargo:cargo-sort cargo:cargo-audit aqua:tamasfe/taplo
-            hadolint shellcheck lychee github:betterleaks/betterleaks
+      # Use the native executable asset; the action requires unzip on this runner.
+      - name: Install Mise and Windows CI tools
+        run: |
+          $bin = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'mise-bin')
+          $mise = Join-Path $bin.FullName 'mise.exe'
+          Invoke-WebRequest -Uri 'https://github.com/jdx/mise/releases/download/v2026.12.23/mise-v2026.12.23-windows-x64.exe' -OutFile $mise
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $mise).Hash -ne '46A53AAF2E8D393604CF3B7E1B453215A1E271551C14124A8692730E46F22A26') {
+            throw 'Mise executable checksum mismatch'
+          }
+          $bin.FullName | Add-Content -LiteralPath $env:GITHUB_PATH
+          & $mise install --locked rust@stable cmake hk pkl mr-boxington `
+            cargo:cargo-sort cargo:cargo-audit aqua:tamasfe/taplo `
+            hadolint shellcheck lychee github:betterleaks/betterleaks `
             aqua:nextest-rs/nextest/cargo-nextest node java npm:@informalsystems/quint
-          cache: true
 
       - name: Lint and check Windows targets
         run: mise run check
@@ -261,7 +269,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $quint = Join-Path (mise where npm:@informalsystems/quint) 'node_modules/@informalsystems/quint/dist/src/rust/binaryManager.js'
-          $version = node.exe -e 'process.stdout.write(require(process.argv[1]).QUINT_EVALUATOR_VERSION)' $quint
+          $version = mise exec node -- node.exe -e 'process.stdout.write(require(process.argv[1]).QUINT_EVALUATOR_VERSION)' $quint
           $asset = 'quint_evaluator-x86_64-pc-windows-msvc.zip'
           $archive = Join-Path $env:RUNNER_TEMP $asset
           $dir = Join-Path $HOME ".quint/rust-evaluator-$version"

@@ -8,18 +8,25 @@ use arkham_launch_plan::LaunchPlan;
 
 use crate::Result;
 
-pub(super) fn set_env(env: &mut Vec<(String, String)>, key: &str, value: String) {
+pub(super) fn set_env(env: &mut Vec<(String, String)>, key: &str, value: String) -> io::Result<()> {
   if ["http_proxy", "https_proxy", "all_proxy"]
     .iter()
     .any(|name| key.eq_ignore_ascii_case(name))
   {
-    return;
+    return Ok(());
   }
-  if let Some(slot) = env.iter_mut().find(|(name, _)| name == key) {
-    slot.1 = value;
-  } else {
-    env.push((key.to_string(), value));
+  for (name, current) in &mut *env {
+    #[cfg(windows)]
+    let matches = windows_env_eq(name, key)?;
+    #[cfg(not(windows))]
+    let matches = name == key;
+    if matches {
+      *current = value;
+      return Ok(());
+    }
   }
+  env.push((key.to_string(), value));
+  Ok(())
 }
 
 pub(super) fn set_agent_env(
@@ -35,14 +42,14 @@ pub(super) fn set_agent_env(
     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CA path is not Unicode"))?;
   let mut env = caller_basics(caller, passthrough, managed)?;
   for (key, value) in plan.env.drain(..) {
-    set_env(&mut env, &key, value);
+    set_env(&mut env, &key, value)?;
   }
   #[cfg(not(windows))]
   if profile == WriteProfile::WorkspaceWrite {
-    set_env(&mut env, "TMPDIR", "/tmp".to_string());
+    set_env(&mut env, "TMPDIR", "/tmp".to_string())?;
   }
   for name in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"] {
-    set_env(&mut env, name, ca.to_owned());
+    set_env(&mut env, name, ca.to_owned())?;
   }
   plan.profile = profile;
   plan.env = env;
@@ -79,7 +86,7 @@ fn caller_basics(
     #[cfg(not(windows))]
     let value = caller.get(name);
     if let Some(value) = value {
-      set_env(&mut env, name, value.clone());
+      set_env(&mut env, name, value.clone())?;
     }
   }
   Ok(env)
@@ -134,10 +141,53 @@ fn windows_env_eq(left: &str, right: &str) -> io::Result<bool> {
   Ok(order == CSTR_EQUAL)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
   use super::*;
 
+  #[test]
+  fn prepared_workload_values_take_precedence_under_platform_name_matching() {
+    let mut plan = LaunchPlan {
+      profile: WriteProfile::ReadOnly,
+      workspace: "workspace".into(),
+      binds: Vec::new(),
+      protected: Vec::new(),
+      ca_host: "session-ca.pem".into(),
+      ca_dest: "session-ca.pem".into(),
+      requests: "requests".into(),
+      env: vec![("Path".to_owned(), "prepared-path".to_owned())],
+      workdir: "workspace".into(),
+      shell: "shell".to_owned(),
+    };
+    let caller = BTreeMap::from([
+      ("PATH".to_owned(), "caller-path".to_owned()),
+      ("ssl_cert_file".to_owned(), "caller-ca.pem".to_owned()),
+    ]);
+    let passthrough = ["ssl_cert_file".to_owned()];
+
+    set_agent_env(&mut plan, &caller, &passthrough, WriteProfile::ReadOnly, |_| Ok(false)).unwrap();
+
+    let values = |key: &str| {
+      plan
+        .env
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.as_str())
+        .collect::<Vec<_>>()
+    };
+    #[cfg(windows)]
+    {
+      assert_eq!(values("PATH"), ["prepared-path"]);
+      assert_eq!(values("SSL_CERT_FILE"), ["session-ca.pem"]);
+    }
+    #[cfg(not(windows))]
+    {
+      assert_eq!(values("PATH"), ["caller-path", "prepared-path"]);
+      assert_eq!(values("SSL_CERT_FILE"), ["caller-ca.pem", "session-ca.pem"]);
+    }
+  }
+
+  #[cfg(windows)]
   #[test]
   fn the_windows_workload_keeps_system_paths_but_not_managed_value_aliases() {
     let caller = BTreeMap::from([
@@ -147,8 +197,13 @@ mod tests {
       ("clé".to_owned(), "other-host-value".to_owned()),
     ]);
     let managed = BTreeSet::from(["LOCAL_TOKEN".to_owned(), "CLÉ".to_owned()]);
-    let requested = ["local_token".to_owned(), "clé".to_owned()];
+    let requested = ["Path".to_owned(), "local_token".to_owned(), "clé".to_owned()];
     let env = caller_basics(&caller, &requested, |name| env_contains(&managed, name)).unwrap();
+    assert_eq!(
+      env.iter().filter(|(name, _)| name.eq_ignore_ascii_case("PATH")).count(),
+      1,
+      "passthrough must not add a second PATH entry",
+    );
     let env: BTreeMap<_, _> = env.into_iter().collect();
     assert_eq!(env.get("SYSTEMROOT").map(String::as_str), Some(r"C:\Windows"));
     assert_eq!(env.get("PATH").map(String::as_str), Some(r"C:\Windows\System32"));
@@ -156,6 +211,7 @@ mod tests {
     assert!(!env.contains_key("clé"));
   }
 
+  #[cfg(windows)]
   #[test]
   fn the_windows_workload_does_not_select_between_conflicting_path_values() {
     let caller = BTreeMap::from([("Path".to_owned(), "first".to_owned()), ("PATH".to_owned(), "second".to_owned())]);

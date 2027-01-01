@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::mem::offset_of;
@@ -5,15 +6,16 @@ use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::ptr::{self, null_mut};
+use std::ptr::{self, NonNull, null_mut};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-  ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAce, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-  GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION,
-  PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-  SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
+  ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation, AddAccessAllowedAce,
+  DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSidLengthRequired, GetTokenInformation,
+  InitializeAcl, InitializeSecurityDescriptor, IsValidSid, OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+  SECURITY_DESCRIPTOR, SID, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER,
+  TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
   CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -24,7 +26,9 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 // A SID has two header DWORDs and at most 15 subauthority DWORDs.
 const MAX_SID_WORDS: usize = 2 + 15;
-const ACL_WORDS: usize = (size_of::<ACL>() + offset_of!(ACCESS_ALLOWED_ACE, SidStart)) / size_of::<u32>() + MAX_SID_WORDS;
+const SID_OFFSET: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+const SID_HEADER: usize = offset_of!(SID, SubAuthority);
+const ACL_WORDS: usize = (size_of::<ACL>() + SID_OFFSET) / size_of::<u32>() + MAX_SID_WORDS;
 
 #[repr(C)]
 struct TokenUserBuffer {
@@ -164,63 +168,138 @@ fn create_for_user(path: &Path, user: &TokenUserBuffer) -> io::Result<File> {
   Ok(file)
 }
 
-struct LocalDescriptor(PSECURITY_DESCRIPTOR);
+struct LocalDescriptor {
+  raw: NonNull<c_void>,
+  owner: Option<NonNull<c_void>>,
+  dacl: Option<NonNull<ACL>>,
+}
+
+impl LocalDescriptor {
+  fn read(file: &File) -> io::Result<Self> {
+    let mut raw = null_mut();
+    let mut owner = null_mut();
+    let mut dacl = null_mut();
+    // SAFETY: the file is live and the descriptor, owner and DACL output slots are writable.
+    let status = unsafe {
+      GetSecurityInfo(
+        file.as_raw_handle(),
+        SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        &raw mut owner,
+        null_mut(),
+        &raw mut dacl,
+        null_mut(),
+        &raw mut raw,
+      )
+    };
+    if status != ERROR_SUCCESS {
+      return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(status.to_ne_bytes())));
+    }
+    let raw = NonNull::new(raw).ok_or_else(|| invalid("file security descriptor is missing"))?;
+    // The owner and DACL borrow from the one allocation owned by raw.
+    Ok(Self {
+      raw,
+      owner: NonNull::new(owner),
+      dacl: NonNull::new(dacl),
+    })
+  }
+
+  fn has_owner_dacl(&self, user: &TokenUserBuffer) -> io::Result<bool> {
+    let (Some(owner), Some(dacl)) = (self.owner, self.dacl) else {
+      return Ok(false);
+    };
+    let mut control = 0;
+    let mut revision = 0;
+    // SAFETY: self owns the live descriptor and both outputs are writable.
+    if unsafe { GetSecurityDescriptorControl(self.raw.as_ptr(), &raw mut control, &raw mut revision) } == 0 {
+      return Err(io::Error::last_os_error());
+    }
+    if control & SE_DACL_PROTECTED == 0 {
+      return Ok(false);
+    }
+
+    let sid = user.user.User.Sid;
+    // SAFETY: the owner SID is live in self and the token SID is live in user.
+    if unsafe { EqualSid(owner.as_ptr(), sid) } == 0 {
+      return Ok(false);
+    }
+    if !dacl.addr().get().is_multiple_of(align_of::<u32>()) {
+      return Err(invalid("file DACL is misaligned"));
+    }
+    let mut info = ACL_SIZE_INFORMATION::default();
+    let info_size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
+    // SAFETY: dacl is a live, DWORD-aligned ACL and info is writable for info_size bytes.
+    if unsafe { GetAclInformation(dacl.as_ptr(), (&raw mut info).cast(), info_size, AclSizeInformation) } == 0 {
+      return Err(io::Error::last_os_error());
+    }
+    if info.AceCount != 1 {
+      return Ok(false);
+    }
+
+    let mut ace = null_mut();
+    // SAFETY: the live DACL contains one ACE and the output slot is writable.
+    if unsafe { GetAce(dacl.as_ptr(), 0, &raw mut ace) } == 0 {
+      return Err(io::Error::last_os_error());
+    }
+    if ace.is_null() || !ace.cast::<u32>().is_aligned() {
+      return Err(invalid("file DACL returned a missing or misaligned ACE"));
+    }
+    let acl_size = usize::try_from(info.AclBytesInUse).map_err(io::Error::other)?;
+    let available = ace
+      .addr()
+      .checked_sub(dacl.as_ptr().addr())
+      .filter(|&offset| offset >= size_of::<ACL>())
+      .and_then(|offset| acl_size.checked_sub(offset))
+      .filter(|&bytes| bytes >= size_of::<ACE_HEADER>())
+      .ok_or_else(|| invalid("file ACE header lies outside the DACL"))?;
+    // SAFETY: GetAce returned an aligned header within the DACL owned by self.
+    let header = unsafe { ace.cast::<ACE_HEADER>().read() };
+    let size = usize::from(header.AceSize);
+    if size < size_of::<ACE_HEADER>() || size > available || !size.is_multiple_of(size_of::<u32>()) {
+      return Err(invalid("file ACE has an invalid size"));
+    }
+    if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags != 0 {
+      return Ok(false);
+    }
+    if size < SID_OFFSET + SID_HEADER {
+      return Err(invalid("file ACE does not contain a SID header"));
+    }
+
+    let ace = ace.cast::<u8>();
+    let ace_sid: PSID = ace.wrapping_add(SID_OFFSET).cast();
+    // SAFETY: the fixed part of the SID is within the validated ACE.
+    let count = unsafe { ace_sid.cast::<u8>().add(offset_of!(SID, SubAuthorityCount)).read() };
+    // SAFETY: GetSidLengthRequired takes a count by value and reads no SID memory.
+    let sid_size = unsafe { GetSidLengthRequired(count) } as usize;
+    if SID_OFFSET + sid_size > size {
+      return Err(invalid("file ACE contains a truncated SID"));
+    }
+    // SAFETY: the complete, DWORD-aligned SID lies within the live ACE.
+    if unsafe { IsValidSid(ace_sid) } == 0 {
+      return Err(invalid("file ACE contains an invalid SID"));
+    }
+
+    // SAFETY: this ACE layout has a DWORD-aligned mask before the validated SID.
+    let mask = unsafe { ace.add(offset_of!(ACCESS_ALLOWED_ACE, Mask)).cast::<[u8; 4]>().read() };
+    let mask = u32::from_ne_bytes(mask);
+    // SAFETY: both SIDs are valid and are live in the descriptor and token buffer, respectively.
+    Ok(mask == FILE_ALL_ACCESS && unsafe { EqualSid(ace_sid, sid) } != 0)
+  }
+}
 
 impl Drop for LocalDescriptor {
   fn drop(&mut self) {
     // SAFETY: this descriptor was allocated by GetSecurityInfo for the caller.
-    unsafe { LocalFree(self.0) };
+    unsafe { LocalFree(self.raw.as_ptr()) };
   }
 }
 
 fn has_owner_dacl(file: &File, user: &TokenUserBuffer) -> io::Result<bool> {
-  let mut descriptor = null_mut();
-  let mut owner = null_mut();
-  let mut acl = null_mut();
-  // SAFETY: file is live and the requested descriptor, owner and DACL output slots are writable.
-  let status = unsafe {
-    GetSecurityInfo(
-      file.as_raw_handle(),
-      SE_FILE_OBJECT,
-      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-      &raw mut owner,
-      null_mut(),
-      &raw mut acl,
-      null_mut(),
-      &raw mut descriptor,
-    )
-  };
-  if status != ERROR_SUCCESS {
-    return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(status.to_ne_bytes())));
-  }
-  let descriptor = LocalDescriptor(descriptor);
-  let mut control = 0;
-  let mut revision = 0;
-  // SAFETY: descriptor is the live result of GetSecurityInfo; both outputs are writable.
-  if unsafe { GetSecurityDescriptorControl(descriptor.0, &raw mut control, &raw mut revision) } == 0 {
-    return Err(io::Error::last_os_error());
-  }
-  if control & SE_DACL_PROTECTED == 0 || acl.is_null() || owner.is_null() {
-    return Ok(false);
-  }
-  let sid = user.user.User.Sid;
-  // SAFETY: the non-null ACL and owner are part of the live descriptor, and sid is live in user.
-  if unsafe { (*acl).AceCount != 1 || EqualSid(owner, sid) == 0 } {
-    return Ok(false);
-  }
-  let mut ace = null_mut();
-  // SAFETY: the ACL contains an entry at index zero and ace is a writable output slot.
-  if unsafe { GetAce(acl, 0, &raw mut ace) } == 0 {
-    return Err(io::Error::last_os_error());
-  }
-  // SAFETY: GetAce located a valid ACE within the live descriptor; every ACE starts with ACE_HEADER.
-  let header = unsafe { ace.cast::<ACE_HEADER>().read() };
-  if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags != 0 {
-    return Ok(false);
-  }
-  let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
-  // SAFETY: an access-allowed ACE contains the mask and a variable-length SID starting at SidStart.
-  Ok(unsafe { (*ace).Mask == FILE_ALL_ACCESS && EqualSid(ptr::addr_of_mut!((*ace).SidStart).cast(), sid) != 0 })
+  LocalDescriptor::read(file)?.has_owner_dacl(user)
+}
+
+fn invalid(message: &'static str) -> io::Error {
+  io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]

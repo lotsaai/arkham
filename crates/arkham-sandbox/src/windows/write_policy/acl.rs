@@ -3,17 +3,18 @@
 use std::ffi::c_void;
 use std::io;
 use std::marker::PhantomData;
+use std::mem::offset_of;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
 use std::ptr::{NonNull, null_mut};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::{
-  ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AccessCheck, AddAccessAllowedAceEx, AddAce, AddMandatoryAce, CONTAINER_INHERIT_ACE,
-  CreateWellKnownSid, DACL_SECURITY_INFORMATION, DuplicateToken, EqualSid, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, GetAce,
-  INHERITED_ACE, InitializeAcl, IsValidAcl, IsValidSid, LABEL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-  PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE, SecurityIdentification,
-  WinCreatorOwnerRightsSid, WinLowLabelSid,
+  ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AccessCheck, AclSizeInformation, AddAccessAllowedAceEx, AddAce,
+  AddMandatoryAce, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DuplicateToken, EqualSid, GENERIC_MAPPING,
+  GROUP_SECURITY_INFORMATION, GetAce, GetAclInformation, GetSidLengthRequired, INHERITED_ACE, InitializeAcl, IsValidAcl, IsValidSid,
+  LABEL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
+  SECURITY_MAX_SID_SIZE, SID, SecurityIdentification, WinCreatorOwnerRightsSid, WinLowLabelSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
   FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
@@ -174,9 +175,9 @@ fn apply(handle: BorrowedHandle<'_>, dacl: Option<&mut Acl>, mut label: Option<A
 }
 
 pub(super) struct Descriptor {
-  raw: PSECURITY_DESCRIPTOR,
-  dacl: *mut ACL,
-  sacl: *mut ACL,
+  raw: NonNull<c_void>,
+  dacl: Option<NonNull<ACL>>,
+  sacl: Option<NonNull<ACL>>,
 }
 
 impl Descriptor {
@@ -188,23 +189,20 @@ impl Descriptor {
   }
 
   fn query(handle: BorrowedHandle<'_>, info: u32) -> io::Result<Self> {
-    let mut result = Self {
-      raw: null_mut(),
-      dacl: null_mut(),
-      sacl: null_mut(),
-    };
-    let dacl = if info & DACL_SECURITY_INFORMATION == 0 {
+    let mut raw = null_mut();
+    let mut dacl = null_mut();
+    let mut sacl = null_mut();
+    let dacl_out = if info & DACL_SECURITY_INFORMATION == 0 {
       null_mut()
     } else {
-      &raw mut result.dacl
+      &raw mut dacl
     };
-    let sacl = if info & LABEL_SECURITY_INFORMATION == 0 {
+    let sacl_out = if info & LABEL_SECURITY_INFORMATION == 0 {
       null_mut()
     } else {
-      &raw mut result.sacl
+      &raw mut sacl
     };
-    // SAFETY: The output slots are writable. Returned pointers borrow from the
-    // single LocalFree allocation in raw.
+    // SAFETY: The handle is live and the requested output slots are writable.
     let status = unsafe {
       GetSecurityInfo(
         handle.as_raw_handle(),
@@ -212,29 +210,40 @@ impl Descriptor {
         info,
         null_mut(),
         null_mut(),
-        dacl,
-        sacl,
-        &raw mut result.raw,
+        dacl_out,
+        sacl_out,
+        &raw mut raw,
       )
     };
     status_result(status)?;
-    Ok(result)
+    let raw = NonNull::new(raw).ok_or_else(|| invalid("directory security descriptor is missing"))?;
+    // Only raw is owned; the ACL pointers refer into its allocation.
+    Ok(Self {
+      raw,
+      dacl: NonNull::new(dacl),
+      sacl: NonNull::new(sacl),
+    })
   }
 
   fn dacl(&self) -> io::Result<AclRef<'_>> {
-    let dacl = NonNull::new(self.dacl).ok_or_else(|| invalid("directory has a null DACL"))?;
-    AclRef::new(self, dacl)
+    let dacl = self.dacl.ok_or_else(|| invalid("directory has a null DACL"))?;
+    // SAFETY: GetSecurityInfo returned this DACL within self's allocation.
+    unsafe { AclRef::new(self, dacl) }
   }
 
   fn sacl(&self) -> io::Result<Option<AclRef<'_>>> {
-    NonNull::new(self.sacl).map(|sacl| AclRef::new(self, sacl)).transpose()
+    let Some(sacl) = self.sacl else {
+      return Ok(None);
+    };
+    // SAFETY: GetSecurityInfo returned this SACL within self's allocation.
+    unsafe { AclRef::new(self, sacl) }.map(Some)
   }
 }
 
 impl Drop for Descriptor {
   fn drop(&mut self) {
     // SAFETY: GetSecurityInfo transfers one allocation which includes its ACLs.
-    unsafe { LocalFree(self.raw) };
+    unsafe { LocalFree(self.raw.as_ptr()) };
   }
 }
 
@@ -277,84 +286,126 @@ impl Acl {
 
 struct AclRef<'a> {
   raw: NonNull<ACL>,
+  count: u32,
+  size: usize,
   borrow: PhantomData<&'a Descriptor>,
 }
 
 impl<'a> AclRef<'a> {
-  fn new(_descriptor: &'a Descriptor, raw: NonNull<ACL>) -> io::Result<Self> {
-    // SAFETY: The borrowed descriptor owns the allocation containing this ACL.
+  /// # Safety
+  /// `raw` must be an ACL returned by `GetSecurityInfo` within `_descriptor`'s allocation.
+  unsafe fn new(_descriptor: &'a Descriptor, raw: NonNull<ACL>) -> io::Result<Self> {
+    if !raw.addr().get().is_multiple_of(align_of::<u32>()) {
+      return Err(invalid("directory ACL is misaligned"));
+    }
+    // SAFETY: The borrowed descriptor owns this DWORD-aligned ACL.
     if unsafe { IsValidAcl(raw.as_ptr()) } == 0 {
       return Err(invalid("invalid directory ACL"));
     }
-    Ok(Self { raw, borrow: PhantomData })
+    let mut info = ACL_SIZE_INFORMATION::default();
+    let info_size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
+    // SAFETY: The validated ACL is live and info is writable for info_size bytes.
+    if unsafe { GetAclInformation(raw.as_ptr(), (&raw mut info).cast(), info_size, AclSizeInformation) } == 0 {
+      return Err(io::Error::last_os_error());
+    }
+    let size = usize::try_from(info.AclBytesInUse).map_err(io::Error::other)?;
+    if size < size_of::<ACL>() {
+      return Err(invalid("directory ACL size does not include its header"));
+    }
+    Ok(Self {
+      raw,
+      count: info.AceCount,
+      size,
+      borrow: PhantomData,
+    })
   }
 
   fn count(&self) -> u32 {
-    // SAFETY: The validated ACL header remains live in the descriptor.
-    unsafe { self.raw.as_ref().AceCount.into() }
+    self.count
   }
 
   fn size(&self) -> usize {
-    // SAFETY: The validated ACL header remains live in the descriptor.
-    unsafe { self.raw.as_ref().AclSize.into() }
+    self.size
   }
 
   fn ace(&self, index: u32) -> io::Result<Ace<'_>> {
     let mut raw = null_mut::<c_void>();
-    // SAFETY: The descriptor and output slot are live; GetAce checks the index.
+    // SAFETY: The ACL and output slot are live; GetAce checks the index.
     if unsafe { GetAce(self.raw.as_ptr(), index, &raw mut raw) } == 0 {
       return Err(io::Error::last_os_error());
     }
-    let ace = Ace { raw, borrow: PhantomData };
-    let header = ace.header();
+    if raw.is_null() || !raw.cast::<u32>().is_aligned() {
+      return Err(invalid("directory ACL returned a missing or misaligned ACE"));
+    }
+    let available = raw
+      .addr()
+      .checked_sub(self.raw.as_ptr().addr())
+      .filter(|&offset| offset >= size_of::<ACL>())
+      .and_then(|offset| self.size.checked_sub(offset))
+      .filter(|&bytes| bytes >= size_of::<ACE_HEADER>())
+      .ok_or_else(|| invalid("directory ACE header lies outside the ACL"))?;
+    // SAFETY: GetAce returned an aligned header within the borrowed ACL.
+    let header = unsafe { raw.cast::<ACE_HEADER>().read() };
+    let size = usize::from(header.AceSize);
     if !matches!(
       u32::from(header.AceType),
       ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE | SYSTEM_MANDATORY_LABEL_ACE_TYPE
-    ) || usize::from(header.AceSize) < SID_OFFSET + SID_HEADER
+    ) || size < SID_OFFSET + SID_HEADER
     {
       return Err(invalid("directory contains an unsupported ACL entry"));
     }
-    // SAFETY: The SID header is within the validated ACE; its second byte
-    // gives the length of the SID's trailing array of DWORD subauthorities.
-    let subauthority_count = unsafe { ace.sid().cast::<u8>().add(1).read() };
-    if usize::from(header.AceSize) < SID_OFFSET + SID_HEADER + usize::from(subauthority_count) * size_of::<u32>() {
+    if size > available || !size.is_multiple_of(size_of::<u32>()) {
+      return Err(invalid("directory ACE has an invalid size"));
+    }
+
+    let raw = raw.cast::<u8>();
+    let sid: PSID = raw.wrapping_add(SID_OFFSET).cast();
+    // SAFETY: The fixed part of the SID is within the validated ACE.
+    let count = unsafe { sid.cast::<u8>().add(offset_of!(SID, SubAuthorityCount)).read() };
+    // SAFETY: GetSidLengthRequired takes a count by value and reads no SID memory.
+    let sid_size = unsafe { GetSidLengthRequired(count) } as usize;
+    if SID_OFFSET + sid_size > size {
       return Err(invalid("directory contains a truncated SID"));
     }
-    // SAFETY: The full SID is contained in this ACE.
-    if unsafe { IsValidSid(ace.sid()) } == 0 {
+    // SAFETY: The complete, DWORD-aligned SID lies within the live ACE.
+    if unsafe { IsValidSid(sid) } == 0 {
       return Err(invalid("directory contains an invalid SID"));
     }
-    Ok(ace)
+    Ok(Ace {
+      raw,
+      header,
+      borrow: PhantomData,
+    })
   }
 }
 
-const SID_OFFSET: usize = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-const SID_HEADER: usize = 8;
+const SID_OFFSET: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+const SID_HEADER: usize = offset_of!(SID, SubAuthority);
 
 #[derive(Clone, Copy)]
 struct Ace<'a> {
-  raw: *const c_void,
+  raw: *mut u8,
+  header: ACE_HEADER,
   borrow: PhantomData<&'a ACL>,
 }
 
 impl Ace<'_> {
   fn header(self) -> ACE_HEADER {
-    // SAFETY: GetAce returned an aligned ACE owned by the borrowed ACL.
-    unsafe { self.raw.cast::<ACE_HEADER>().read() }
+    self.header
   }
 
   fn kind(self) -> u32 {
-    self.header().AceType.into()
+    self.header.AceType.into()
   }
 
   fn mask(self) -> u32 {
-    // SAFETY: All supported ACE variants have this layout up to the SID.
-    unsafe { (*self.raw.cast::<ACCESS_ALLOWED_ACE>()).Mask }
+    // SAFETY: The validated ACE has a DWORD-aligned mask before its SID.
+    let mask = unsafe { self.raw.add(offset_of!(ACCESS_ALLOWED_ACE, Mask)).cast::<[u8; 4]>().read() };
+    u32::from_ne_bytes(mask)
   }
 
   fn sid(self) -> PSID {
-    // SAFETY: All supported ACE variants store their SID at the same offset.
-    unsafe { self.raw.cast::<u8>().add(SID_OFFSET).cast_mut().cast() }
+    self.raw.wrapping_add(SID_OFFSET).cast()
   }
 }
 
@@ -410,7 +461,7 @@ impl FileAccess {
     // hold the requested access status and the one possible privilege.
     if unsafe {
       AccessCheck(
-        descriptor.raw,
+        descriptor.raw.as_ptr(),
         self.0.as_raw_handle(),
         desired,
         &raw const mapping,

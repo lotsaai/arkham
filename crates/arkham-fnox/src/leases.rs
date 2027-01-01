@@ -10,6 +10,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
+use fnox_core::FnoxError;
 use fnox_core::config::{Config, SecretConfig, find_local_config_walk_up};
 use fnox_core::lease::{DEFAULT_LEASE_DURATION, TempEnvGuard, load_backend_secrets, parse_duration, resolve_lease};
 use fnox_core::lease_backends::LeaseBackendConfig;
@@ -525,6 +526,15 @@ impl LeaseOwner {
         provider: name,
       });
     }
+    // Provider capabilities alone do not make the declaration writable. Reject
+    // a pinned source before the issuer or provider can rotate the live value.
+    let target = tokio::fs::OpenOptions::new().write(true).open(&file).await.map_err(|source| {
+      failed(FnoxError::ConfigWriteFailed {
+        path: file.clone(),
+        source,
+      })
+    })?;
+    drop(target);
     Ok(Writable { secret, file, provider })
   }
 }
@@ -788,6 +798,41 @@ mod tests {
       "ISSUER_TOKEN",
     );
     assert!(matches!(again, Err(Error::LeaseExists { .. })), "{again:?}");
+  }
+
+  #[cfg(windows)]
+  #[test_context(IsolatedHome)]
+  #[tokio::test]
+  async fn a_pinned_source_is_not_advertised_as_writable(_home: &mut IsolatedHome) {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_SHARE_READ: u32 = 1;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fnox.toml");
+    write(
+      &path,
+      "[providers.plain]\ntype = \"plain\"\n\n[secrets]\nISSUER_REFRESH = { provider = \"plain\", value = \"refresh-one\" }\n",
+    )
+    .unwrap();
+    let fnox = FnoxSource::open_from(dir.path()).unwrap().unwrap();
+    let owner = fnox.lease_owner(dir.path()).await.unwrap();
+    let pin = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+
+    let request = || LeaseRequest::CheckStore {
+      key: "ISSUER_REFRESH".into(),
+    };
+    let error = owner.execute(request()).await.unwrap_err();
+    assert!(matches!(
+      error,
+      Error::StoreSecret { source, .. }
+        if matches!(source.as_ref(), FnoxError::ConfigWriteFailed { source, .. }
+          if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+    ));
+
+    drop(pin);
+    assert!(matches!(owner.execute(request()).await.unwrap(), LeaseReply::CanStore));
   }
 
   #[test_context(IsolatedHome)]

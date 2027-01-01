@@ -187,7 +187,7 @@ impl HostSandboxes {
       let cert = scratch.path().join("ca.pem");
       std::fs::write(&cert, self.ca.cert_pem())?;
       let ca = SessionCa {
-        authority: &self.ca,
+        authority: self.ca.as_ref(),
         cert: &cert,
         source: CaKeySource::File(&self.ca_file),
       };

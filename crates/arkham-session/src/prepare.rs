@@ -390,11 +390,11 @@ async fn prepare_plan(
   };
   let mut env = Vec::new();
   for decoy in material.decoys {
-    set_env(&mut env, &decoy.env, decoy.value);
+    set_env(&mut env, &decoy.env, decoy.value)?;
   }
   #[cfg(windows)]
   for (name, value) in material.tool_env {
-    set_env(&mut env, name, value);
+    set_env(&mut env, name, value)?;
   }
   let workspace = root.to_path_buf();
   #[cfg(windows)]
@@ -944,9 +944,9 @@ mod tests {
   fn proxy_environment_names_are_filtered_case_insensitively() {
     let mut env = Vec::new();
     for name in ["HTTP_PROXY", "Https_Proxy", "all_proxy"] {
-      set_env(&mut env, name, "secret".to_string());
+      set_env(&mut env, name, "secret".to_string()).unwrap();
     }
-    set_env(&mut env, "NO_PROXY", "localhost".to_string());
+    set_env(&mut env, "NO_PROXY", "localhost".to_string()).unwrap();
     assert_eq!(env, vec![("NO_PROXY".to_string(), "localhost".to_string())]);
   }
 

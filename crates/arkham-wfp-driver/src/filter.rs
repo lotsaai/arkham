@@ -290,11 +290,18 @@ unsafe fn rewrite(
     }
     return;
   }
-  // SAFETY: Successful acquisition on CONNECT_REDIRECT returns a writable connect request.
+  if writable.is_null() {
+    // No buffer to apply or to inspect for earlier redirects. Deny the connection.
+    block(out);
+    return;
+  }
+  // SAFETY: On successful CONNECT_REDIRECT acquisition WFP provides a live,
+  // aligned, exclusively writable connect request; the pointer was checked above.
   let request = unsafe { &mut *writable.cast::<w::FWPS_CONNECT_REQUEST0>() };
   // SAFETY: The prior versions, if any, form a WFP-owned chain valid for this request.
   let action = unsafe { rewrite_request(request, &scope, handle, state, meta) };
-  // SAFETY: Every successful acquisition is completed by exactly one apply, changed or not.
+  // SAFETY: This is the exact buffer WFP returned; apply once even if unchanged,
+  // before the guard releases the classify handle.
   unsafe { w::FwpsApplyModifiedLayerData0(classify.0, writable, 0) };
   match action {
     Rewrite::Pass => (),

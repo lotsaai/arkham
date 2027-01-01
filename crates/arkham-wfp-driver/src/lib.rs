@@ -9,7 +9,7 @@ mod projection;
 mod scope;
 
 use arkham_wdk_sys as sys;
-use core::{cell::UnsafeCell, ptr};
+use core::{cell::UnsafeCell, ptr, ptr::NonNull};
 use sys as w;
 
 type Error = w::NTSTATUS;
@@ -49,7 +49,7 @@ const ACL: [u16; 16] = wide(b"D:P(A;;GA;;;SY)\0");
 const DEVICE_CLASS: w::GUID = filter::guid(0x8fc454bf, 0xe7be, 0x49f9, 0xa89c14059606679c);
 
 struct Driver {
-  device: w::PDEVICE_OBJECT,
+  device: Option<NonNull<w::_DEVICE_OBJECT>>,
   filters: filter::Filters,
   link: bool,
 }
@@ -63,7 +63,7 @@ static LIFECYCLE: Lifecycle = Lifecycle(UnsafeCell::new(None));
 impl Driver {
   const fn new() -> Self {
     Self {
-      device: ptr::null_mut(),
+      device: None,
       filters: filter::Filters::new(),
       link: false,
     }
@@ -71,7 +71,7 @@ impl Driver {
 
   /// # Safety
   /// `driver` must be the OS-provided driver object during DriverEntry at PASSIVE_LEVEL.
-  unsafe fn start(&mut self, driver: w::PDRIVER_OBJECT) -> Result<()> {
+  unsafe fn start(&mut self, driver: w::PDRIVER_OBJECT) -> Result<NonNull<w::_DEVICE_OBJECT>> {
     let mut device = ptr::null_mut();
     let mut name = DEVICE_NAME;
     let mut dos = DOS_NAME;
@@ -89,15 +89,16 @@ impl Driver {
         &DEVICE_CLASS,
         &mut device,
       ))?;
-      self.device = device;
+      let device = NonNull::new(device).ok_or(w::AK_NOT_READY)?;
+      self.device = Some(device);
       check(w::IoCreateSymbolicLink(&mut unicode(&mut dos), &mut unicode(&mut name)))?;
       self.link = true;
-      self.filters.start(device)?;
+      self.filters.start(device.as_ptr())?;
       scope::register_notification()?;
       // Publish the control device so CONFIGURE can return the actual Filter
       // Manager startup error. It refuses activation until projection is ready.
       minifilter::start(driver);
-      Ok(())
+      Ok(device)
     }
   }
 
@@ -112,9 +113,8 @@ impl Driver {
         self.link = false;
       }
       self.filters.rollback()?;
-      if !self.device.is_null() {
-        w::IoDeleteDevice(self.device);
-        self.device = ptr::null_mut();
+      if let Some(device) = self.device.take() {
+        w::IoDeleteDevice(device.as_ptr());
       }
     }
     Ok(())
@@ -243,23 +243,26 @@ unsafe extern "C" fn driver_entry(driver: w::PDRIVER_OBJECT, _: w::PUNICODE_STRI
   unsafe { scope::initialize() };
   let mut active = Driver::new();
   // SAFETY: DriverEntry runs at PASSIVE_LEVEL with the live driver object.
-  if let Err(status) = unsafe { active.start(driver) } {
-    // SAFETY: Startup failed before the device was ever marked initialized.
-    if unsafe { active.rollback() }.is_ok() {
-      return status;
+  let device = match unsafe { active.start(driver) } {
+    Ok(device) => device,
+    Err(status) => {
+      // SAFETY: Startup failed before the device was ever marked initialized.
+      if unsafe { active.rollback() }.is_ok() {
+        return status;
+      }
+      // WFP could not confirm callback removal. Returning an error would free
+      // executable callbacks. Retain the driver, with no usable control device,
+      // until reboot. The service cannot register a sandbox using this image.
+      // SAFETY: DriverEntry is the slot's sole writer.
+      unsafe { LIFECYCLE.0.get().write(Some(active)) };
+      return w::AK_SUCCESS;
     }
-    // WFP could not confirm callback removal. Returning an error would free
-    // executable callbacks. Retain the driver, with no usable control device,
-    // until reboot. The service cannot register a sandbox using this image.
-    // SAFETY: DriverEntry is the slot's sole writer.
-    unsafe { LIFECYCLE.0.get().write(Some(active)) };
-    return w::AK_SUCCESS;
-  }
-  let device = active.device;
-  // SAFETY: Publish lifecycle ownership before permitting any new IRPs.
+  };
+  // SAFETY: Startup returned the live device. Publish lifecycle ownership
+  // before clearing its initialization flag and permitting any new IRPs.
   unsafe {
     LIFECYCLE.0.get().write(Some(active));
-    (*device).Flags &= !w::DO_DEVICE_INITIALIZING;
+    (*device.as_ptr()).Flags &= !w::DO_DEVICE_INITIALIZING;
   }
   w::AK_SUCCESS
 }
