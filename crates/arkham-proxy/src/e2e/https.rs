@@ -174,14 +174,12 @@ async fn tls_through_splice_leaves_fake_untouched() {
 }
 
 #[tokio::test]
-async fn refused_granted_name_forwards_the_decoy_to_the_captured_address() {
+async fn failed_granted_dial_forwards_the_decoy_to_the_captured_address() {
   install_crypto_provider();
   let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let port = local_addr(&stub).port();
-  let unavailable = IpAddr::from([127, 0, 0, 2]);
-  // Reserve the independently resolved address without listening on it.
-  let refused = tokio::net::TcpSocket::new_v4().unwrap();
-  refused.bind(SocketAddr::new(unavailable, port)).unwrap();
+  // TCP rejects multicast immediately; Darwin drops SYNs to bound sockets that aren't listening.
+  let unavailable = IpAddr::from([224, 0, 0, 1]);
   let ca = CertAuthority::generate().unwrap();
   let cert = ca.generate_domain_cert("localhost").unwrap();
   let acceptor = TlsAcceptor::from(Arc::new(stub_server_config(&cert.server_config, Alpn::Http1)));
