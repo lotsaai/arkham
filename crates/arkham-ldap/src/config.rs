@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use arkham_config::{ConnectionRule, GuestTlsMode, RootCert, TlsRow, apply_guest_tls};
+use arkham_config::{ConnectionRule, GuestTlsMode, Material, MaterialAccess, RootCert, TlsRow, apply_guest_tls};
 use percent_encoding::percent_decode_str;
 use secrecy::{ExposeSecret as _, SecretString};
 use url::Url;
@@ -44,9 +44,9 @@ pub(crate) struct LdapScope {
   /// `StartTLS` uses it after the upgrade; LDAPS uses it on connect.
   pub(crate) root_cert: Option<RootCert>,
   /// PEM client certificate for upstream mTLS, when the real string names one.
-  pub(crate) client_cert: Option<PathBuf>,
+  pub(crate) client_cert: Option<Material>,
   /// PEM client key for upstream mTLS, when the real string names one.
-  pub(crate) client_key: Option<PathBuf>,
+  pub(crate) client_key: Option<Material>,
   /// How the guest leg treats client certificates (rule table, not the URL).
   pub(crate) guest_tls: GuestTlsMode,
 }
@@ -131,13 +131,13 @@ impl LdapUri {
 
 /// Trust and identity from one string's query. Both schemes may carry it:
 /// `ldaps://` verifies on connect, and `ldap://` verifies after `StartTLS`.
-struct LdapTls {
-  root_cert: Option<RootCert>,
-  client_cert: Option<PathBuf>,
-  client_key: Option<PathBuf>,
+struct LdapTls<'a> {
+  root_cert: Option<&'a str>,
+  client_cert: Option<&'a str>,
+  client_key: Option<&'a str>,
 }
 
-fn ldap_tls(uri: &LdapUri) -> Result<LdapTls> {
+fn ldap_tls(uri: &LdapUri) -> Result<LdapTls<'_>> {
   let mut root_cert = None;
   let mut client_cert = None;
   let mut client_key = None;
@@ -150,23 +150,19 @@ fn ldap_tls(uri: &LdapUri) -> Result<LdapTls> {
         if value.is_empty() {
           return Err(Error::EmptyMaterial { key: "sslrootcert" });
         }
-        root_cert = Some(if value == "system" {
-          RootCert::System
-        } else {
-          RootCert::Path(PathBuf::from(value))
-        });
+        root_cert = Some(value.as_str());
       }
       "sslcert" => {
         if value.is_empty() {
           return Err(Error::EmptyMaterial { key: "sslcert" });
         }
-        client_cert = Some(PathBuf::from(value));
+        client_cert = Some(value.as_str());
       }
       "sslkey" => {
         if value.is_empty() {
           return Err(Error::EmptyMaterial { key: "sslkey" });
         }
-        client_key = Some(PathBuf::from(value));
+        client_key = Some(value.as_str());
       }
       _ => return Err(Error::UnknownQuery { key: key.clone() }),
     }
@@ -188,7 +184,16 @@ impl LdapScope {
   ///
   /// Either string is not an `ldap://` or `ldaps://` connection string, or
   /// its query breaks the ldap law above.
+  #[cfg(test)]
   pub(crate) fn from_strings(fake: &str, real: &str) -> Result<Self> {
+    Self::from_strings_with(fake, real, |path, _| Ok(Material::File(path)))
+  }
+
+  fn from_strings_with(
+    fake: &str,
+    real: &str,
+    upstream_material: impl Fn(PathBuf, MaterialAccess) -> Result<Material, Box<arkham_config::Error>>,
+  ) -> Result<Self> {
     let downstream = fake.parse::<LdapUri>()?;
     let upstream = real.parse::<LdapUri>()?;
     ldap_tls(&downstream)?;
@@ -197,6 +202,16 @@ impl LdapScope {
       client_cert,
       client_key,
     } = ldap_tls(&upstream)?;
+    let certificate = |path: &str| upstream_material(PathBuf::from(path), MaterialAccess::Public);
+    let root_cert = match root_cert {
+      None => None,
+      Some("system") => Some(RootCert::System),
+      Some(path) => Some(RootCert::Source(certificate(path)?)),
+    };
+    let client_cert = client_cert.map(certificate).transpose()?;
+    let client_key = client_key
+      .map(|path| upstream_material(PathBuf::from(path), MaterialAccess::Private))
+      .transpose()?;
     Ok(Self {
       is_downstream_tls: downstream.tls,
       downstream: downstream.leg(),
@@ -228,7 +243,9 @@ impl LdapRoute {
   /// Returns an error when either string fails the law above, or when a
   /// `tls` row states what only the real string may state.
   pub(crate) fn parse(rule: &ConnectionRule) -> Result<Self> {
-    let mut scope = LdapScope::from_strings(rule.fake(), rule.real().expose_secret())?;
+    let mut scope = LdapScope::from_strings_with(rule.fake(), rule.real().expose_secret(), |path, access| {
+      rule.upstream_material(path, access)
+    })?;
     scope.guest_tls = apply_guest_tls(rule.rule()).map_err(|row| match row {
       TlsRow::Mismatch { key, env } => Error::TlsEnvMismatch { key, env },
       TlsRow::Identity => Error::Identity,
@@ -243,10 +260,11 @@ impl LdapRoute {
 
 #[cfg(test)]
 mod tests {
+  use std::cell::RefCell;
   use std::collections::BTreeMap;
   use std::path::PathBuf;
 
-  use arkham_config::{AppConfig, GuestTlsMode, HostTlsCfg, RootCert, SandboxDecoys, resolve};
+  use arkham_config::{AppConfig, GuestTlsMode, Held, HostTlsCfg, Material, MaterialAccess, RootCert, SandboxDecoys, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use pretty_assertions::assert_eq;
 
@@ -339,8 +357,34 @@ mod tests {
       "ldap://cn%3Ddir:real@ldap.internal:389?sslrootcert=system&sslcert=/c.pem&sslkey=/c.key", // betterleaks:allow
     );
     assert_eq!(scope.root_cert, Some(RootCert::System));
-    assert_eq!(scope.client_cert, Some(PathBuf::from("/c.pem")));
-    assert_eq!(scope.client_key, Some(PathBuf::from("/c.key")));
+    assert_eq!(scope.client_cert, Some(Material::File(PathBuf::from("/c.pem"))));
+    assert_eq!(scope.client_key, Some(Material::File(PathBuf::from("/c.key"))));
+  }
+
+  #[test]
+  fn starttls_resolves_only_effective_upstream_paths() {
+    let paths = RefCell::new(Vec::new());
+    let scope = LdapScope::from_strings_with(
+      "ldap://cn%3Ddir:fake@ldap.internal?sslrootcert=guest.pem", // betterleaks:allow
+      "ldap://cn%3Ddir:real@ldap.internal?sslrootcert=old.pem&sslrootcert=system&sslcert=client%20cert.pem&sslkey=client.key", // betterleaks:allow
+      |path, access| {
+        let name = path.to_string_lossy().into_owned();
+        let held = Held::new(name, vec![1]);
+        paths.borrow_mut().push((path, access));
+        Ok(Material::Held(held))
+      },
+    )
+    .unwrap();
+    assert_eq!(
+      paths.into_inner(),
+      [
+        (PathBuf::from("client cert.pem"), MaterialAccess::Public),
+        (PathBuf::from("client.key"), MaterialAccess::Private),
+      ]
+    );
+    assert_eq!(scope.root_cert, Some(RootCert::System));
+    assert!(matches!(scope.client_cert, Some(Material::Held(cert)) if cert.name() == "client cert.pem"));
+    assert!(matches!(scope.client_key, Some(Material::Held(key)) if key.name() == "client.key"));
   }
 
   #[test]

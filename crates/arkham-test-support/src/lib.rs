@@ -47,8 +47,10 @@ impl Drop for EnvLock {
 }
 
 /// Variables pointed into the private home.
-const HOME_VARS: [(&str, &str); 6] = [
+const HOME_VARS: &[(&str, &str)] = &[
   ("HOME", ""),
+  #[cfg(windows)]
+  ("USERPROFILE", ""),
   ("XDG_CONFIG_HOME", ".config"),
   ("XDG_STATE_HOME", ".local/state"),
   ("XDG_DATA_HOME", ".local/share"),
@@ -59,8 +61,8 @@ const HOME_VARS: [(&str, &str); 6] = [
 /// Variables removed for the duration of the test.
 const CLEARED_VARS: [&str; 4] = ["ARKHAM_CONFIG", "FNOX_CONFIG_DIR", "KUBECONFIG", "TALOSCONFIG"];
 
-/// Isolated process environment: `HOME`, the XDG directories and `JJ_CONFIG`
-/// point into a fresh temporary directory, and `ARKHAM_CONFIG`,
+/// Isolated process environment: `HOME`, Windows' `USERPROFILE`, the XDG
+/// directories and `JJ_CONFIG` point into a fresh temporary directory, and `ARKHAM_CONFIG`,
 /// `FNOX_CONFIG_DIR`, `KUBECONFIG` and `TALOSCONFIG` are unset. Holds a
 /// process-wide lock for its whole lifetime, so contexts never overlap. The
 /// previous values are restored when the context ends.
@@ -88,7 +90,7 @@ impl AsyncTestContext for IsolatedHome {
     let lock = EnvLock::acquire();
     let dir = TempDir::new().expect("create isolated home");
     let mut saved = Vec::with_capacity(HOME_VARS.len() + CLEARED_VARS.len());
-    for (name, relative) in HOME_VARS {
+    for &(name, relative) in HOME_VARS {
       saved.push((name, env::var_os(name)));
       let value = if relative.is_empty() {
         dir.path().to_path_buf()
@@ -133,15 +135,18 @@ mod tests {
 
   #[test]
   fn the_environment_is_private_inside_and_restored_after() {
-    let before: Vec<_> = ["HOME", "XDG_CONFIG_HOME", "ARKHAM_CONFIG"].map(env::var_os).into();
+    let vars = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "ARKHAM_CONFIG"];
+    let before = vars.map(env::var_os);
 
     let ctx = <IsolatedHome as TestContext>::setup();
     assert_eq!(env::var_os("HOME").as_deref(), Some(ctx.path().as_os_str()));
+    #[cfg(windows)]
+    assert_eq!(env::home_dir().as_deref(), Some(ctx.path()));
     assert_eq!(env::var_os("XDG_CONFIG_HOME"), Some(ctx.path().join(".config").into_os_string()));
     assert!(env::var_os("ARKHAM_CONFIG").is_none());
     TestContext::teardown(ctx);
 
-    let after: Vec<_> = ["HOME", "XDG_CONFIG_HOME", "ARKHAM_CONFIG"].map(env::var_os).into();
+    let after = vars.map(env::var_os);
     assert_eq!(before, after);
   }
 }

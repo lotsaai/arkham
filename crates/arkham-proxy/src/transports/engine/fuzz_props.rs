@@ -413,7 +413,7 @@ proptest! {
     let _ = m.must_close();
   }
 
-  /// Crash resistance, SNI: arbitrary bytes never panic the ClientHello
+  /// Crash resistance, SNI: arbitrary bytes never panic the `ClientHello`
   /// walker.
   #[test]
   fn prop_sni_arbitrary_no_panic(data in proptest::collection::vec(any::<u8>(), 0..1024)) {

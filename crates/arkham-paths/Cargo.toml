@@ -7,5 +7,8 @@ license = "Apache-2.0"
 repository = "https://github.com/casualjim/arkham"
 publish = false
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [lints]
 workspace = true

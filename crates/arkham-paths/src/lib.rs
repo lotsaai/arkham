@@ -1,5 +1,9 @@
 //! Host-path expansion, normalization, and translation.
 
+mod file_identity;
+
+pub use file_identity::FileIdentity;
+
 /// One generated mount: host path, translated container path, read-only flag.
 #[derive(Clone, Debug)]
 pub struct Mount {

@@ -8,4 +8,4 @@ cargo fetch --locked
 mise run --force build:debug
 mise run --force build:plugins
 # The test binaries test:rust runs, built the way it builds them.
-cargo nextest list --locked --cargo-quiet --workspace --exclude arkham-ebpf-programs --list-type binaries-only
+bash "$(dirname "$0")/cargo-workspace.sh" nextest list --locked --cargo-quiet --list-type binaries-only

@@ -43,14 +43,12 @@ pub struct Selection {
   pub registry: Registry,
 }
 
-/// fnox-declared names nothing covers: not registry-selected, not
-/// passthrough, and not fnox's own provider wiring (which the proxy forwards
-/// itself). A pure relation over a declared set owned by neither this module
-/// nor its callers, so it stays free and directly testable.
-fn uncovered_names(declared: &BTreeSet<String>, selected: &[String], passthrough: &[String]) -> Vec<String> {
+/// fnox-declared names not covered by a decoy, passthrough, or fnox's own
+/// provider wiring (which the proxy forwards itself).
+fn uncovered_names(declared: &BTreeSet<String>, selected: &[Decoy], passthrough: &[String]) -> Vec<String> {
   declared
     .iter()
-    .filter(|name| !selected.contains(name) && !passthrough.contains(name) && !FNOX_ENV.contains(&name.as_str()))
+    .filter(|name| !selected.iter().any(|decoy| &decoy.env == *name) && !passthrough.contains(name) && !FNOX_ENV.contains(&name.as_str()))
     .cloned()
     .collect()
 }
@@ -107,11 +105,9 @@ impl Selection {
     })
   }
 
-  /// Select every fnox-declared name the registry knows, with the decoy
-  /// `decoys` holds for it. A name whose real value is known, from its token
-  /// rule or from `reals`, takes a decoy fitted to that value's length, so
-  /// every holder of the secret, the grant included, gets the one decoy.
-  /// Any other name keeps its registry shape under its rule's pattern.
+  /// Select decoys for resolved connection and host-scoped token rules, plus
+  /// fnox-declared names the registry knows. Connection strings use the
+  /// stated fake verbatim; token rules use the sandbox table shared with grants.
   ///
   /// # Errors
   ///
@@ -123,22 +119,45 @@ impl Selection {
     reals: &HashMap<String, String>,
     decoys: &mut SandboxDecoys,
   ) -> Result<Vec<Decoy>> {
-    let Some(fnox) = self.fnox.as_ref() else { return Ok(Vec::new()) };
-    selected_envs(Some(fnox), &self.registry)
-      .into_iter()
-      .map(|env| {
-        let rule = rules.values().find(|rule| rule.env == env);
+    let mut selected = Vec::new();
+    let mut covered = BTreeSet::new();
+    for rule in rules.values() {
+      let env = rule.env.as_str();
+      let Some(value) = rule.value.as_ref() else { continue };
+      if rule.is_connection_string(claimed) {
+        if rule.real.is_some() && covered.insert(env) {
+          selected.push(Decoy {
+            env: env.to_owned(),
+            value: value.expose_secret().to_owned(),
+          });
+        }
+      } else if !rule.is_ssh() && !rule.allow.is_empty() && covered.insert(env) {
+        let value = self.decoy_for(env, Some(rule), &rule.origin, claimed, reals, decoys)?;
+        selected.push(Decoy {
+          env: env.to_owned(),
+          value,
+        });
+      }
+    }
+
+    if let Some(fnox) = &self.fnox {
+      for env in fnox.declared() {
+        if covered.contains(env.as_str()) || self.registry.lookup(env).is_none() {
+          continue;
+        }
+        let rule = rules.values().find(|rule| rule.env == *env);
         let declared;
         let origin = if let Some(rule) = rule {
           &rule.origin
         } else {
-          declared = fnox.origin(&env)?;
+          declared = fnox.origin(env)?;
           &declared
         };
-        let value = self.decoy_for(&env, rule, origin, claimed, reals, decoys)?;
-        Ok(Decoy { value, env })
-      })
-      .collect()
+        let value = self.decoy_for(env, rule, origin, claimed, reals, decoys)?;
+        selected.push(Decoy { env: env.clone(), value });
+      }
+    }
+    Ok(selected)
   }
 
   /// The decoy [`Selection::select`] gives one name.
@@ -177,12 +196,11 @@ impl Selection {
   /// fnox-declared names no rule, passthrough, or provider wiring covers.
   /// Never prints values.
   #[must_use]
-  pub fn coverage_warning(&self, passthrough: &[String]) -> Option<String> {
-    let selected = selected_envs(self.fnox.as_ref(), &self.registry);
+  pub fn coverage_warning(&self, selected: &[Decoy], passthrough: &[String]) -> Option<String> {
     let uncovered = self
       .fnox
       .as_ref()
-      .map_or_default(|fnox| uncovered_names(fnox.declared(), &selected, passthrough));
+      .map_or_default(|fnox| uncovered_names(fnox.declared(), selected, passthrough));
     uncovered_warning(&uncovered)
   }
 
@@ -304,7 +322,11 @@ mod tests {
       "DISPLAY".to_string(),
       "FNOX_PROFILE".to_string(),
     ]);
-    let uncovered = uncovered_names(&declared, &["GITHUB_TOKEN".to_string()], &["WAYLAND_DISPLAY".to_string()]);
+    let selected = [Decoy {
+      env: "GITHUB_TOKEN".to_string(),
+      value: "decoy".to_string(),
+    }];
+    let uncovered = uncovered_names(&declared, &selected, &["WAYLAND_DISPLAY".to_string()]);
     assert_eq!(uncovered, vec!["DISPLAY".to_string()]);
     let warning = uncovered_warning(&["B".to_string(), "A".to_string()]).unwrap();
     assert!(warning.contains("A, B"), "{warning}");
@@ -399,14 +421,72 @@ mod tests {
   }
 
   #[test]
-  fn environment_decoy_is_the_grant_fake_at_the_real_value_length() {
+  fn resolved_connections_export_only_the_stated_fake_even_for_registry_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let fnox_path = dir.path().join("fnox.toml");
+    std::fs::write(
+      &fnox_path,
+      r#"
+[providers.plain]
+type = "plain"
+
+[secrets.GITHUB_TOKEN]
+provider = "plain"
+value = "placeholder"
+"#,
+    )
+    .unwrap();
+    let fnox = FnoxSource::open_from(dir.path()).unwrap().unwrap();
+    assert!(fnox.declared().contains("GITHUB_TOKEN"));
+    let selection = Selection {
+      fnox: Some(fnox),
+      registry: Registry::load(None).unwrap(),
+    };
+    let rules: BTreeMap<String, RuleCfg> = toml_edit::de::from_str(
+      r#"
+[database]
+env = "DATABASE_URL"
+value = "postgres://fake@localhost/app?sslmode=disable"
+real = "postgres://private@localhost/app"
+
+[redis]
+env = "GITHUB_TOKEN"
+value = "redis://fake@localhost/0"
+real = "redis://private@localhost/0"
+
+[missing]
+env = "UNRESOLVED_URL"
+value = "redis://fake@localhost/1"
+"#,
+    )
+    .unwrap();
+    let mut decoys = SandboxDecoys::new(dir.path().to_path_buf());
+    let selected = selection
+      .select(&rules, &["postgres", "redis"], &HashMap::new(), &mut decoys)
+      .unwrap();
+    let env: Vec<_> = selected
+      .iter()
+      .filter(|decoy| rules.values().any(|rule| rule.env == decoy.env))
+      .map(|decoy| (decoy.env.as_str(), decoy.value.as_str()))
+      .collect();
+    assert_eq!(
+      env,
+      [
+        ("DATABASE_URL", "postgres://fake@localhost/app?sslmode=disable"),
+        ("GITHUB_TOKEN", "redis://fake@localhost/0"),
+      ]
+    );
+  }
+
+  #[test]
+  fn unregistered_token_environment_decoy_matches_the_grant_fake() {
     const REAL: &str = "sk-ant-api03-real-value"; // betterleaks:allow
     let mut rule: RuleCfg = toml_edit::de::from_str(&format!(
-      "env = \"ANTHROPIC_API_KEY\"\nvalue = \"{REAL}\"\nallow = [\"https://api.anthropic.com\"]\npattern = \"sk-ant-api03-{{hex:8}}\"\n"
+      "env = \"CUSTOM_TEST_TOKEN\"\nvalue = \"{REAL}\"\nallow = [\"https://example.test\"]\npattern = \"sk-ant-api03-{{hex:8}}\"\n"
     ))
     .unwrap();
     rule.origin = fixture_origin();
-    let rules = BTreeMap::from([("anthropic".to_string(), rule.clone())]);
+    let rules = BTreeMap::from([("custom".to_string(), rule)]);
     let config = AppConfig {
       proxy: ProxyCfg {
         listen: "127.0.0.1:0".parse().unwrap(),
@@ -421,7 +501,7 @@ mod tests {
         resolve: BTreeMap::new(),
       },
       workspace: WorkspaceCfg::default(),
-      rules: rules.clone(),
+      rules,
       plugins: BTreeMap::new(),
       tools: BTreeMap::new(),
     };
@@ -438,11 +518,14 @@ mod tests {
       fnox: None,
       registry: Registry::load(None).unwrap(),
     };
-    let value = selection
-      .decoy_for("ANTHROPIC_API_KEY", Some(&rule), &rule.origin, &[], &HashMap::new(), &mut decoys)
-      .unwrap();
+    let selected = selection.select(&config.rules, &[], &HashMap::new(), &mut decoys).unwrap();
+    let [decoy] = selected.as_slice() else {
+      panic!("expected one token decoy, got {selected:?}");
+    };
 
-    assert_eq!(&value, grant_fake);
-    assert_eq!(value.len(), REAL.len(), "{value}");
+    assert_eq!(decoy.env, "CUSTOM_TEST_TOKEN");
+    assert_eq!(&decoy.value, grant_fake);
+    assert_ne!(decoy.value, REAL);
+    assert_eq!(decoy.value.len(), REAL.len());
   }
 }

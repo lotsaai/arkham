@@ -10,6 +10,8 @@ mod daemon;
 mod escalation;
 #[cfg(target_os = "linux")]
 mod host;
+#[cfg(windows)]
+mod windows_host;
 
 use std::env::{current_dir, temp_dir};
 use std::fs::remove_dir_all;
@@ -168,7 +170,10 @@ async fn runtime_main() -> eyre::Result<()> {
     Command::Rules(args) => args.run(&cli, arkham_version).await?,
     Command::Config(args) => args.run(&cli, arkham_version).await?,
     Command::Registry(args) => args.run(&cli, arkham_version).await?,
+    #[cfg(not(windows))]
     Command::Agent(args) => args.run(&cli, arkham_version).await?,
+    #[cfg(windows)]
+    Command::Agent(args) => windows_host::agent(args).await?,
     Command::Daemon(args) => args.run(&cli, arkham_version).await?,
     Command::Request(args) => args.run(&cli, arkham_version).await?,
     Command::Approve(args) => args.run(&cli, arkham_version).await?,
@@ -186,19 +191,23 @@ fn generation_registry() -> eyre::Result<arkham_config::Registry> {
   )?)
 }
 
-/// `arkham serve`: bind the explicit listener and the Unix-socket PROXY
-/// handoff, then run the selected capture backend alongside them.
+fn validate_capture_args(args: &ServeArgs) -> eyre::Result<()> {
+  match args.proxy_backend {
+    ProxyBackend::Ebpf if !cfg!(target_os = "linux") => eyre::bail!("--proxy-backend ebpf is only supported on Linux"),
+    ProxyBackend::Ebpf if args.ebpf_cgroup.is_none() => eyre::bail!("--ebpf-cgroup is required for --proxy-backend ebpf"),
+    _ => Ok(()),
+  }
+}
+
+/// `arkham serve`: bind the explicit listener, the Unix-socket PROXY
+/// handoff on Unix, and the selected capture backend.
 async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
-  #[cfg(not(target_os = "linux"))]
-  if args.proxy_backend != ProxyBackend::None {
-    eyre::bail!("transparent capture (--proxy-backend) is only supported on Linux");
-  }
-  // No default cgroup: attaching to the root cgroup would capture every
-  // process on the machine, arkham's own upstream dials included.
-  if args.proxy_backend == ProxyBackend::Ebpf && args.ebpf_cgroup.is_none() {
-    eyre::bail!("--ebpf-cgroup is required for --proxy-backend ebpf");
-  }
+  validate_capture_args(&args)?;
   let (config, workspace) = arkham_config::load(cli, Some(&args.proxy))?;
+  #[cfg(windows)]
+  if config.proxy.handoff_socket.is_some() || config.proxy.handoff_uid.is_some() {
+    eyre::bail!("the authenticated Unix-socket handoff is only supported on Unix");
+  }
   let root = match &workspace {
     Some(ws) => ws.root().to_path_buf(),
     None => current_dir()?,
@@ -215,17 +224,7 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
   // the CA it signs with, so the decoys clients hold stay the same across
   // restarts.
   let ca = arkham_pki::load_or_generate(&ca_path(&config.proxy)?)?;
-  let project = SandboxStore::open(&config.proxy)?.process_project()?;
-  // Decoy twins only matter inside a sandbox; serve holds its grants in
-  // memory and drops the twins once preparation wrote them.
-  let scratch = temp_dir().join(format!("arkham-serve-{}", process::id()));
-  let prepared = Box::pin(prepare_process(&root, config, &scratch, &project, &ca, &claimed_schemes())).await;
-  if let Err(err) = remove_dir_all(&scratch)
-    && err.kind() != ErrorKind::NotFound
-  {
-    return Err(err.into());
-  }
-  let Registration { resolved, leases } = prepared?;
+  let Registration { resolved, leases } = prepare_serve_registration(&root, config, &ca).await?;
   if let Some(ws) = &workspace {
     tracing::info!(
       root = %ws.root().display(),
@@ -237,24 +236,38 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
     tracing::debug!("no workspace root, global config only");
   }
   let listen_addr = resolved.proxy.listen;
+  #[cfg(unix)]
   let (handoff_path, handoff_uid) = resolve_handoff_endpoint(&resolved.proxy)?;
   let grant_count = resolved.grants.len() + resolved.connections.len();
   let state = Arc::new(ProxyState::new(resolved, &ca, PROTOCOLS)?.with_leases(leases).await?);
   // Bind before capture side effects.
   let listener = arkham_proxy::bind_explicit(listen_addr).await?;
   let listen_addr = listener.local_addr()?;
+  #[cfg(unix)]
   let handoff = bind_handoff_listener(&handoff_path, handoff_uid).await?;
   if !listen_addr.ip().is_loopback() {
     tracing::warn!(listen = %listen_addr, "listening on a non-loopback address: anyone reaching this port can trigger real-secret substitution");
   }
-  let announce = || {
-    tracing::info!(
-      listen = %listen_addr,
-      handoff = %handoff_path.display(),
-      uid = handoff_uid,
-      grants = grant_count,
-      "serving"
-    );
+  let run_proxy = |state| async move {
+    #[cfg(unix)]
+    {
+      tracing::info!(
+        listen = %listen_addr,
+        handoff = %handoff_path.display(),
+        uid = handoff_uid,
+        grants = grant_count,
+        "serving"
+      );
+      tokio::join!(
+        arkham_proxy::serve(listener, Arc::clone(&state)),
+        arkham_proxy::serve_handoff(handoff, state),
+      );
+    }
+    #[cfg(windows)]
+    {
+      tracing::info!(listen = %listen_addr, grants = grant_count, "serving");
+      arkham_proxy::serve(listener, state).await;
+    }
   };
   #[cfg(target_os = "linux")]
   if args.proxy_backend == ProxyBackend::Ebpf {
@@ -265,32 +278,36 @@ async fn serve(cli: &Cli, args: ServeArgs) -> eyre::Result<()> {
     let capture = std::sync::Arc::clone(&state);
     let bypass = args.ebpf_bypass.clone();
     let bypass_file = args.ebpf_bypass_file.clone();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    return with_capture(
-      async move {
-        if ready_rx.await.is_err() {
-          // The capture task owns startup errors; with_capture reports its result.
-          return std::future::pending().await;
-        }
-        announce();
-        serve_explicit_and_handoff(listener, handoff, state).await;
-        Ok(())
-      },
-      "eBPF",
-      async move {
-        arkham_ebpf::run_ebpf(capture, cgroup, bypass, bypass_file, Some(ready_tx))
-          .await
-          .map_err(eyre::Report::from)
-      },
-      async { tokio::signal::ctrl_c().await.map_err(Into::into) },
-    )
+    return with_ready_capture(run_proxy(state), "eBPF", |ready| async move {
+      arkham_ebpf::run_ebpf(capture, cgroup, bypass, bypass_file, Some(ready))
+        .await
+        .map_err(eyre::Report::from)
+    })
     .await;
   }
-  announce();
-  serve_explicit_and_handoff(listener, handoff, state).await;
+  run_proxy(state).await;
   Ok(())
 }
 
+async fn prepare_serve_registration(
+  root: &Path,
+  config: arkham_config::AppConfig,
+  ca: &arkham_pki::CertAuthority,
+) -> eyre::Result<Registration> {
+  let project = SandboxStore::open(&config.proxy)?.process_project()?;
+  // Decoy twins only matter inside a sandbox; serve holds its grants in
+  // memory and drops the twins once preparation wrote them.
+  let scratch = temp_dir().join(format!("arkham-serve-{}", process::id()));
+  let prepared = Box::pin(prepare_process(root, config, &scratch, &project, ca, &claimed_schemes())).await;
+  if let Err(err) = remove_dir_all(&scratch)
+    && err.kind() != ErrorKind::NotFound
+  {
+    return Err(err.into());
+  }
+  Ok(prepared?)
+}
+
+#[cfg(unix)]
 fn resolve_handoff_endpoint(proxy: &arkham_config::ProxyCfg) -> eyre::Result<(PathBuf, u32)> {
   let path = proxy
     .handoff_socket
@@ -301,6 +318,7 @@ fn resolve_handoff_endpoint(proxy: &arkham_config::ProxyCfg) -> eyre::Result<(Pa
   Ok((path, uid))
 }
 
+#[cfg(unix)]
 async fn bind_handoff_listener(path: &Path, uid: u32) -> eyre::Result<arkham_proxy::HandoffListener> {
   if let Some(parent) = path.parent() {
     std::fs::create_dir_all(parent)?;
@@ -308,18 +326,31 @@ async fn bind_handoff_listener(path: &Path, uid: u32) -> eyre::Result<arkham_pro
   Ok(arkham_proxy::bind_handoff(path, uid).await?)
 }
 
-/// Serve the explicit TCP listener and the authenticated Unix-socket handoff
-/// together. Either future running forever is the process; they stop together
-/// when the process exits.
-async fn serve_explicit_and_handoff(
-  listener: arkham_proxy::RamaTcpListener,
-  handoff: arkham_proxy::HandoffListener,
-  state: std::sync::Arc<arkham_proxy::ProxyState>,
-) {
-  tokio::join!(
-    arkham_proxy::serve(listener, std::sync::Arc::clone(&state)),
-    arkham_proxy::serve_handoff(handoff, state),
-  );
+#[cfg(target_os = "linux")]
+async fn with_ready_capture<S, C>(
+  service: S,
+  name: &'static str,
+  capture: impl FnOnce(tokio::sync::oneshot::Sender<()>) -> C,
+) -> eyre::Result<()>
+where
+  S: Future<Output = ()>,
+  C: Future<Output = eyre::Result<()>> + Send + 'static,
+{
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+  with_capture(
+    async move {
+      if ready_rx.await.is_err() {
+        // with_capture reports the backend's actual startup error.
+        return std::future::pending().await;
+      }
+      service.await;
+      Ok(())
+    },
+    name,
+    capture(ready_tx),
+    async { tokio::signal::ctrl_c().await.map_err(Into::into) },
+  )
+  .await
 }
 
 /// Serve the explicit listener while a capture backend runs beside it, failing
@@ -329,7 +360,7 @@ async fn serve_explicit_and_handoff(
 /// instead of silently degrading to explicit-proxy only. The signal handler
 /// lives here, at process level, never inside the capture task: aborting the
 /// task is what runs its teardown, and every backend has host state to unwind.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 async fn with_capture<F, S, Q>(service: S, name: &'static str, capture: F, shutdown: Q) -> eyre::Result<()>
 where
   F: Future<Output = eyre::Result<()>> + Send + 'static,
@@ -345,10 +376,12 @@ where
     },
     result = service => {
       handle.abort();
+      let _ = handle.await;
       result
     },
     result = shutdown => {
       handle.abort();
+      let _ = handle.await;
       result
     }
   }

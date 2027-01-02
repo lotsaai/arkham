@@ -17,15 +17,13 @@ use crate::Result;
 /// target tree. The project is the code-workspace root that contains that
 /// path. A registered root is the ceiling and the fallback when no marker
 /// is found. A fnox file does not choose the root. The result contains the
-/// canonical path and is never `/`. When that root is the user's home
+/// canonical path and is never the filesystem root. When it is the user's home
 /// directory, nothing from home is enlisted and the result is the private
 /// session directory.
 #[must_use]
 pub fn project_root(start: &Path, registered: &[PathBuf]) -> Option<PathBuf> {
   let canonical = canonicalize_dir(start).ok()?;
-  if canonical.as_path() == Path::new("/") {
-    return None;
-  }
+  canonical.parent()?;
   let registered = canonical_roots(registered);
   let ceiling = nearest_registered(&canonical, &registered);
   let project = workspace_root(&canonical).and_then(|root| root_containing(root, &canonical, ceiling.as_deref()));
@@ -69,20 +67,26 @@ pub fn discover_projects(scope: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn canonical_home() -> Option<PathBuf> {
-  dirs::home_dir().and_then(|home| std::fs::canonicalize(home).ok())
+  // The Windows Known Folder lookup ignores IsolatedHome's profile override.
+  let home = if cfg!(all(test, windows)) {
+    std::env::home_dir()
+  } else {
+    dirs::home_dir()
+  };
+  home.and_then(|home| std::fs::canonicalize(home).ok())
 }
 
 fn canonical_roots(registered: &[PathBuf]) -> Vec<PathBuf> {
   registered
     .iter()
     .filter_map(|root| canonicalize_dir(root).ok())
-    .filter(|root| root.as_path() != Path::new("/"))
+    .filter(|root| root.parent().is_some())
     .collect()
 }
 
 fn root_containing(candidate: PathBuf, canonical: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
   let resolved = canonicalize_dir(&candidate).unwrap_or(candidate);
-  if resolved.as_path() == Path::new("/") || ceiling.is_some_and(|limit| !resolved.starts_with(limit)) {
+  if resolved.parent().is_none() || ceiling.is_some_and(|limit| !resolved.starts_with(limit)) {
     return None;
   }
   canonical.starts_with(&resolved).then_some(resolved)
@@ -98,6 +102,11 @@ fn nearest_registered(start: &Path, registered: &[PathBuf]) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+  #[cfg(unix)]
+  use std::os::unix::fs::symlink as symlink_dir;
+  #[cfg(windows)]
+  use std::os::windows::fs::symlink_dir;
+
   use arkham_test_support::IsolatedHome;
   use test_context::test_context;
 
@@ -191,7 +200,7 @@ mod tests {
     std::fs::create_dir(project.join(".git")).unwrap();
     std::fs::write(project.join("fnox.toml"), "[providers]\n").unwrap();
     let link = project.join("link");
-    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    symlink_dir(&outside, &link).unwrap();
     let found = project_root(&link, std::slice::from_ref(&project)).unwrap();
     assert_eq!(found, outside);
     assert!(!found.starts_with(&project));
@@ -216,7 +225,7 @@ mod tests {
     std::fs::write(parent.join("fnox.toml"), "[providers]\n").unwrap();
     std::fs::write(parent.join("credentials"), "host-only\n").unwrap();
     let link = parent.join("work");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    symlink_dir(&target, &link).unwrap();
 
     let found = project_root(&link, &[]).unwrap();
     assert_eq!(found, target);
@@ -241,7 +250,7 @@ mod tests {
     std::fs::create_dir_all(&parent).unwrap();
     std::fs::create_dir_all(&target).unwrap();
     let link = parent.join("work");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    symlink_dir(&target, &link).unwrap();
 
     let found = project_root(&link, &[]).unwrap();
     assert_eq!(found, target);
@@ -255,7 +264,7 @@ mod tests {
     let parent = base.join("home");
     std::fs::create_dir_all(&parent).unwrap();
     let link = parent.join("work");
-    std::os::unix::fs::symlink(base.join("missing"), &link).unwrap();
+    symlink_dir(base.join("missing"), &link).unwrap();
 
     assert_eq!(project_root(&link, &[]), None);
   }
@@ -270,7 +279,7 @@ mod tests {
     std::fs::create_dir_all(home.join(".git")).unwrap();
     std::fs::create_dir_all(child.join(".git")).unwrap();
     let link = scope.join("home");
-    std::os::unix::fs::symlink(&home, &link).unwrap();
+    symlink_dir(&home, &link).unwrap();
     set_home(&link);
     assert_eq!(discover_projects(&scope).unwrap(), vec![child]);
   }
@@ -285,7 +294,7 @@ mod tests {
     let elsewhere = tempfile::tempdir().unwrap();
     let elsewhere = elsewhere.path().canonicalize().unwrap();
     let link = elsewhere.join("home");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    symlink_dir(&real, &link).unwrap();
     let private_tmp = PathBuf::from("/tmp");
 
     set_home(&real);
@@ -321,9 +330,10 @@ mod tests {
     assert_eq!(project_root(&nested, std::slice::from_ref(&home)), Some(project));
   }
 
-  /// Point `HOME` at `path`; `IsolatedHome` restores it when the test ends.
+  /// Point home discovery at `path`; `IsolatedHome` restores the environment.
   fn set_home(path: &Path) {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     // SAFETY: test-only mutation, serialized by `IsolatedHome`.
-    unsafe { std::env::set_var("HOME", path) };
+    unsafe { std::env::set_var(name, path) };
   }
 }

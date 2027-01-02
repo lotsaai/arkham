@@ -25,13 +25,14 @@ arkham-tool-talos = { workspace = true }
 arkham-workspace = { workspace = true }
 base64 = { workspace = true }
 dirs = { workspace = true }
-libc = { workspace = true }
-rustix = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 xpanda = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 arkham-sandbox = { workspace = true }

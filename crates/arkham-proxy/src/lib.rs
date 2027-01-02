@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,8 +32,11 @@ use crate::transports::{MAX_HEAD, http_pair};
 use arkham_config::{Grant, Material, ResolvedConfig, SandboxStore};
 use arkham_fnox::Leases;
 use arkham_pki::CertAuthority;
-use arkham_plugin::Registry;
-use arkham_transport::{MintBucket, MintStore, Protocol, TlsCache, dial_marked, relay_guarded};
+#[cfg(any(windows, test))]
+pub use arkham_plugin::HeldPlugin;
+#[cfg(windows)]
+use arkham_transport::RedirectRecords;
+use arkham_transport::{Dial, MintBucket, MintStore, Protocol, TlsCache, relay_guarded};
 
 #[cfg(test)]
 mod cleartext_guard;
@@ -39,6 +44,7 @@ mod connection;
 #[cfg(test)]
 mod e2e;
 mod error;
+#[cfg(unix)]
 mod handoff;
 mod identity;
 mod minted;
@@ -53,7 +59,10 @@ type HttpsRelay = TlsMitmRelay<CachedBoringMitmCertIssuer<InMemoryBoringMitmCert
 
 pub use connection::TrustAnchorsError;
 pub use error::Error;
+#[cfg(unix)]
 pub use handoff::{HandoffListener, bind_handoff, serve_handoff};
+#[cfg(any(windows, test))]
+pub use projects::ProjectAssets;
 pub use snapshot::Snapshot;
 
 /// Shared proxy state: live config snapshot, boring MITM relays, and the
@@ -167,8 +176,11 @@ impl ProxyState {
   pub fn new(resolved: ResolvedConfig, ca: &CertAuthority, protocols: &'static [&'static dyn Protocol]) -> Result<Self, Error> {
     let store = SandboxStore::open(&resolved.proxy).map_err(|source| Error::StateDir(Box::new(source)))?;
     let snapshot = Snapshot::new(resolved, protocols)?;
-    let plugins = Arc::new(Registry::load(&snapshot.config.plugins)?);
-    let (relay, extra_relays) = projects::build_relays(&snapshot.config, ca)?;
+    let projects::BuiltAssets {
+      plugins,
+      relay,
+      extra_relays,
+    } = projects::BuiltAssets::from_files(&snapshot.config, ca)?;
     // Trust for the `mtls` guest leg: the same CA that mints the leaves.
     // Per-connection policies built from it demand a guest certificate.
     let (crt, _) = ca.boring_pair()?;
@@ -258,6 +270,8 @@ pub async fn bind_explicit(addr: SocketAddr) -> Result<RamaTcpListener, Error> {
   let domain = if addr.is_ipv4() { Domain::IPv4 } else { Domain::IPv6 };
   let socket = SocketOptions {
     address: Some(SocketAddress::from(addr)),
+    #[cfg(windows)]
+    exclusive_address_use: Some(true),
     ..SocketOptions::default_tcp()
   }
   .try_build_socket(domain)
@@ -292,14 +306,16 @@ impl Service<RamaTcpStream> for ExplicitService {
 async fn dispatch(mut client: TcpStream, state: &ProxyState) -> Result<(), Error> {
   let snapshot = state.snapshot();
   let head = read_head(&mut client, Duration::from_secs(snapshot.config.proxy.handshake_timeout_secs)).await?;
-  let mut headers = [httparse::EMPTY_HEADER; 64];
-  let mut request = httparse::Request::new(&mut headers);
-  let parsed = request.parse(&head)?;
-  if !parsed.is_complete() {
-    return Ok(()); // over cap without a full head: close, no response
-  }
-  let (Some(method), Some(target)) = (request.method, request.path) else {
-    return Ok(()); // malformed request line: close, no response
+  let (method, target) = {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut request = httparse::Request::new(&mut headers);
+    if !request.parse(&head)?.is_complete() {
+      return Ok(()); // over cap without a full head: close, no response
+    }
+    let Some(line) = request.method.zip(request.path) else {
+      return Ok(()); // malformed request line: close, no response
+    };
+    line
   };
   if method.eq_ignore_ascii_case("connect") {
     let Some((host, port)) = parse_authority(target, None) else {
@@ -343,6 +359,7 @@ where
       CandidateParams {
         state,
         snapshot: &snapshot.config,
+        dial: Dial::new(state.fwmark, &snapshot.config.proxy.resolve),
         dial_host: host,
         port,
         host: Some(host),
@@ -355,7 +372,7 @@ where
     .await
 }
 
-/// Serve a transparently captured stream (TUN/TPROXY/eBPF leg): peek TLS vs
+/// Serve a transparently captured stream: peek TLS vs
 /// plain, resolve the identity from the SNI or the HTTP `Host` head,
 /// then MITM / splice / machines as appropriate. `dial_host` is the upstream
 /// TCP target, `raw_host` the hostname for tcp:// grant matching.
@@ -375,21 +392,58 @@ pub async fn serve_transparent_stream<G>(
 where
   G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-  expect(&snapshot.config.grants, &snapshot.routes, None, port)
-    .serve(
-      guest,
-      CandidateParams {
-        state,
-        snapshot: &snapshot.config,
-        dial_host,
-        port,
-        host: None,
-        raw_host,
-        initial: &[],
-        cgroup_id: 0,
-        live: None,
-      },
-    )
+  let params = transparent_params(state, snapshot, dial_host, port, raw_host);
+  serve_transparent_candidate(guest, snapshot, params).await
+}
+
+/// Serve a WFP redirect with the registration named by its kernel context.
+///
+/// # Errors
+///
+/// Returns an error if the project is not registered, the socket has no WFP
+/// redirect records, or the transparent relay fails.
+#[cfg(windows)]
+pub async fn serve_wfp_stream<G>(guest: G, state: &ProxyState, project: std::num::NonZeroU64, original: SocketAddr) -> Result<(), Error>
+where
+  G: AsyncRead + AsyncWrite + AsRawSocket + Unpin + Send + 'static,
+{
+  let (snapshot, live) = state.wfp_project(project).ok_or(Error::UnknownWfpProject)?;
+  let records = RedirectRecords::query(&guest)?;
+  let host = original.ip().to_string();
+  let mut params = transparent_params(state, &snapshot, &host, original.port(), &host);
+  params.cgroup_id = project.get();
+  params.live = Some(&live);
+  params.dial = params.dial.with_redirect_records(&records);
+  serve_attributed_candidate(guest, &snapshot, params).await
+}
+
+fn transparent_params<'a>(
+  state: &'a ProxyState,
+  snapshot: &'a Snapshot,
+  dial_host: &'a str,
+  port: u16,
+  raw_host: &'a str,
+) -> CandidateParams<'a> {
+  CandidateParams {
+    state,
+    snapshot: &snapshot.config,
+    dial: Dial::new(state.fwmark, &snapshot.config.proxy.resolve),
+    dial_host,
+    port,
+    host: None,
+    raw_host,
+    initial: &[],
+    cgroup_id: 0,
+    live: None,
+  }
+}
+
+async fn serve_transparent_candidate<G>(guest: G, snapshot: &Snapshot, params: CandidateParams<'_>) -> Result<(), Error>
+where
+  G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+  expect(&snapshot.config.grants, &snapshot.routes, None, params.port)
+    .serve(guest, params)
     .await
 }
 
@@ -416,21 +470,21 @@ where
   G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
   let (snapshot, live) = state.attributed(cgroup_id);
-  let served = expect(&snapshot.config.grants, &snapshot.routes, None, port).serve(
-    guest,
-    CandidateParams {
-      state,
-      snapshot: &snapshot.config,
-      dial_host,
-      port,
-      host: None,
-      raw_host,
-      initial: &[],
-      cgroup_id,
-      live: live.as_ref(),
-    },
-  );
-  let Some(mut ended) = live.clone() else {
+  let params = CandidateParams {
+    cgroup_id,
+    live: live.as_ref(),
+    ..transparent_params(state, &snapshot, dial_host, port, raw_host)
+  };
+  serve_attributed_candidate(guest, &snapshot, params).await
+}
+
+async fn serve_attributed_candidate<G>(guest: G, snapshot: &Snapshot, params: CandidateParams<'_>) -> Result<(), Error>
+where
+  G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+  let live = params.live.cloned();
+  let served = serve_transparent_candidate(guest, snapshot, params);
+  let Some(mut ended) = live else {
     return served.await;
   };
   // Unregistering the project drops its pairs and ends its connections.
@@ -455,7 +509,7 @@ async fn forward_arm(client: TcpStream, head: &[u8], target: &str, state: &Proxy
   let Some((host, port)) = parse_authority(authority, Some(80)) else {
     return Ok(());
   };
-  let upstream = dial_marked(&host, port, state.fwmark, &snapshot.proxy.resolve).await?;
+  let upstream = Dial::new(state.fwmark, &snapshot.proxy.resolve).connect(&host, port).await?;
   let ctx = PairCtx {
     grants: &snapshot.grants,
     host: &host,

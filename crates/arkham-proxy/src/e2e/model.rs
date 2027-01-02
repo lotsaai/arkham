@@ -9,9 +9,9 @@
 //! differ across sandboxes.
 //!
 //! A lease the model grants a project is declared in that project's
-//! `fnox.toml`, issued at the granted host. fnox obtains it from the host's
-//! issuer stub through a proxy that resolves the host as arkham's own
-//! resolution does, trusting the honest servers' CA.
+//! `fnox.toml`, issued at the granted host. Arkham matches the HTTPS endpoint
+//! presented by the guest and delegates acquisition to a real Fnox lease owner.
+//! The owner reaches the same issuer over a loopback-only fixture endpoint.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,18 +21,19 @@ use std::fs::{create_dir_all, write};
 use std::io::Error;
 use std::path::PathBuf;
 use std::str::from_utf8;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use arkham_config::{AppConfig, ExposeSecret, HostTlsCfg, IfMissing, Origin, ProjectEntry, ProxyCfg, RuleCfg, WorkspaceCfg, resolve};
-use arkham_fnox::{FnoxSource, Leases};
+use arkham_fnox::{FnoxSource, LeaseOwner, Leases};
 use arkham_test_support::IsolatedHome;
+use arkham_transport::Dial;
 use quint_connect::{Driver, Result, State, Step, quint_run};
 use rustls::{RootCertStore, ServerConfig};
 use secrecy::SecretString;
 use serde::Deserialize;
 use tempfile::TempDir;
 use test_context::AsyncTestContext as _;
-use tokio::io::{AsyncWrite, DuplexStream, copy_bidirectional, duplex};
+use tokio::io::{AsyncWrite, DuplexStream, duplex};
 use tokio::runtime::{Builder, Runtime};
 use tokio::select;
 use tokio::spawn;
@@ -43,7 +44,8 @@ use tokio_rustls::client::TlsStream;
 
 use super::fixture::*;
 use super::vocab::{PROJECTS, Pair, Project, SANDBOXES, SECRETS, Sandbox, SecretId, cgroup, missing, pick, proxy_cfg};
-use crate::serve_captured_stream;
+use crate::identity::CandidateParams;
+use crate::{serve_attributed_candidate, serve_captured_stream, transparent_params};
 
 /// How long one exchange may take before the step is reported as hung.
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -60,17 +62,8 @@ const ISSUER_SECRET: &str = "issuersecretxxxxxxxxxxxxxxxxxxxx";
 const LEASE_TTL: u64 = 60;
 /// The issuer's answer to a token request it issues nothing for.
 const UNAUTHORIZED: &[u8] = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n";
-/// What fnox's HTTP client reads its proxy and trust anchors from, replaced
-/// while the replay runs.
-const OUTSIDE_VARS: [&str; 7] = [
-  "HTTPS_PROXY",
-  "https_proxy",
-  "ALL_PROXY",
-  "all_proxy",
-  "NO_PROXY",
-  "no_proxy",
-  "SSL_CERT_FILE",
-];
+/// Keep Fnox's loopback-only fixture traffic out of ambient HTTP proxies.
+const OUTSIDE_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 
 // ------------------------------------------------------------- the model's types
 
@@ -318,10 +311,7 @@ fn dialled(path: Path) -> &'static str {
   }
 }
 
-/// The proxy settings of the model's world: each host's name resolves to
-/// its proven address, as arkham's own resolution would give it. On an
-/// unproven path the address refuses the proxy's dial, so it forwards to
-/// the address the agent dialled.
+/// Each host's name resolves to its proven address by default.
 fn model_proxy() -> ProxyCfg {
   let proven: IpAddr = dialled(Path::Proven).parse().unwrap();
   ProxyCfg {
@@ -331,6 +321,18 @@ fn model_proxy() -> ProxyCfg {
       .collect(),
     ..proxy_cfg()
   }
+}
+
+/// On an unproven or hostile path the proxy cannot resolve the granted name.
+/// Inject that result without waiting for the OS to retry a refused TCP dial.
+fn unresolved_model_hosts() -> &'static BTreeMap<String, Vec<IpAddr>> {
+  static UNRESOLVED: OnceLock<BTreeMap<String, Vec<IpAddr>>> = OnceLock::new();
+  UNRESOLVED.get_or_init(|| {
+    [Host::H1, Host::H2]
+      .into_iter()
+      .map(|host| (host_name(host).to_string(), Vec::new()))
+      .collect()
+  })
 }
 
 fn contains(haystack: &[u8], needle: &str) -> bool {
@@ -353,34 +355,12 @@ type Slot = Arc<Mutex<Option<StubLink>>>;
 type Generations = Arc<Mutex<BTreeMap<SecretId, Gen>>>;
 
 /// One host: a listener per path, all on one port. The proven listener is
-/// arkham's own resolution of the name. It also serves fnox's issuer requests.
+/// arkham's own resolution of the name. The separate issuer accepts only
+/// loopback requests from the Fnox owner.
 struct HostStubs {
   port: u16,
+  issuer_port: u16,
   slots: BTreeMap<Path, Slot>,
-  proven: ServerConfig,
-  by_name: Option<JoinHandle<()>>,
-  generation: Generations,
-}
-
-impl HostStubs {
-  /// Bind or close the listener at arkham's own resolution of the name, so
-  /// that arkham reaches the name only when `answer` holds.
-  async fn answer_by_name(&mut self, answer: bool) -> Result {
-    if answer && self.by_name.is_none() {
-      let listener = TcpListener::bind((dialled(Path::Proven), self.port)).await?;
-      let slot = self.slots.get(&Path::Proven).ok_or_else(|| missing("proven slot"))?;
-      self.by_name = Some(spawn_stub(
-        listener,
-        self.proven.clone(),
-        Arc::clone(slot),
-        Arc::clone(&self.generation),
-      ));
-    } else if !answer && let Some(task) = self.by_name.take() {
-      task.abort();
-      let _ = task.await;
-    }
-    Ok(())
-  }
 }
 
 async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Vec<u8>> {
@@ -398,20 +378,17 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Vec<u8>> {
   }
 }
 
-/// A stub server. A connection the open path claimed serves the replay's
-/// replies; any other is fnox reaching the issuer.
-fn spawn_stub(listener: TcpListener, config: ServerConfig, slot: Slot, generation: Generations) -> JoinHandle<()> {
+/// Serve the replay's responses on the connection its open path claimed.
+fn spawn_stub(listener: TcpListener, config: ServerConfig, slot: Slot) -> JoinHandle<()> {
   let acceptor = TlsAcceptor::from(Arc::new(config));
   spawn(async move {
     loop {
       let Ok((tcp, _)) = listener.accept().await else { return };
       let acceptor = acceptor.clone();
       let slot = Arc::clone(&slot);
-      let generation = Arc::clone(&generation);
       spawn(async move {
         let Ok(mut tls) = acceptor.accept(tcp).await else { return };
         let Some(mut link) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() else {
-          issue(&mut tls, &generation).await;
           return;
         };
         while let Some(request) = read_request(&mut tls).await {
@@ -470,37 +447,19 @@ async fn issue<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, generation: &G
   let _ = stream.write_all(&reply).await;
 }
 
-/// The network fnox reaches an issuer over: an HTTPS proxy that resolves
-/// every host to its proven address, as arkham's own resolution does.
-async fn issuer_network() -> Result<(u16, JoinHandle<()>)> {
+/// Fnox's client has no process-local CA setting on Windows. Bind the real
+/// `OAuth2` fixture to loopback; it serves only synthetic test credentials.
+async fn spawn_issuer(generation: Generations) -> Result<(u16, JoinHandle<()>)> {
   let listener = TcpListener::bind((dialled(Path::Proven), 0)).await?;
   let port = local_addr(&listener).port();
   let task = spawn(async move {
     loop {
-      let Ok((client, _)) = listener.accept().await else { return };
-      spawn(tunnel(client));
+      let Ok((mut client, _)) = listener.accept().await else { return };
+      let generation = Arc::clone(&generation);
+      spawn(async move { issue(&mut client, &generation).await });
     }
   });
   Ok((port, task))
-}
-
-/// One CONNECT: dial the named port at the proven address, then relay.
-async fn tunnel(mut client: TcpStream) {
-  let Some(opening) = read_request(&mut client).await else { return };
-  let port = from_utf8(&opening)
-    .ok()
-    .and_then(|text| text.strip_prefix("CONNECT "))
-    .and_then(|rest| rest.split_whitespace().next())
-    .and_then(|authority| authority.rsplit_once(':'))
-    .and_then(|(_, port)| port.parse::<u16>().ok());
-  let Some(port) = port else { return };
-  let Ok(mut upstream) = TcpStream::connect((dialled(Path::Proven), port)).await else {
-    return;
-  };
-  if client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.is_err() {
-    return;
-  }
-  let _ = copy_bidirectional(&mut client, &mut upstream).await;
 }
 
 /// Three listeners on one port, one per dialled address.
@@ -524,12 +483,10 @@ async fn bind_host() -> Result<(u16, Vec<TcpListener>)> {
 }
 
 /// What every trace shares with the world outside arkham: a private home for
-/// fnox, the CA the honest servers' certificates come from, which fnox
-/// trusts, and the network fnox reaches an issuer over.
+/// Fnox and the CA the honest servers' certificates come from.
 struct Outside {
   upstream_ca: CertAuthority,
   bundle: PathBuf,
-  network: JoinHandle<()>,
   saved: Vec<(&'static str, Option<OsString>)>,
   _dir: TempDir,
   // Last: its lock guards the environment `saved` restores.
@@ -543,21 +500,15 @@ impl Outside {
     let dir = tempfile::tempdir()?;
     let bundle = dir.path().join("upstream-ca.pem");
     write(&bundle, upstream_ca.cert_pem())?;
-    let (port, network) = issuer_network().await?;
     let saved = OUTSIDE_VARS.into_iter().map(|name| (name, env::var_os(name))).collect();
     for name in OUTSIDE_VARS {
       // SAFETY: `IsolatedHome` holds the process environment lock until
       // this value drops.
-      unsafe { env::remove_var(name) };
+      unsafe { env::set_var(name, dialled(Path::Proven)) };
     }
-    // SAFETY: as above.
-    unsafe { env::set_var("HTTPS_PROXY", format!("http://{}:{port}", dialled(Path::Proven))) };
-    // SAFETY: as above.
-    unsafe { env::set_var("SSL_CERT_FILE", &bundle) };
     Ok(Self {
       upstream_ca,
       bundle,
-      network,
       saved,
       _dir: dir,
       _home: home,
@@ -567,7 +518,6 @@ impl Outside {
 
 impl Drop for Outside {
   fn drop(&mut self) {
-    self.network.abort();
     for (name, value) in self.saved.drain(..) {
       // SAFETY: `_home` still holds the environment lock; it drops after
       // this body.
@@ -639,11 +589,6 @@ impl Drop for Run {
     for stub in &self.stubs {
       stub.abort();
     }
-    for host in self.hosts.values() {
-      if let Some(task) = &host.by_name {
-        task.abort();
-      }
-    }
   }
 }
 
@@ -659,31 +604,17 @@ impl Run {
     for host in [Host::H1, Host::H2] {
       let (port, listeners) = bind_host().await?;
       let mut slots = BTreeMap::new();
-      let mut proven = None;
       for (path, listener) in PATHS.into_iter().zip(listeners) {
         let issuer = if path == Path::Proven { upstream_ca } else { &rogue_ca };
         let cert = issuer.generate_domain_cert(host_name(host))?;
         let config = stub_server_config(&cert.server_config, Alpn::Http1);
         let slot = Slot::default();
-        let task = spawn_stub(listener, config.clone(), Arc::clone(&slot), Arc::clone(&generation));
+        stubs.push(spawn_stub(listener, config, Arc::clone(&slot)));
         slots.insert(path, slot);
-        if path == Path::Proven {
-          proven = Some((config, task));
-        } else {
-          stubs.push(task);
-        }
       }
-      let (proven, by_name) = proven.ok_or_else(|| missing("proven listener"))?;
-      hosts.insert(
-        host,
-        HostStubs {
-          port,
-          slots,
-          proven,
-          by_name: Some(by_name),
-          generation: Arc::clone(&generation),
-        },
-      );
+      let (issuer_port, issuer) = spawn_issuer(Arc::clone(&generation)).await?;
+      stubs.push(issuer);
+      hosts.insert(host, HostStubs { port, issuer_port, slots });
     }
     let base = ResolvedConfig {
       proxy: ProxyCfg {
@@ -822,42 +753,43 @@ impl Run {
     self.generation.lock().unwrap_or_else(PoisonError::into_inner)[&k]
   }
 
-  /// The leases fnox declares for project `p`: each lease it uses that a
-  /// grant it holds names, issued at that host.
+  /// Declare the HTTPS endpoint Arkham matches, and have its operator
+  /// obtain the same lease from that host's isolated loopback issuer.
   async fn leases(&self, p: Project) -> Result<Option<Leases>> {
-    let declared: String = self
+    let mut declared = String::new();
+    let mut local = String::new();
+    for k in self
       .config
       .project_secrets(p)
       .into_iter()
       .filter(|k| self.config.secrets[k].kind == Kind::Lease)
-      .filter_map(|k| {
-        let grant = self
-          .config
-          .grants
-          .iter()
-          .find(|g| g.secret == k && (g.holder == Scope::Global || g.holder == Scope::Local(p)))?;
-        Some(format!(
-          "\n[leases.{}]\ntype = \"oauth2-client-credentials\"\ntoken_url = \"https://{}:{}{}\"\nclient_id = \"{}\"\nenv_var = \"{}\"\nauth_method = \"post\"\n",
-          client_id(k),
-          host_name(grant.host),
-          self.hosts[&grant.host].port,
-          token_path(self.config.secrets[&k].name),
-          client_id(k),
-          lease_env(k),
-        ))
-      })
-      .collect();
+    {
+      let Some(grant) = self
+        .config
+        .grants
+        .iter()
+        .find(|g| g.secret == k && (g.holder == Scope::Global || g.holder == Scope::Local(p)))
+      else {
+        continue;
+      };
+      let stubs = &self.hosts[&grant.host];
+      let path = token_path(self.config.secrets[&k].name);
+      declared.push_str(&lease_config(k, &format!("https://{}:{}{path}", host_name(grant.host), stubs.port)));
+      local.push_str(&lease_config(
+        k,
+        &format!("http://{}:{}{path}", dialled(Path::Proven), stubs.issuer_port),
+      ));
+    }
     if declared.is_empty() {
       return Ok(None);
     }
     let project = self.dir.path().join(format!("{p:?}"));
-    create_dir_all(&project)?;
-    write(
-      project.join("fnox.toml"),
-      format!("[secrets]\nOAUTH2_CLIENT_SECRET = {{ default = \"{ISSUER_SECRET}\" }}\n{declared}"),
-    )?;
-    let fnox = FnoxSource::open_from(&project)?.ok_or_else(|| missing("fnox config"))?;
-    Ok(Some(fnox.leases(&project).await?))
+    let advertised = model_lease_owner(&project, &declared).await?;
+    let owner = Arc::new(model_lease_owner(&self.dir.path().join(format!("{p:?}-issuer")), &local).await?);
+    Ok(Some(Leases::delegated(advertised.metadata().to_vec(), move |request| {
+      let owner = Arc::clone(&owner);
+      async move { owner.execute(request).await }
+    })))
   }
 
   /// Register project `p` of sandbox `x` as a session does: its rules
@@ -989,8 +921,7 @@ impl Run {
   async fn open(&mut self, x: Sandbox, p: Project, h: Host, path: Path) -> Result {
     let (heads, heads_rx) = unbounded_channel();
     let (replies_tx, replies) = unbounded_channel();
-    let stubs = self.hosts.get_mut(&h).ok_or_else(|| missing("host stubs"))?;
-    stubs.answer_by_name(path == Path::Proven).await?;
+    let stubs = self.hosts.get(&h).ok_or_else(|| missing("host stubs"))?;
     let slot = stubs.slots.get(&path).ok_or_else(|| missing("path slot"))?;
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(StubLink { heads, replies });
     let port = stubs.port;
@@ -998,16 +929,26 @@ impl Run {
     let state = Arc::clone(&self.state);
     let id = cgroup(x, p);
     let serve = spawn(async move {
-      let _ = serve_captured_stream(proxy_io, &state, id, dialled(path), port, host_name(h)).await;
+      let dial_host = dialled(path);
+      let name = host_name(h);
+      if path == Path::Proven {
+        let _ = serve_captured_stream(proxy_io, &state, id, dial_host, port, name).await;
+      } else {
+        let (snapshot, live) = state.attributed(id);
+        let params = CandidateParams {
+          dial: Dial::new(None, unresolved_model_hosts()),
+          cgroup_id: id,
+          live: live.as_ref(),
+          ..transparent_params(&state, &snapshot, dial_host, port, name)
+        };
+        let _ = serve_attributed_candidate(proxy_io, &snapshot, params).await;
+      }
     });
     let server_name = ServerName::try_from(host_name(h).to_string()).unwrap();
     let guest = match timeout(DEADLINE, self.connector.connect(server_name, guest_io)).await {
       Ok(Ok(tls)) => Some(tls),
       Ok(Err(_)) | Err(_) => None,
     };
-    // This connection's route is settled. Fnox can still reach the issuer
-    // when the operator rotates a lease while this connection is open.
-    stubs.answer_by_name(true).await?;
     self.conn = Some(OpenConn {
       sandbox: x,
       project: p,
@@ -1268,6 +1209,24 @@ async fn read_response(stream: &mut TlsStream<DuplexStream>) -> Result<Option<Ve
     }
   }
   Ok(Some(buf[head_end..head_end + len].to_vec()))
+}
+
+fn lease_config(k: SecretId, url: &str) -> String {
+  format!(
+    "\n[leases.{id}]\ntype = \"oauth2-client-credentials\"\ntoken_url = \"{url}\"\nclient_id = \"{id}\"\nenv_var = \"{}\"\nauth_method = \"post\"\n",
+    lease_env(k),
+    id = client_id(k),
+  )
+}
+
+async fn model_lease_owner(project: &std::path::Path, declarations: &str) -> Result<LeaseOwner> {
+  create_dir_all(project)?;
+  write(
+    project.join("fnox.toml"),
+    format!("[secrets]\nOAUTH2_CLIENT_SECRET = {{ default = \"{ISSUER_SECRET}\" }}\n{declarations}"),
+  )?;
+  let fnox = FnoxSource::open_from(project)?.ok_or_else(|| missing("fnox config"))?;
+  Ok(fnox.lease_owner(project).await?)
 }
 
 fn init_config(step: &Step) -> Result<Config> {

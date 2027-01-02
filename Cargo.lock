@@ -397,6 +397,7 @@ dependencies = [
  "arkham-ssh",
  "arkham-test-support",
  "arkham-transport",
+ "arkham-wfp",
  "arkham-workspace",
  "async-compat",
  "async-nats",
@@ -424,7 +425,9 @@ dependencies = [
  "rustix",
  "rustls",
  "secrecy",
+ "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "test-context",
  "tokio",
@@ -432,6 +435,8 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "windows-service",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -497,6 +502,7 @@ dependencies = [
  "tracing",
  "url",
  "validator",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -540,6 +546,7 @@ dependencies = [
  "miette",
  "pretty_assertions",
  "secrecy",
+ "serde",
  "serde_json",
  "tempfile",
  "test-context",
@@ -624,6 +631,9 @@ dependencies = [
 [[package]]
 name = "arkham-paths"
 version = "0.3.42"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "arkham-pki"
@@ -638,6 +648,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -750,6 +761,7 @@ version = "0.3.42"
 dependencies = [
  "arkham-config",
  "arkham-launch-plan",
+ "dunce",
  "futures",
  "landlock",
  "libc",
@@ -757,6 +769,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "windows-service",
+ "windows-sys 0.61.2",
  "zbus",
 ]
 
@@ -783,11 +797,9 @@ dependencies = [
  "arkham-workspace",
  "base64 0.23.1",
  "dirs 7.0.0",
- "libc",
  "nkeys 0.6.0",
  "pretty_assertions",
  "quint-connect",
- "rustix",
  "rustls",
  "secrecy",
  "serde",
@@ -798,6 +810,7 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
+ "windows-sys 0.61.2",
  "xpanda",
 ]
 
@@ -808,12 +821,14 @@ dependencies = [
  "arkham-config",
  "arkham-launch-plan",
  "rustix",
+ "secrecy",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -972,6 +987,32 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "arkham-wdk-sys"
+version = "0.1.0"
+dependencies = [
+ "bindgen",
+]
+
+[[package]]
+name = "arkham-wfp"
+version = "0.3.42"
+dependencies = [
+ "arkham-proxy",
+ "rama",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "arkham-wfp-driver"
+version = "0.1.0"
+dependencies = [
+ "arkham-wdk-sys",
 ]
 
 [[package]]
@@ -3718,9 +3759,9 @@ dependencies = [
 
 [[package]]
 name = "etherparse"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c78ea1640fbca18d7d2c7459be6db63705ca8cce8a18be4045f4ad7a1e7c4311"
+checksum = "26244ada7c3f66bddb519091de2284702c65b0d7c847e52e56d36bdc272014ed"
 dependencies = [
  "arrayvec",
 ]
@@ -12088,6 +12129,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-service"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "857224b3b211c6f3616921f081ee54721ee3ad2ace2fac6a6337e032f7b4dcf2"
+dependencies = [
+ "bitflags 2.13.2",
+ "widestring",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "windows-strings"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12481,9 +12533,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.8.0"
+version = "6.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9aefdaeb64fd23280fd64bb0a13426ee68489806517c05b2702156b0c7199882"
+checksum = "fd203c4e2f4b1ab4d0f23aa334d6efccbddb6d2b749602c57cf8a851a8fdc28f"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -12508,9 +12560,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.8.0"
+version = "6.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dfa059ddc1df07102fa4990cce0fa04b784ed11da0633e4ef77b0fdf088b9e8"
+checksum = "bb4adef236520c0d218d9fa3bb383b48298a1b7e4985adca4c1645abf30065c5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12520,9 +12572,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_utils"
-version = "6.2.0"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
+checksum = "3cdf7a966acbc1cdf6692f6c11bab4d3a014a0048f5c7bdd35cfe31a2be7c7b4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12651,19 +12703,19 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zocket"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c1011bb7a399425406a26c6f596feccb54832e0aa26faec7281561a5c514cc1"
+checksum = "be8eafa6d56f6eb4297814ce6df32f8a08a4f48a045e6afcc64704ef7c5cb291"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "zruntime"
-version = "0.2.5"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
+checksum = "e2cd8a3fd6e3ebdf7f59450972a15f22d86fb97c6e6b07b574f9c7391ec20e4f"
 dependencies = [
  "futures-core",
  "futures-io",

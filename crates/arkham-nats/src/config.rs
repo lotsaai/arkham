@@ -8,11 +8,10 @@
 //! the client upgrades before CONNECT, or with `handshake_first=true` both
 //! legs do TLS before any protocol byte.
 
-use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use arkham_config::{ConnectionRule, Decoys, GuestTlsMode, RootCert, TlsRow, apply_guest_tls};
+use arkham_config::{ConnectionRule, Decoys, GuestTlsMode, Material, MaterialAccess, RootCert, TlsRow, apply_guest_tls};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
@@ -602,10 +601,9 @@ pub enum NatsUpstream {
 }
 
 impl NatsUpstream {
-  /// Same upstream dial. Root CA paths compare by file bytes, so a copied
-  /// bundle and the path it was copied from are one trust anchor. A path
-  /// that cannot be read does not match a different path. Client identity
-  /// paths stay path identity.
+  /// Same upstream dial. CA bundles with the same bytes count as one trust
+  /// anchor, even when named differently. Client identities compare by
+  /// material identity.
   fn same_dial(&self, other: &Self) -> bool {
     match (self, other) {
       (Self::Cleartext, Self::Cleartext) => true,
@@ -627,9 +625,9 @@ impl NatsUpstream {
 fn root_certs_match(left: &RootCert, right: &RootCert) -> bool {
   match (left, right) {
     (RootCert::System, RootCert::System) => true,
-    (RootCert::Path(left), RootCert::Path(right)) if left == right => true,
-    (RootCert::Path(left), RootCert::Path(right)) => fs::read(left).ok().zip(fs::read(right).ok()).is_some_and(|(a, b)| a == b),
-    (RootCert::System, RootCert::Path(_)) | (RootCert::Path(_), RootCert::System) => false,
+    (RootCert::Source(Material::File(left)), RootCert::Source(Material::File(right))) if left == right => true,
+    (RootCert::Source(left), RootCert::Source(right)) => left.read().is_ok_and(|a| right.read().is_ok_and(|b| a == b)),
+    (RootCert::System, RootCert::Source(_)) | (RootCert::Source(_), RootCert::System) => false,
   }
 }
 
@@ -656,9 +654,9 @@ pub struct NatsTrust {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NatsClientIdentity {
   /// `sslcert`.
-  pub cert: PathBuf,
+  pub cert: Material,
   /// `sslkey`.
-  pub key: PathBuf,
+  pub key: Material,
 }
 
 /// Both legs of one NATS rule.
@@ -909,7 +907,10 @@ fn reject_fake_query(uri: &NatsUri) -> Result<(), Error> {
 
 /// The real string's TLS law. `nats://` takes no query. `tls://` is
 /// [`NatsTlsOrder::AfterInfo`] unless `handshake_first=true`.
-fn upstream_law(uri: &NatsUri) -> Result<NatsUpstream, Error> {
+fn upstream_law(
+  uri: &NatsUri,
+  resolve: impl Fn(PathBuf, MaterialAccess) -> Result<Material, Box<arkham_config::Error>>,
+) -> Result<NatsUpstream> {
   match uri.scheme {
     NatsUriScheme::Nats => match uri.query.first() {
       None => Ok(NatsUpstream::Cleartext),
@@ -920,13 +921,16 @@ fn upstream_law(uri: &NatsUri) -> Result<NatsUpstream, Error> {
         Some(NatsQuery::SslCert | NatsQuery::SslKey) => Error::IdentityOnCleartext,
       }),
     },
-    NatsUriScheme::Tls => tls_upstream(&uri.query),
+    NatsUriScheme::Tls => tls_upstream(&uri.query, resolve),
   }
 }
 
-fn tls_upstream(query: &[(String, String)]) -> Result<NatsUpstream, Error> {
+fn tls_upstream(
+  query: &[(String, String)],
+  resolve: impl Fn(PathBuf, MaterialAccess) -> Result<Material, Box<arkham_config::Error>>,
+) -> Result<NatsUpstream> {
   let mut order = NatsTlsOrder::AfterInfo;
-  let mut root_cert = RootCert::System;
+  let mut root_path = None;
   let mut cert = None;
   let mut key = None;
   for (name, value) in query {
@@ -938,16 +942,27 @@ fn tls_upstream(query: &[(String, String)]) -> Result<NatsUpstream, Error> {
         }
         order = NatsTlsOrder::HandshakeFirst;
       }
-      NatsQuery::SslRootCert if value == "system" => root_cert = RootCert::System,
-      NatsQuery::SslRootCert => root_cert = RootCert::Path(material(parsed, value)?),
-      NatsQuery::SslCert => cert = Some(material(parsed, value)?),
-      NatsQuery::SslKey => key = Some(material(parsed, value)?),
+      NatsQuery::SslRootCert if value == "system" => root_path = None,
+      NatsQuery::SslRootCert => root_path = Some(material_path(parsed, value)?),
+      NatsQuery::SslCert => cert = Some(material_path(parsed, value)?),
+      NatsQuery::SslKey => key = Some(material_path(parsed, value)?),
     }
   }
-  let identity = match (cert, key) {
+  let identity_paths = match (cert, key) {
     (None, None) => None,
-    (Some(cert), Some(key)) => Some(NatsClientIdentity { cert, key }),
+    (Some(cert), Some(key)) => Some((cert, key)),
     (Some(_), None) | (None, Some(_)) => return Err(Error::CertKeyPair),
+  };
+  let root_cert = match root_path {
+    Some(path) => RootCert::Source(resolve(PathBuf::from(path), MaterialAccess::Public)?),
+    None => RootCert::System,
+  };
+  let identity = match identity_paths {
+    Some((cert, key)) => Some(NatsClientIdentity {
+      cert: resolve(PathBuf::from(cert), MaterialAccess::Public)?,
+      key: resolve(PathBuf::from(key), MaterialAccess::Private)?,
+    }),
+    None => None,
   };
   Ok(NatsUpstream::Tls {
     order,
@@ -955,11 +970,11 @@ fn tls_upstream(query: &[(String, String)]) -> Result<NatsUpstream, Error> {
   })
 }
 
-fn material(query: NatsQuery, value: &str) -> Result<PathBuf, Error> {
+fn material_path(query: NatsQuery, value: &str) -> Result<&str> {
   if value.is_empty() {
     return Err(Error::EmptyMaterial { key: query.as_str() });
   }
-  Ok(PathBuf::from(value))
+  Ok(value)
 }
 
 /// One NATS connection string, whole, behind [`SecretString`]. The real
@@ -994,10 +1009,18 @@ impl NatsScope {
   /// Either string is not a NATS string, the fake carries a query, the real
   /// query breaks [`upstream_law`], or the two userinfo kinds differ.
   pub fn from_urls(fake: &NatsUrl, real: &NatsUrl) -> Result<Self> {
+    Self::from_urls_with_material(fake, real, |path, _| Ok(Material::File(path)))
+  }
+
+  fn from_urls_with_material(
+    fake: &NatsUrl,
+    real: &NatsUrl,
+    resolve: impl Fn(PathBuf, MaterialAccess) -> Result<Material, Box<arkham_config::Error>>,
+  ) -> Result<Self> {
     let downstream = fake.parse()?;
     let upstream = real.parse()?;
     reject_fake_query(&downstream).map_err(|err| err.on(Leg::Fake))?;
-    let upstream_tls = upstream_law(&upstream).map_err(|err| err.on(Leg::Real))?;
+    let upstream_tls = upstream_law(&upstream, resolve).map_err(|err| err.on(Leg::Real))?;
     let auth = downstream.auth.pair(upstream.auth)?;
     Ok(Self {
       downstream: downstream.endpoint,
@@ -1041,12 +1064,13 @@ impl NatsRoute {
   ///
   /// # Errors
   ///
-  /// Returns an error when either string fails the law above, or when a
-  /// `tls` row states what only the real string may state.
+  /// Returns an error when either string fails the law above, the operator
+  /// cannot read upstream material, or a `tls` row states what only the
+  /// real string may state.
   pub(crate) fn parse(rule: &ConnectionRule) -> Result<Self> {
     let fake = NatsUrl::new(Leg::Fake, SecretString::from(rule.fake()));
     let real = NatsUrl::new(Leg::Real, rule.real().clone());
-    let mut scope = NatsScope::from_urls(&fake, &real)?;
+    let mut scope = NatsScope::from_urls_with_material(&fake, &real, |path, access| rule.upstream_material(path, access))?;
     scope.guest_tls = apply_guest_tls(rule.rule()).map_err(|row| match row {
       TlsRow::Mismatch { key, env } => Error::TlsEnvMismatch { key, env },
       TlsRow::Identity => Error::Identity,
@@ -1103,16 +1127,17 @@ impl NatsScope {
 #[cfg(test)]
 mod tests {
   use std::collections::BTreeMap;
+  use std::fs;
   use std::path::PathBuf;
 
-  use arkham_config::{AppConfig, ConnectionRule, GuestTlsMode, HostTlsCfg, RootCert, SandboxDecoys, resolve};
+  use arkham_config::{AppConfig, ConnectionRule, GuestTlsMode, Held, HostTlsCfg, Material, RootCert, SandboxDecoys, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use pretty_assertions::assert_eq;
   use secrecy::{ExposeSecret as _, SecretString};
 
   use super::{
     Error, NATS_DEFAULT_PORT, NatsAuth, NatsClientIdentity, NatsEndpoint, NatsPlain, NatsRoute, NatsScope, NatsTlsOrder, NatsTrust,
-    NatsUpstream, NatsUri,
+    NatsUpstream, NatsUri, root_certs_match,
   };
   use crate::Nats;
   use crate::fixture::cfg_with_nats;
@@ -1170,6 +1195,76 @@ mod tests {
     assert_eq!(peers("t"), vec!["u".to_string()]);
     assert_eq!(peers("u"), vec!["t".to_string()]);
     assert_eq!(peers("v"), Vec::<String>::new());
+  }
+
+  #[test]
+  fn trust_bundles_match_by_content_across_local_paths_and_held_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let ca = temp.path().join("ca.pem");
+    let copy = temp.path().join("copy.pem");
+    fs::write(&ca, b"one trust bundle").unwrap();
+    fs::write(&copy, b"one trust bundle").unwrap();
+
+    let local = RootCert::Source(Material::File(ca));
+    let local_copy = RootCert::Source(Material::File(copy));
+    let held = RootCert::Source(Material::Held(Held::new("ca", b"one trust bundle".to_vec())));
+    let held_copy = RootCert::Source(Material::Held(Held::new("ca-copy", b"one trust bundle".to_vec())));
+    let other = RootCert::Source(Material::Held(Held::new("other-ca", b"another trust bundle".to_vec())));
+    assert!(root_certs_match(&local, &local_copy));
+    assert!(root_certs_match(&held, &held_copy));
+    assert!(!root_certs_match(&held, &other));
+    assert!(!root_certs_match(&held, &RootCert::System));
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn snapshot_route_uses_operator_tls_material() {
+    use std::io;
+    use std::path::Path;
+
+    use arkham_config::{MaterialAccess, OperatorMaterialReader, decode_grant_snapshot, encode_grant_snapshot};
+
+    let cfg = cfg_with_nats(
+      "nats://fake-token@nats.internal",
+      "tls://real-token@nats.upstream?sslrootcert=unused.pem&sslrootcert=ca.pem&sslcert=client.pem&sslkey=client.key",
+    );
+    let resolved = resolve(&cfg, Nats.schemes(), &mut SandboxDecoys::new("/fixture".into())).unwrap();
+    let snapshot = encode_grant_snapshot(&resolved.grants, &resolved.connections).unwrap();
+    let reader = OperatorMaterialReader::new(|path, access| {
+      let bytes: &[u8] = if path == Path::new("ca.pem") && access == MaterialAccess::Public {
+        b"operator root"
+      } else if path == Path::new("client.pem") && access == MaterialAccess::Public {
+        b"operator certificate"
+      } else if path == Path::new("client.key") && access == MaterialAccess::Private {
+        b"operator key"
+      } else {
+        return Err(io::ErrorKind::PermissionDenied.into());
+      };
+      Ok(Held::new(path.display().to_string(), bytes.to_vec()))
+    });
+    let (_, rules) = decode_grant_snapshot(&snapshot, Nats.schemes(), &reader).unwrap();
+    let [rule] = rules.as_slice() else {
+      panic!("expected one decoded rule");
+    };
+    let route = NatsRoute::parse(rule).unwrap();
+    let NatsUpstream::Tls {
+      order: NatsTlsOrder::AfterInfo,
+      trust: NatsTrust {
+        root_cert: RootCert::Source(ca),
+        identity: Some(NatsClientIdentity { cert, key }),
+      },
+    } = route.scope.upstream_tls
+    else {
+      panic!("expected INFO-first TLS with a root and client identity");
+    };
+    for (material, bytes) in [
+      (ca, b"operator root".as_slice()),
+      (cert, b"operator certificate".as_slice()),
+      (key, b"operator key".as_slice()),
+    ] {
+      assert_eq!(material.path(), None);
+      assert_eq!(material.read().unwrap().as_ref(), bytes);
+    }
   }
 
   #[test]
@@ -1538,7 +1633,7 @@ mod tests {
         NatsUpstream::Tls {
           order: NatsTlsOrder::AfterInfo,
           trust: NatsTrust {
-            root_cert: RootCert::Path(PathBuf::from("/certs/ca.crt")),
+            root_cert: RootCert::Source(Material::File(PathBuf::from("/certs/ca.crt"))),
             identity: None,
           },
         },
@@ -1553,8 +1648,8 @@ mod tests {
           trust: NatsTrust {
             root_cert: RootCert::System,
             identity: Some(NatsClientIdentity {
-              cert: PathBuf::from("/certs/c.pem"),
-              key: PathBuf::from("/certs/c.key"),
+              cert: Material::File(PathBuf::from("/certs/c.pem")),
+              key: Material::File(PathBuf::from("/certs/c.key")),
             }),
           },
         },

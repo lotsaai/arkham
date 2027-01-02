@@ -4,7 +4,7 @@ set -euo pipefail
 source "$MISE_CONFIG_ROOT/.mise/sandbox.sh"
 
 #MISE description="Run the full project test suite"
-#MISE sources=["Cargo.toml", "Cargo.lock", "src/**", "crates/**", "rules/**", "specs/**", "docs/engineering/requirements.md", ".mise/tasks/test/**"]
+#MISE sources=["Cargo.toml", "Cargo.lock", "src/**", "crates/**", "rules/**", "specs/**", "docs/engineering/requirements.md", ".mise/tasks/test/**", ".mise/cargo-workspace.sh"]
 #MISE dir="{{config_root}}"
 
 # Every step runs whatever an earlier one did; the task fails at the end,
@@ -27,7 +27,9 @@ run test:smtp "$@"
 run test:ldap "$@"
 run test:nats "$@"
 run test:amqp "$@"
-run test:ebpf --use-sudo "$@"
+if [[ "$(uname -s)" == Linux ]]; then
+  run test:ebpf --use-sudo "$@"
+fi
 run test:k3s "$@"
 run test:talos "$@"
 

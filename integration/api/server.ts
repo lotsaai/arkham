@@ -63,28 +63,31 @@ const issuerFetch = (req: Request) => {
   return new Response("not found\n", { status: 404 });
 };
 
-// Issuer paths first, then the bearer-checked API. `http2` makes the
-// listener negotiate ALPN, so a client that offers `http/1.1` gets HTTP
-// framing through arkham.
+const apiFetch = (req: Request) => {
+  const pathname = new URL(req.url).pathname;
+  if (pathname === "/.well-known/openid-configuration" || pathname === "/token") {
+    return issuerFetch(req);
+  }
+  return fetch(req);
+};
+
+// `http2` makes the listener negotiate ALPN, so a client that offers
+// `http/1.1` gets HTTP framing through arkham.
 Bun.serve({
   hostname: "0.0.0.0",
   port: 8443,
   tls,
   http2: true,
-  fetch: (req: Request) => {
-    const pathname = new URL(req.url).pathname;
-    if (pathname === "/.well-known/openid-configuration" || pathname === "/token") {
-      return issuerFetch(req);
-    }
-    return fetch(req);
-  },
+  fetch: apiFetch,
 });
 
 // Plain HTTP twin for the http:// grant scenario (transparent capture).
 Bun.serve({
   hostname: "0.0.0.0",
   port: 8000,
-  fetch,
+  // The Windows fnox operator uses the loopback-only HTTP issuer. It
+  // must not modify the Windows trust store to consume the fixture CA.
+  fetch: process.env.ARKHAM_FIXTURE_IP ? apiFetch : fetch,
 });
 
 type LineState = { buf: string };

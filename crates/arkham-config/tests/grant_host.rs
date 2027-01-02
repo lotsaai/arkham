@@ -147,13 +147,14 @@ fn hostpat_and_token_endpoint_match_independent_oracle() {
   assert!(oracle.is_file(), "missing oracle at {}", oracle.display());
 
   let payload = serde_json::to_vec(&cases).expect("serialize cases");
-  let mut child = Command::new("python3")
+  let python = if cfg!(windows) { "python" } else { "python3" };
+  let mut child = Command::new(python)
     .arg(&oracle)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::inherit())
     .spawn()
-    .unwrap_or_else(|e| panic!("spawn python3 {}: {e}", oracle.display()));
+    .unwrap_or_else(|e| panic!("spawn {python} {}: {e}", oracle.display()));
   let mut stdin = child.stdin.take().expect("stdin");
   stdin.write_all(&payload).expect("write cases");
   drop(stdin);

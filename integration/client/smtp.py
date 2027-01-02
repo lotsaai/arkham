@@ -84,9 +84,11 @@ def prove_direct(url: str) -> None:
 
 def prove_submission(url: str) -> None:
     user, password = credentials(url)
+    target = urlparse(url)
+    endpoint = (target.hostname, target.port or 587)
     # AUTH on a cleartext submission session is refused. A fresh session
     # then upgrades and authenticates with the decoy, which the proxy swaps.
-    early = smtplib.SMTP("mail", 587, timeout=15)
+    early = smtplib.SMTP(*endpoint, timeout=15)
     try:
         early.ehlo()
         try:
@@ -103,7 +105,7 @@ def prove_submission(url: str) -> None:
         except smtplib.SMTPException:
             early.close()
 
-    plain = smtplib.SMTP("mail", 587, timeout=15)
+    plain = smtplib.SMTP(*endpoint, timeout=15)
     try:
         plain.ehlo()
         plain.starttls(context=context())
@@ -118,7 +120,7 @@ def prove_submission(url: str) -> None:
         except smtplib.SMTPException:
             plain.close()
 
-    login = smtplib.SMTP("mail", 587, timeout=15)
+    login = smtplib.SMTP(*endpoint, timeout=15)
     try:
         login.ehlo()
         login.starttls(context=context())
@@ -134,7 +136,7 @@ def prove_submission(url: str) -> None:
         except smtplib.SMTPException:
             login.close()
 
-    mechanism = smtplib.SMTP("mail", 587, timeout=15)
+    mechanism = smtplib.SMTP(*endpoint, timeout=15)
     try:
         mechanism.ehlo()
         mechanism.starttls(context=context())
@@ -149,7 +151,7 @@ def prove_submission(url: str) -> None:
         except smtplib.SMTPException:
             mechanism.close()
 
-    wrong = smtplib.SMTP("mail", 587, timeout=15)
+    wrong = smtplib.SMTP(*endpoint, timeout=15)
     try:
         wrong.ehlo()
         wrong.starttls(context=context())
@@ -172,7 +174,9 @@ def prove_submission(url: str) -> None:
 
 def prove_smtps(url: str) -> None:
     user, password = credentials(url)
-    smtp = smtplib.SMTP_SSL("mail", 465, context=context(), timeout=15)
+    target = urlparse(url)
+    endpoint = (target.hostname, target.port or 465)
+    smtp = smtplib.SMTP_SSL(*endpoint, context=context(), timeout=15)
     try:
         smtp.ehlo()
         code, text = auth_via(smtp, "PLAIN", user, password)
@@ -185,7 +189,7 @@ def prove_smtps(url: str) -> None:
         except smtplib.SMTPException:
             smtp.close()
 
-    wrong = smtplib.SMTP_SSL("mail", 465, context=context(), timeout=15)
+    wrong = smtplib.SMTP_SSL(*endpoint, context=context(), timeout=15)
     try:
         wrong.ehlo()
         try:

@@ -2,7 +2,7 @@
 // client file. Hard bounds everywhere: 5s per network await, 20s per
 // scenario, and 90s for the whole run. The first failure ends the run.
 import { readFile, writeFile } from "node:fs/promises";
-import { Socket } from "node:net";
+import { isIP, Socket } from "node:net";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 
 export const CERT_DIR = process.env.CERT_DIR ?? "/certs";
@@ -38,7 +38,8 @@ async function decoysFromArkham(names: string[]): Promise<Record<string, string>
   process.exit(1);
 }
 
-const decoys = await decoysFromArkham(["GH_TOKEN", "OIDC_CLIENT_SECRET"]);
+// Linux serve publishes its table; Windows agent injects its project decoys.
+const decoys = process.platform === "win32" ? process.env : await decoysFromArkham(["GH_TOKEN", "OIDC_CLIENT_SECRET"]);
 export const FAKE = decoys.GH_TOKEN ?? "";
 export const OIDC_FAKE_SECRET = decoys.OIDC_CLIENT_SECRET ?? "";
 
@@ -61,7 +62,7 @@ export function stage(what: string) {
 
 export async function tlsTo(host: string, port: number, ca: Buffer): Promise<TLSSocket> {
   stage(`tls ${host}:${port} connecting`);
-  const tls = tlsConnect({ host, port, servername: host, ca, rejectUnauthorized: true });
+  const tls = tlsConnect({ host, port, servername: isIP(host) ? undefined : host, ca, rejectUnauthorized: true });
   await race(`tls ${host}:${port} handshake`, new Promise<void>((resolve, reject) => {
     tls.once("secureConnect", () => resolve());
     tls.once("error", reject);
@@ -136,7 +137,7 @@ export async function retry(scheme: string, what: string, fn: () => Promise<bool
   process.exit(1);
 }
 
-export const ca = await readFile(`${CERT_DIR}/ca.crt`);
+export const ca = await readFile(process.env.PROTOCOL_CLIENT_CA ?? `${CERT_DIR}/ca.crt`);
 
 export function errorText(err: unknown): string {
   if (err instanceof Error) {

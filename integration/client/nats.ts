@@ -1,6 +1,6 @@
 // nats scenarios through arkham's transparent capture. The client holds only decoys.
+import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { connect } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { connect as natsConnect, credsAuthenticator, nkeyAuthenticator, type Authenticator, type NatsConnection } from "@nats-io/transport-node";
@@ -101,7 +101,7 @@ type NatsContextFile = {
 };
 
 function natsConfigDir(): string {
-  return join(homedir(), ".config", "nats");
+  return process.env.PROTOCOL_NATS_CONFIG ?? join(homedir(), ".config", "nats");
 }
 
 async function installNatsContext(name: string, body: NatsContextFile): Promise<void> {
@@ -111,8 +111,7 @@ async function installNatsContext(name: string, body: NatsContextFile): Promise<
   await writeFile(join(root, "context.txt"), `${name}\n`);
 }
 
-async function selectedNatsContext(): Promise<NatsContextFile> {
-  const root = natsConfigDir();
+async function selectedNatsContext(root = natsConfigDir()): Promise<NatsContextFile> {
   const name = (await readFile(join(root, "context.txt"), "utf8")).trim();
   const raw = await readFile(join(root, "context", `${name}.json`), "utf8");
   return JSON.parse(raw) as NatsContextFile;
@@ -158,10 +157,11 @@ function natsRejected(err: unknown): boolean {
 
 if (process.env.NATS_DISCOVERED === "1") {
   await once("nats", "nats host ~/.config/nats discovery swaps the mounted decoy nkey; publish and receive", async () => {
-    const ctx = await selectedNatsContext();
+    const ctx = await selectedNatsContext(process.env.PROTOCOL_NATS_DISCOVERY_ROOT);
     if (!ctx.nkey || !ctx.url) return false;
     const nkeyPath = ctx.nkey.startsWith("~/") ? join(homedir(), ctx.nkey.slice(2)) : ctx.nkey;
     const fromFile = nkeySeed(await readFile(nkeyPath));
+    if (process.env.PROTOCOL_NATS_DISCOVERY_DIGEST === createHash("sha256").update(fromFile).digest("hex")) return false;
     if (NATS_NKEY_URL) {
       const fnoxFake = decodeURIComponent(new URL(NATS_NKEY_URL).password);
       if (new TextDecoder().decode(fromFile).includes(fnoxFake)) return false;

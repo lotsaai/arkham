@@ -1,0 +1,22 @@
+[package]
+name = "arkham-wdk-sys"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata.dist]
+dist = false
+
+[build-dependencies]
+bindgen = { workspace = true }
+
+[lints.rust]
+# Keep the identifiers and ABI from the source WDK, not Rust naming conventions.
+non_camel_case_types = "allow"
+non_snake_case = "allow"
+non_upper_case_globals = "allow"
+unnecessary_transmutes = "allow"
+
+[lints.clippy]
+# No style rewrites for macro/union and bitfield code emitted by bindgen.
+all = "allow"

@@ -20,7 +20,9 @@ use std::sync::LazyLock;
 
 use arkham_config::{Decoys, IfMissing, SandboxDecoys};
 use arkham_paths::{normalize, path_under_home};
-use arkham_pki::{CertAuthority, client_pair_pem};
+#[cfg(test)]
+use arkham_pki::CertAuthority;
+use arkham_pki::ClientCertificateIssuer;
 use arkham_tool_config::{DecoyFile, DerivedRule, Error as ToolError, RewriteAdapted, context_label, origin};
 use regex::{Error as RegexError, Regex};
 use secrecy::SecretString;
@@ -81,7 +83,13 @@ struct FoundCred {
 ///
 /// Returns an error naming the file when a context cannot be read or
 /// rewritten, or when a decoy cannot be minted.
-pub fn adapt(root: &Path, home: &str, host_home: &Path, ca: &CertAuthority, decoys: &mut SandboxDecoys) -> Result<Vec<AdaptedNats>> {
+pub fn adapt(
+  root: &Path,
+  home: &str,
+  host_home: &Path,
+  ca: &dyn ClientCertificateIssuer,
+  decoys: &mut SandboxDecoys,
+) -> Result<Vec<AdaptedNats>> {
   let dir = root.join("context");
   if !dir.is_dir() {
     return Ok(Vec::new());
@@ -128,7 +136,7 @@ fn map_context(
   home: &str,
   host_home: &Path,
   root: &Path,
-  ca: &CertAuthority,
+  ca: &dyn ClientCertificateIssuer,
   decoys: &mut SandboxDecoys,
 ) -> Result<AdaptedNats> {
   let name = path
@@ -207,7 +215,7 @@ fn guest_tls(
   decoy: &mut Map<String, Value>,
   label: &str,
   home: &str,
-  ca: &CertAuthority,
+  ca: &dyn ClientCertificateIssuer,
   decoys: &mut Decoys,
 ) -> Result<Vec<DecoyFile>> {
   let mut files = Vec::new();
@@ -221,11 +229,11 @@ fn guest_tls(
     });
   };
   if !text(doc, "ca").is_empty() {
-    mount("ca", "guest-ca.pem", ca.cert_pem());
+    mount("ca", "guest-ca.pem", ca.certificate_pem().to_vec());
   }
   if !text(doc, "cert").is_empty() {
     let name = format!("{BLOB_PREFIX_NATS}{label}");
-    let (cert, key) = decoys.pair(&name, || client_pair_pem(ca, &name))?;
+    let (cert, key) = decoys.pair(&name, || ca.issue_client(&name))?;
     mount("cert", "guest-cert.pem", cert.into_bytes());
     mount("key", "guest-key.pem", key.into_bytes());
   }
@@ -447,8 +455,7 @@ fn public_url(url: &Url) -> String {
 }
 
 /// The operator's own `cert`, `key`, and `ca` files, each with the query
-/// parameter that names it on the real string. The daemon reads them where
-/// the operator keeps them; nothing is copied.
+/// parameter that names it on the real string.
 fn tls_files(path: &Path, doc: &Map<String, Value>, host_home: &Path, root: &Path) -> Result<Vec<(&'static str, String)>> {
   if text(doc, "cert").is_empty() != text(doc, "key").is_empty() {
     return Err(invalid(path, "`cert` and `key` come together"));
@@ -490,11 +497,16 @@ fn guest_file(source: Option<&Path>, host_home: &Path, home: &str, fallback: &st
 mod tests {
   use std::collections::BTreeSet;
   use std::error::Error as StdError;
+  #[cfg(unix)]
+  use std::os::unix::fs::symlink as symlink_file;
+  #[cfg(windows)]
+  use std::os::windows::fs::symlink_file;
 
   use arkham_config::RuleCfg;
   use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
   use pretty_assertions::assert_eq;
   use secrecy::ExposeSecret as _;
+  use serde_json::json;
   use tempfile::tempdir;
 
   use super::*;
@@ -631,7 +643,7 @@ mod tests {
     write_context(
       &root,
       "demo",
-      &format!(r#"{{"url":"nats://nats.internal:4222","creds":"{}"}}"#, creds.display()),
+      &json!({ "url": "nats://nats.internal:4222", "creds": creds }).to_string(),
     );
     let found = adapted(&root, home.path());
     let rule = rule_of(&found);
@@ -665,11 +677,7 @@ mod tests {
     let nkey = root.join("operator.nk");
     fs::create_dir_all(&root).unwrap();
     fs::write(&nkey, format!("{seed}\n")).unwrap();
-    write_context(
-      &root,
-      "keyed",
-      &format!(r#"{{"url":"nats://127.0.0.1:4222","nkey":"{}"}}"#, nkey.display()),
-    );
+    write_context(&root, "keyed", &json!({ "url": "nats://127.0.0.1:4222", "nkey": nkey }).to_string());
     let found = adapted(&root, home.path());
     let rule = rule_of(&found);
     let real = rule.real.unwrap().expose_secret().to_string();
@@ -752,12 +760,14 @@ mod tests {
     write_context(
       &root,
       "demo",
-      &format!(
-        r#"{{"url":"nats://nats.internal:4222","token":"real-token","ca":"{}","cert":"{}","key":"{}"}}"#,
-        root.join("ca.pem").display(),
-        root.join("c.pem").display(),
-        root.join("c.key").display()
-      ),
+      &json!({
+        "url": "nats://nats.internal:4222",
+        "token": "real-token",
+        "ca": root.join("ca.pem"),
+        "cert": root.join("c.pem"),
+        "key": root.join("c.key"),
+      })
+      .to_string(),
     );
     let found = adapted(&root, home.path());
     let decoy: Value = serde_json::from_str(&found.adapted.decoy).unwrap();
@@ -801,12 +811,13 @@ mod tests {
     write_context(
       &root,
       "demo",
-      &format!(
-        r#"{{"url":"nats://nats.internal:4222","nkey":"{}","cert":"{}","key":"{}"}}"#,
-        nkey.display(),
-        root.join("c.pem").display(),
-        root.join("c.key").display()
-      ),
+      &json!({
+        "url": "nats://nats.internal:4222",
+        "nkey": nkey,
+        "cert": root.join("c.pem"),
+        "key": root.join("c.key"),
+      })
+      .to_string(),
     );
     let ca = CertAuthority::generate().expect("ca");
     let mut decoys = SandboxDecoys::new("/fixture".into());
@@ -899,7 +910,7 @@ mod tests {
     fs::write(&outside, decorate_creds(&jwt, &seed)).unwrap();
     let creds = root.join("creds");
     fs::create_dir_all(&creds).unwrap();
-    std::os::unix::fs::symlink(&outside, creds.join("link.creds")).unwrap();
+    symlink_file(&outside, creds.join("link.creds")).unwrap();
     write_context(&root, "demo", r#"{"url":"nats://nats.internal:4222","creds":"creds/link.creds"}"#);
     let found = adapted(&root, home.path());
     let guest = found
@@ -956,7 +967,7 @@ mod tests {
     write_context(
       &root,
       "demo",
-      &format!(r#"{{"url":"nats://nats.internal:4222","creds":"{}"}}"#, creds.display()),
+      &json!({ "url": "nats://nats.internal:4222", "creds": creds }).to_string(),
     );
     let found = adapted(&root, home.path());
     let real = rule_of(&found).real.unwrap().expose_secret().to_string();
@@ -1066,7 +1077,7 @@ mod tests {
     write_context(
       &root,
       "demo",
-      &format!(r#"{{"url":"nats://nats.internal:4222","creds":"{}"}}"#, creds.display()),
+      &json!({ "url": "nats://nats.internal:4222", "creds": creds }).to_string(),
     );
     let found = adapted(&root, home.path());
     let containers: Vec<&str> = found.adapted.decoy_files.iter().map(|file| file.container.as_str()).collect();
@@ -1140,7 +1151,7 @@ mod tests {
     write_context(
       &root,
       "demo",
-      &format!(r#"{{"url":"nats://nats.internal:4222","creds":"{}"}}"#, creds.display()),
+      &json!({ "url": "nats://nats.internal:4222", "creds": creds }).to_string(),
     );
     run(&root, home.path()).unwrap_err();
     fs::write(&creds, format!("{jwt}\n{seed}\n")).unwrap();

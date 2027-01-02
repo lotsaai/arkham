@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use arkham_config::{AppConfig, GuestTlsMode, Registry, SandboxDecoys, config_dir, project_profiles_dir};
 use arkham_fnox::FnoxSource;
+#[cfg(test)]
 use arkham_pki::CertAuthority;
+use arkham_pki::ClientCertificateIssuer;
 use dirs::home_dir;
 use xpanda::Xpanda;
 
@@ -38,6 +40,12 @@ pub(crate) struct HostMaterial {
   pub mounts: Vec<Mount>,
   /// Rewritten file mounts.
   pub file_mounts: Vec<Mount>,
+  /// Real files which are protected even when the native twin uses another path.
+  #[cfg(windows)]
+  pub rewrite_originals: Vec<PathBuf>,
+  /// Native tool configuration pointers for the workload.
+  #[cfg(windows)]
+  pub tool_env: Vec<(&'static str, String)>,
   /// Names copied through from the operator environment.
   pub passthrough: Vec<String>,
   /// Configured shell, when one is set.
@@ -77,7 +85,7 @@ impl HostMaterial {
   /// # Errors
   ///
   /// Returns an error when a pair cannot be minted or written.
-  pub fn guest_identity_mounts(&mut self, ca: &CertAuthority) -> Result<Vec<Mount>, Error> {
+  pub fn guest_identity_mounts(&mut self, ca: &dyn ClientCertificateIssuer) -> Result<Vec<Mount>, Error> {
     let mtls = self
       .config
       .rules
@@ -100,7 +108,7 @@ struct StackBuilder<'a> {
   /// against.
   layout: Layout,
   /// The CA the adapters mint guest identities from.
-  ca: &'a CertAuthority,
+  ca: &'a dyn ClientCertificateIssuer,
   /// Secret selection: fnox discovery joined against the registry.
   selection: Selection,
   /// The workspace's merged config.
@@ -120,6 +128,10 @@ struct StackBuilder<'a> {
   /// Rewritten-file mounts, from [`StackBuilder::rewrites`] and
   /// [`StackBuilder::ambient`].
   file_mounts: Vec<Mount>,
+  #[cfg(windows)]
+  rewrite_originals: Vec<PathBuf>,
+  #[cfg(windows)]
+  tool_env: Vec<(&'static str, String)>,
 }
 
 impl<'a> StackBuilder<'a> {
@@ -133,11 +145,16 @@ impl<'a> StackBuilder<'a> {
     root: &Path,
     config: AppConfig,
     scratch: &Path,
-    ca: &'a CertAuthority,
+    ca: &'a dyn ClientCertificateIssuer,
     table: SandboxDecoys,
     selection: Selection,
   ) -> Result<Self, Error> {
-    let host = home_dir();
+    // The Windows Known Folder lookup ignores IsolatedHome's profile override.
+    let host = if cfg!(all(test, windows)) {
+      std::env::home_dir()
+    } else {
+      home_dir()
+    };
     let raw_home = host.clone().ok_or(Error::NoHome)?.to_string_lossy().into_owned();
     let referenced = config.workspace.referenced_variables(&[raw_home.as_str()]);
     let env = resolution_env(&selection.registry, selection.fnox.as_ref(), &referenced).await?;
@@ -163,12 +180,16 @@ impl<'a> StackBuilder<'a> {
       table,
       grants: Vec::new(),
       file_mounts: Vec::new(),
+      #[cfg(windows)]
+      rewrite_originals: Vec::new(),
+      #[cfg(windows)]
+      tool_env: Vec::new(),
     })
   }
 
   /// Resolve the rules' real values, then select the decoys the agent
-  /// environment holds: a name a token rule covers carries the decoy that
-  /// rule's grant will, its pattern fitted to the real value's length.
+  /// environment holds: a connection rule uses its stated fake string,
+  /// and a token rule uses the sandbox decoy shared with its grant.
   /// Check the passthrough names against them.
   ///
   /// # Errors
@@ -179,7 +200,7 @@ impl<'a> StackBuilder<'a> {
     arkham_fnox::resolve(&mut self.config, &self.selection.registry, self.selection.fnox.clone(), claimed).await?;
     self.decoys = self.selection.select(&self.config.rules, claimed, &self.env, &mut self.table)?;
     validate_passthrough(&self.config.rules, &self.decoys, &self.config.workspace.passthrough)?;
-    if let Some(warning) = self.selection.coverage_warning(&self.config.workspace.passthrough) {
+    if let Some(warning) = self.selection.coverage_warning(&self.decoys, &self.config.workspace.passthrough) {
       tracing::warn!("{warning}");
     }
     Ok(self)
@@ -210,6 +231,8 @@ impl<'a> StackBuilder<'a> {
     .await?;
     self.grants = rewritten.grants;
     self.file_mounts = rewritten.mounts;
+    #[cfg(windows)]
+    self.rewrite_originals.extend(rewritten.originals);
     Ok(self)
   }
 
@@ -239,6 +262,10 @@ impl<'a> StackBuilder<'a> {
     .await?;
     self.grants.extend(derived.grants);
     self.file_mounts.extend(derived.mounts);
+    #[cfg(windows)]
+    self.rewrite_originals.extend(derived.originals);
+    #[cfg(windows)]
+    self.tool_env.extend(derived.env);
     Ok(self)
   }
 }
@@ -254,7 +281,7 @@ pub(crate) async fn host_material(
   root: &Path,
   config: AppConfig,
   scratch: &Path,
-  ca: &CertAuthority,
+  ca: &dyn ClientCertificateIssuer,
   claimed: &[&'static str],
   table: SandboxDecoys,
   selection: Selection,
@@ -281,6 +308,10 @@ pub(crate) async fn host_material(
     grants: built.grants,
     mounts: built.mounts,
     file_mounts: built.file_mounts,
+    #[cfg(windows)]
+    rewrite_originals: built.rewrite_originals,
+    #[cfg(windows)]
+    tool_env: built.tool_env,
     layout: built.layout,
   })
 }

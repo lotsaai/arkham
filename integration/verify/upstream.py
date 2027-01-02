@@ -3,6 +3,7 @@
 and echoes it in the body. Binds UPSTREAM_HOST (default 127.0.0.1). Serves TLS
 when CERT and KEY are set."""
 import os
+import socket
 import ssl
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -25,10 +26,17 @@ class Handler(BaseHTTPRequestHandler):
     pass
 
 
-server = HTTPServer((os.environ.get("UPSTREAM_HOST", "127.0.0.1"), port), Handler)
+host = os.environ.get("UPSTREAM_HOST", "127.0.0.1")
+
+
+class FixtureServer(HTTPServer):
+  address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
+server = FixtureServer((host, port), Handler)
 if os.environ.get("CERT"):
   ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
   ctx.load_cert_chain(os.environ["CERT"], os.environ["KEY"])
   server.socket = ctx.wrap_socket(server.socket, server_side=True)
-print("upstream ready", flush=True)
+print(f"upstream ready {server.server_port}", flush=True)
 server.serve_forever()

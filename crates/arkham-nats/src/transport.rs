@@ -9,12 +9,11 @@
 
 use std::io::{Error as IoError, ErrorKind};
 use std::iter::once;
-use std::path::Path;
 
-use arkham_config::{GuestTlsMode, RootCert};
+use arkham_config::{GuestTlsMode, Material, RootCert};
 use arkham_transport::{
-  Conn, Error as TransportError, Prefixed, Rewritten, TLS_RECORD_HANDSHAKE, TlsCache, TlsHalves, Wire, dial_marked, guest_tls_opening,
-  log_hits, relay_guarded, within,
+  Conn, Error as TransportError, Prefixed, Rewritten, TLS_RECORD_HANDSHAKE, TlsCache, TlsHalves, Wire, guest_tls_opening, log_hits,
+  relay_guarded, within,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
@@ -47,12 +46,12 @@ impl TlsHalves for NatsTransport<'_> {
     }
   }
 
-  fn client_paths<'a>(&self, scope: &'a NatsScope) -> Option<(&'a Path, &'a Path)> {
+  fn client_materials<'a>(&self, scope: &'a NatsScope) -> Option<(&'a Material, &'a Material)> {
     let NatsUpstream::Tls { trust, .. } = &scope.upstream_tls else {
       return None;
     };
     let identity = trust.identity.as_ref()?;
-    Some((identity.cert.as_path(), identity.key.as_path()))
+    Some((&identity.cert, &identity.key))
   }
 
   fn guest_tls(&self, scope: &NatsScope) -> GuestTlsMode {
@@ -134,7 +133,7 @@ impl NatsTransport<'_> {
   {
     let scope = &open.route.scope;
     let upstream = &scope.upstream;
-    let mut tcp = dial_marked(&upstream.host, upstream.port, open.conn.fwmark, open.conn.resolve).await?;
+    let mut tcp = open.conn.dial.connect(&upstream.host, upstream.port).await?;
     let (mut down, mut up) = open.pair(true);
     let Some(rest) = server_info(&mut tcp, &mut up, &mut down, &mut guest).await? else {
       return Ok(());
@@ -177,7 +176,7 @@ impl NatsTransport<'_> {
     };
     let scope = &open.route.scope;
     let upstream = &scope.upstream;
-    let tcp = dial_marked(&upstream.host, upstream.port, conn.fwmark, conn.resolve).await?;
+    let tcp = conn.dial.connect(&upstream.host, upstream.port).await?;
     let mut server = within("nats", conn.budget, self.connect_server(scope, &upstream.host, tcp)).await?;
     let mut guest = within(
       "nats",
@@ -351,6 +350,7 @@ mod tests {
     let mint = MintBucket::new();
     let connect = b"CONNECT {\"user\":\"agent\",\"pass\":\"arkham_fake_nats_pass\"}\r\n"; // betterleaks:allow
     let relay = tokio::spawn(async move {
+      let resolve = BTreeMap::new();
       let open = Open {
         route: &route,
         conn: Conn {
@@ -360,8 +360,7 @@ mod tests {
           initial: connect,
           budget: Duration::from_secs(10),
           mint: &mint,
-          fwmark: None,
-          resolve: &BTreeMap::new(),
+          dial: arkham_transport::Dial::new(None, &resolve),
           tls: &tls,
         },
         authority: "nats.internal",

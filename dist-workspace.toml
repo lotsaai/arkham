@@ -8,8 +8,8 @@ cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
 # The release build must not run `cargo build --workspace`: workspace member
-# `arkham-ebpf-programs` only compiles for the `bpf` target (see hk.pkl), so a
-# host `--workspace` build dies on the panic handler.
+# `arkham-ebpf-programs` only compiles for the `bpf` target, and the Windows
+# kernel driver needs the WDK and the `wfp-driver` profile.
 #
 # cargo has no per-member exclusion for `--workspace` (mise-style `--exclude`
 # is a cargo CLI flag dist never passes; `default-members` is ignored by

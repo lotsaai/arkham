@@ -174,6 +174,47 @@ async fn tls_through_splice_leaves_fake_untouched() {
 }
 
 #[tokio::test]
+async fn failed_granted_dial_forwards_the_decoy_to_the_captured_address() {
+  install_crypto_provider();
+  let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port = local_addr(&stub).port();
+  // TCP rejects multicast immediately; Darwin drops SYNs to bound sockets that aren't listening.
+  let unavailable = IpAddr::from([224, 0, 0, 1]);
+  let ca = CertAuthority::generate().unwrap();
+  let cert = ca.generate_domain_cert("localhost").unwrap();
+  let acceptor = TlsAcceptor::from(Arc::new(stub_server_config(&cert.server_config, Alpn::Http1)));
+  let mut roots = rustls::RootCertStore::empty();
+  roots.add(ca.cert_der().clone()).unwrap();
+  let connector = TlsConnector::from(guest_client_config(roots, Alpn::Http1));
+  let state = test_state_with_budget(
+    localhost_grant(port, "fixture-decoy", "fixture-real"),
+    Vec::new(),
+    &ca,
+    10,
+    BTreeMap::from([("localhost".to_string(), vec![unavailable])]),
+  );
+  let (client, guest) = tokio::io::duplex(4096);
+  let upstream = tokio::spawn(async move {
+    let (upstream, _) = stub.accept().await.unwrap();
+    let mut tls = acceptor.accept(upstream).await.unwrap();
+    let head = read_head_from(&mut tls).await;
+    assert!(String::from_utf8(head).unwrap().contains("Authorization: Bearer fixture-decoy\r\n"));
+    tls.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+  });
+  let relay = tokio::spawn(async move { crate::serve_captured_stream(guest, &state, 0, "127.0.0.1", port, "127.0.0.1").await });
+  let handshake = connector.connect(ServerName::try_from("localhost").unwrap(), client);
+  let mut tls = tokio::time::timeout(Duration::from_secs(10), handshake).await.unwrap().unwrap();
+  tls
+    .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fixture-decoy\r\n\r\n")
+    .await
+    .unwrap();
+  assert!(read_head_from(&mut tls).await.starts_with(b"HTTP/1.1 204 "));
+  drop(tls);
+  upstream.await.unwrap();
+  relay.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn https_scope_without_alpn_is_http() {
   // No ALPN agreed: an `https://` grant is still HTTP/1.1, so the bearer
   // swaps even though the decoy and the real value differ in length.

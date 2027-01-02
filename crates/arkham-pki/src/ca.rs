@@ -4,7 +4,7 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::str;
 use std::sync::{Arc, LazyLock};
@@ -23,6 +23,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::{Duration, OffsetDateTime};
 
 use crate::error::Error;
+use crate::key_file;
 
 /// Leaf validity for generated per-domain certificates.
 const LEAF_VALIDITY_HOURS: u64 = 24;
@@ -32,6 +33,32 @@ pub struct CertAuthority {
   cert_der: CertificateDer<'static>,
   /// PEM-encoded CA certificate (for client installation).
   cert_pem: String,
+}
+
+/// The public trust anchor and client-only issuance needed by project preparation.
+///
+/// A privileged daemon can provide these operations without sharing its CA
+/// signing key or permitting a builder to request a server certificate.
+pub trait ClientCertificateIssuer: Debug + Sync {
+  /// The public CA certificate as PEM bytes.
+  fn certificate_pem(&self) -> &[u8];
+
+  /// Mint a client-authentication identity as a PEM chain and PKCS8 key.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the issuer cannot provide a signed identity.
+  fn issue_client(&self, name: &str) -> Result<(String, String), Error>;
+}
+
+impl ClientCertificateIssuer for CertAuthority {
+  fn certificate_pem(&self) -> &[u8] {
+    self.cert_pem.as_bytes()
+  }
+
+  fn issue_client(&self, name: &str) -> Result<(String, String), Error> {
+    client_pair_pem(self, name)
+  }
 }
 
 impl Debug for CertAuthority {
@@ -177,7 +204,7 @@ fn generate_and_persist(path: &Path) -> Result<CertAuthority, Error> {
   let ca = CertAuthority::generate()?;
   let mut contents = ca.cert_pem();
   contents.extend_from_slice(&ca.key_pem());
-  match persist_ca_0600(path, &contents) {
+  match persist_ca(path, &contents) {
     Ok(()) => Ok(ca),
     // Raced with another process creating it: load the winner.
     Err(err) if err.kind() == ErrorKind::AlreadyExists => load_ca_file_with_retry(path),
@@ -191,34 +218,30 @@ fn generate_and_persist(path: &Path) -> Result<CertAuthority, Error> {
 /// unchanged split file is left alone and a write failure is a warning rather
 /// than a startup error, so a read-only mount still serves.
 fn sync_split_pems(path: &Path, ca: &CertAuthority) {
-  for (target, contents, mode) in [
-    (path.with_extension("crt"), ca.cert_pem(), 0o644),
-    (path.with_extension("key"), ca.key_pem(), 0o600),
-  ] {
-    if fs::read(&target).is_ok_and(|existing| existing == contents) {
-      continue;
-    }
-    if let Err(err) = write_with_mode(&target, &contents, mode) {
-      tracing::warn!(path = %target.display(), %err, "failed to write the split CA file");
-    }
+  let cert = path.with_extension("crt");
+  if let Err(err) = sync_split_cert(&cert, ca.cert_pem.as_bytes()) {
+    tracing::warn!(path = %cert.display(), %err, "failed to write the split CA file");
+  }
+
+  let key = path.with_extension("key");
+  if let Err(err) = key_file::sync_split_key(&key, &ca.key_pem()) {
+    tracing::warn!(path = %key.display(), %err, "failed to write the split CA file");
   }
 }
 
-/// Write `contents` to `target`, forcing `mode` so a umask cannot leave the
-/// private key world readable.
-fn write_with_mode(target: &Path, contents: &[u8], mode: u32) -> std::io::Result<()> {
-  let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).open(target)?;
-  file.write_all(contents)?;
-  file.sync_all()?;
-  set_mode(target, mode)
-}
-
-#[cfg(unix)]
-fn set_mode(target: &Path, mode: u32) -> std::io::Result<()> {
-  fs::set_permissions(target, fs::Permissions::from_mode(mode))
+fn sync_split_cert(target: &Path, contents: &[u8]) -> std::io::Result<()> {
+  if !fs::read(target).is_ok_and(|existing| existing == contents) {
+    let mut file = fs::File::create(target)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o644))?;
+  }
+  Ok(())
 }
 
 fn load_ca_file(path: &Path) -> Result<CertAuthority, Error> {
+  #[cfg(unix)]
   warn_on_loose_ca_perms(path);
   let text = fs::read_to_string(path)?;
   let key_start = text
@@ -254,12 +277,10 @@ fn load_ca_file_with_retry(path: &Path) -> Result<CertAuthority, Error> {
   Err(last.unwrap_or_else(|| Error::NeverReadable { path: path.to_path_buf() }))
 }
 
-#[cfg(unix)]
-fn persist_ca_0600(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-  let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-  file.write_all(contents)?;
-  file.sync_all()?;
+fn persist_ca(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+  key_file::write_new(path, contents)?;
   // Best-effort dir sync so the directory entry survives a crash.
+  #[cfg(unix)]
   if let Some(parent) = path.parent()
     && let Ok(dir) = fs::File::open(parent)
   {
@@ -394,8 +415,8 @@ pub fn install_crypto_provider() {
 mod tests {
   use super::*;
   use rustls::pki_types::ServerName;
-  use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection, StreamOwned};
-  use std::io::Read as _;
+  use rustls::{CertificateError, ClientConfig, ClientConnection, RootCertStore, ServerConnection, StreamOwned};
+  use std::io::{self, Read as _};
   use std::net::{TcpListener, TcpStream};
   use tempfile::tempdir;
 
@@ -408,6 +429,7 @@ mod tests {
     let reloaded = load_or_generate(&path).unwrap();
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(reloaded.cert_der, ca.cert_der);
+    key_file::assert_owner_only(&path);
   }
 
   #[test]
@@ -438,14 +460,29 @@ mod tests {
     assert_eq!(crt, String::from_utf8(ca.cert_pem()).unwrap());
   }
 
-  #[cfg(unix)]
   #[test]
   fn split_key_is_owner_only() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("ca.pem");
     load_or_generate(&path).unwrap();
-    let mode = fs::metadata(dir.path().join("ca.key")).unwrap().permissions().mode();
-    assert_eq!(mode & 0o077, 0, "key mode was {mode:o}");
+    key_file::assert_owner_only(&path.with_extension("key"));
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn a_stale_split_key_is_replaced_without_exposing_the_key_through_the_old_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("ca.pem");
+    let key = path.with_extension("key");
+    let old_key = dir.path().join("old-key");
+    fs::write(&key, b"old contents").unwrap();
+    fs::hard_link(&key, &old_key).unwrap();
+
+    let ca = load_or_generate(&path).unwrap();
+
+    assert_eq!(fs::read(&key).unwrap(), ca.key_pem());
+    assert_eq!(fs::read(&old_key).unwrap(), b"old contents");
+    key_file::assert_owner_only(&key);
   }
 
   #[test]
@@ -486,41 +523,51 @@ mod tests {
     let leaves = [mint("127.0.0.1"), mint("localhost")];
 
     let server = thread::spawn(move || {
-      for config in leaves {
-        let Ok((stream, _)) = listener.accept() else { return };
-        let Ok(conn) = ServerConnection::new(config) else { return };
-        let mut tls = StreamOwned::new(conn, stream);
-        let _ = tls.write_all(b"ok");
-        let _ = tls.flush();
-      }
+      leaves.map(|config| {
+        let (stream, _) = listener.accept()?;
+        let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), stream);
+        // Closing with an unread request can reset the connection on Windows.
+        let mut request = [0];
+        tls.read_exact(&mut request)?;
+        assert_eq!(&request, b"x");
+        tls.write_all(b"ok")?;
+        tls.flush()
+      })
     });
 
     let mut roots = RootCertStore::empty();
     roots.add(ca.cert_der().clone()).unwrap();
-    let handshake = |label: &str| {
-      let stream = TcpStream::connect(addr).unwrap();
-      let conn = ClientConnection::new(
-        Arc::new(
-          ClientConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots.clone())
-            .with_no_client_auth(),
-        ),
-        ServerName::IpAddress(addr.ip().into()),
-      )
-      .map_err(|err| format!("{label}: connect {err}"))?;
+    let client = Arc::new(
+      ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+    let handshake = || -> io::Result<[u8; 2]> {
+      let stream = TcpStream::connect(addr)?;
+      let conn = ClientConnection::new(Arc::clone(&client), ServerName::IpAddress(addr.ip().into())).unwrap();
       let mut tls = StreamOwned::new(conn, stream);
-      tls.write_all(b"x").map_err(|err| format!("{label}: write {err}"))?;
-      let mut buf = [0u8; 2];
-      tls.read_exact(&mut buf).map_err(|err| format!("{label}: read {err}"))?;
-      Ok::<(), String>(())
+      tls.write_all(b"x")?;
+      let mut response = [0; 2];
+      tls.read_exact(&mut response)?;
+      Ok(response)
     };
 
-    let ip = handshake("the ip leaf");
-    let dns = handshake("the dns leaf");
-    server.join().unwrap();
-    assert!(ip.is_ok(), "the ip leaf failed the IP check: {ip:?}");
-    assert!(dns.is_err(), "the dns leaf passed the IP hostname check");
+    let ip = handshake();
+    let dns = handshake();
+    let [ip_peer, _] = server.join().unwrap();
+    assert_eq!(&ip.unwrap(), b"ok");
+    ip_peer.unwrap();
+    let error = dns.unwrap_err();
+    assert!(
+      matches!(
+        error.get_ref().and_then(|err| err.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::InvalidCertificate(
+          CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
+        ))
+      ),
+      "expected an IP name mismatch for the DNS leaf, got {error:?}"
+    );
   }
 }

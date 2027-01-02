@@ -10,7 +10,7 @@ x-amqp-splice-dir: &amqp-splice-dir "/out/amqp-splice"
 
 services:
   certs:
-    image: oven/bun:latest
+    image: docker.io/oven/bun:latest
     entrypoint:
       [
         "bash",
@@ -32,6 +32,7 @@ services:
       ARKHAM_NATS_JWT_REAL: ${ARKHAM_NATS_JWT_REAL:?run integration/gen-nats.sh}
       ARKHAM_AMQP_REAL: ${ARKHAM_AMQP_REAL:?copy integration/.env.example to integration/.env}
       ARKHAM_AMQP_TLS_REAL: ${ARKHAM_AMQP_TLS_REAL:?copy integration/.env.example to integration/.env}
+      ARKHAM_FIXTURE_IP: ${ARKHAM_FIXTURE_IP:-}
     volumes:
       - ./gen-certs.sh:/srv/gen-certs.sh:ro
       - ./gen-secrets.sh:/srv/gen-secrets.sh:ro
@@ -106,13 +107,14 @@ services:
         condition: service_completed_successfully
 
   api:
-    image: oven/bun:latest
+    image: docker.io/oven/bun:latest
     working_dir: /srv
     command: ["run", "server.ts"]
     environment:
       ARKHAM_REAL: ${ARKHAM_REAL:?copy integration/.env.example to integration/.env}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?copy integration/.env.example to integration/.env}
       OIDC_ACCESS_TOKEN: ${OIDC_ACCESS_TOKEN:?copy integration/.env.example to integration/.env}
+      ARKHAM_FIXTURE_IP: ${ARKHAM_FIXTURE_IP:-}
     volumes:
       - ./api:/srv:ro
       - certs:/certs:ro
@@ -124,7 +126,7 @@ services:
         condition: service_completed_successfully
 
   db:
-    image: postgres:alpine
+    image: docker.io/library/postgres:alpine
     # The image default is scram-sha-256, so this leg exercises SCRAM.
     # The key is copied out of the shared volume and re-owned: postgres
     # refuses a private key it does not own, and the volume file is root-owned.
@@ -182,7 +184,7 @@ services:
   # one username+password pair. arkham captures the client's connection,
   # swaps credentials, and tests AUTH/HELLO plus pipelining over both legs.
   redis:
-    image: redis:alpine
+    image: docker.io/library/redis:alpine
     command:
       - sh
       - -c
@@ -222,7 +224,7 @@ services:
   # default); 465 is implicit TLS. The account is added before
   # supervisord, so Dovecot's user database includes it at first start.
   mail:
-    image: mailserver/docker-mailserver:latest
+    image: docker.io/mailserver/docker-mailserver:latest
     hostname: mail.demo.test
     command: ["/bin/bash", "/tmp/docker-mailserver/add-account.sh"]
     environment:
@@ -366,7 +368,7 @@ services:
   # keeps cluster client URLs out of INFO, so the client never learns an
   # address it did not dial.
   nats:
-    image: nats:alpine
+    image: docker.io/library/nats:alpine
     command: ["nats-server", "-c", "/etc/nats/server.conf"]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz"]
@@ -375,7 +377,7 @@ services:
       retries: 15
     volumes:
       - certs:/certs:ro
-      - ../target/integration/nats/server.conf:/etc/nats/server.conf:ro
+      - ${ARKHAM_INTEGRATION_NATS_DIR:-../target/integration/nats}/server.conf:/etc/nats/server.conf:ro
     networks:
       server:
         ipv4_address: 10.202.0.90
@@ -390,7 +392,7 @@ services:
   # before the guest sends SNI, and the password grant on 4222 would
   # otherwise become the authority.
   nats-jwt:
-    image: nats:alpine
+    image: docker.io/library/nats:alpine
     command: ["nats-server", "-c", "/etc/nats/jwt.conf"]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz"]
@@ -399,8 +401,8 @@ services:
       retries: 15
     volumes:
       - certs:/certs:ro
-      - ../target/integration/nats/jwt.conf:/etc/nats/jwt.conf:ro
-      - ../target/integration/nats/operator.jwt:/etc/nats/operator.jwt:ro
+      - ${ARKHAM_INTEGRATION_NATS_DIR:-../target/integration/nats}/jwt.conf:/etc/nats/jwt.conf:ro
+      - ${ARKHAM_INTEGRATION_NATS_DIR:-../target/integration/nats}/operator.jwt:/etc/nats/operator.jwt:ro
     networks:
       server:
         ipv4_address: 10.202.0.91
@@ -418,7 +420,7 @@ services:
   # because the volume file is root-owned and the broker runs as rabbitmq.
   # 10.202.0.100, because NATS already owns 10.202.0.90.
   amqp:
-    image: rabbitmq:alpine
+    image: docker.io/library/rabbitmq:alpine
     command:
       - sh
       - -c
@@ -475,7 +477,7 @@ services:
       - DAC_OVERRIDE
     volumes:
       - ./docker/amqp-witness:/witness:ro
-      - ../target/integration/results:/out
+      - ${ARKHAM_INTEGRATION_RESULTS_DIR:-../target/integration/results}:/out
     network_mode: service:amqp
     depends_on:
       amqp:
@@ -496,7 +498,7 @@ services:
   # confined agent and must not hold NET_ADMIN. An empty SMTP_URL skips
   # the dial.
   smtp-direct:
-    image: python:slim
+    image: docker.io/library/python:slim
     working_dir: /srv
     # The image entrypoint is python3. Replace it so the shell is the process.
     entrypoint: ["bash", "-c"]
@@ -528,7 +530,7 @@ services:
     volumes:
       - ./client:/srv:ro
       - certs:/certs:ro
-      - ../target/integration/results:/out
+      - ${ARKHAM_INTEGRATION_RESULTS_DIR:-../target/integration/results}:/out
     networks:
       server:
         ipv4_address: 10.202.0.70
@@ -541,7 +543,7 @@ services:
 
   client:
     cgroup_parent: arkham-integration.slice
-    image: oven/bun:latest
+    image: docker.io/oven/bun:latest
     working_dir: /srv
     # openssh-client first: scenario 8 is a plain `ssh` binary holding only
     # the decoy identity, connecting through the transparent capture.
@@ -554,7 +556,7 @@ services:
         set -euo pipefail
         apt-get update -qq && apt-get install -qq -y openssh-client python3 iproute2
         mkdir -p /opt/client
-        cp /srv/package.json /srv/*.ts /opt/client/
+        cp /srv/package.json /srv/*.ts /srv/smtp.py /opt/client/
         (cd /opt/client && bun install)
         chmod -R a+rX /opt/client
         if [ -f /opt/nats-discovered/context.txt ]; then

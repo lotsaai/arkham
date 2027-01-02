@@ -6,7 +6,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::path::PathBuf;
 
 use arkham_config::{Material, SshScope, config_dir};
-use arkham_transport::{Conn, Error as TransportError, GuestStream, Prefixed, splice};
+use arkham_transport::{Conn, Error as TransportError, GuestStream, Prefixed};
 use dashmap::DashMap;
 use tokio::io::AsyncReadExt as _;
 use tokio::time::{Instant, timeout};
@@ -71,7 +71,7 @@ impl SshRoute {
       }
     }
     if !banner.starts_with(b"SSH-2.0-") {
-      return splice(guest, conn.dial_host, conn.port, conn.fwmark, conn.resolve, &banner).await;
+      return conn.dial.splice(guest, conn.dial_host, conn.port, &banner).await;
     }
     self.bridge(guest, banner, conn).await.map_err(|source| TransportError::Protocol {
       protocol: "ssh",
@@ -104,8 +104,7 @@ impl SshRoute {
         host: conn.dial_host.to_string(),
         port: conn.port,
         name,
-        fwmark: conn.fwmark,
-        resolve: conn.resolve.clone(),
+        dial: conn.dial.into_owned(),
       },
     )?;
     legs.serve(Prefixed::new(banner, guest), conn.budget).await

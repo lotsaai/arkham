@@ -8,7 +8,7 @@ use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 
 use arkham_config::is_fnox_config_name;
-use std::os::unix::fs::MetadataExt as _;
+use arkham_paths::FileIdentity;
 
 use crate::Error;
 
@@ -19,9 +19,9 @@ const FORGED_KEY: &[u8] = b"ARKHAM-DECOY-KEY\n";
 /// every `import` or `age_key_file` those files name.
 ///
 /// The walk does not leave `workspace`. Directory symlinks are not entered.
-/// `/` and the private session directory are not candidates. A symlinked
-/// config contributes the link path and its target file, not the target's
-/// sibling tree.
+/// Filesystem roots and the private session directory are not candidates.
+/// A symlinked config contributes the link path and its target file, not
+/// the target's sibling tree.
 ///
 /// # Errors
 ///
@@ -29,7 +29,7 @@ const FORGED_KEY: &[u8] = b"ARKHAM-DECOY-KEY\n";
 /// an unreadable import list would leave a secret file unprojected.
 pub fn projection_files(workspace: &Path) -> Result<Vec<PathBuf>, Error> {
   let mut out = Vec::new();
-  if workspace != Path::new("/") && !arkham_launch_plan::is_private_session(workspace) {
+  if !is_filesystem_root(workspace) && !arkham_launch_plan::is_private_session(workspace) {
     collect_tree(&mut out, workspace)?;
   }
   if let Some(global) = fnox_config_dir() {
@@ -47,6 +47,10 @@ pub fn projection_files(workspace: &Path) -> Result<Vec<PathBuf>, Error> {
     index = index.saturating_add(1);
   }
   Ok(out)
+}
+
+pub(crate) fn is_filesystem_root(path: &Path) -> bool {
+  path.has_root() && path.parent().is_none()
 }
 
 fn collect_tree(out: &mut Vec<PathBuf>, dir: &Path) -> Result<(), Error> {
@@ -191,16 +195,16 @@ pub fn forged_bytes(path: &Path) -> Vec<u8> {
 #[must_use]
 pub fn scan_roots(workspace: &Path, projected: &[PathBuf]) -> Vec<PathBuf> {
   let mut roots = Vec::new();
-  if workspace != Path::new("/") && !arkham_launch_plan::is_private_session(workspace) {
+  if !is_filesystem_root(workspace) && !arkham_launch_plan::is_private_session(workspace) {
     roots.push(workspace.to_path_buf());
   }
-  if let Some(dir) = fnox_config_dir().filter(|dir| dir != Path::new("/")) {
+  if let Some(dir) = fnox_config_dir().filter(|dir| !is_filesystem_root(dir)) {
     roots.push(dir);
   }
   for path in projected {
     if let Some(parent) = path
       .parent()
-      .filter(|parent| *parent != Path::new("/") && !parent.as_os_str().is_empty())
+      .filter(|parent| !is_filesystem_root(parent) && !parent.as_os_str().is_empty())
     {
       roots.push(parent.to_path_buf());
     }
@@ -216,23 +220,24 @@ pub fn scan_roots(workspace: &Path, projected: &[PathBuf]) -> Vec<PathBuf> {
   kept
 }
 
-/// Map `(device, inode)` to regular files under `roots` on `devices`.
+/// Index files under `roots` on `devices` by filesystem identity.
 ///
-/// Directories on any other device are not entered. Symlinks are not entered
-/// and are not indexed: the projection lists the link path itself, and the
-/// target is indexed when its directory is one of `roots`.
-#[must_use]
-pub fn inode_index(devices: &HashSet<u64, impl BuildHasher>, roots: &[PathBuf]) -> HashMap<(u64, u64), Vec<PathBuf>> {
+/// Directories on any other volume are not entered. Symlinks and junctions
+/// are not entered or indexed; their targets are indexed at their own paths.
+///
+/// # Errors
+/// Returns an error when a Windows path cannot be identified.
+pub fn inode_index(devices: &HashSet<u64, impl BuildHasher>, roots: &[PathBuf]) -> Result<HashMap<FileIdentity, Vec<PathBuf>>, Error> {
   let mut index = HashMap::new();
   if devices.is_empty() {
-    return index;
+    return Ok(index);
   }
   let mut pending = Vec::new();
   for root in roots {
-    let Ok(meta) = std::fs::symlink_metadata(root) else {
+    let Some((identity, meta)) = FileIdentity::walk_entry(root)? else {
       continue;
     };
-    if !devices.contains(&meta.dev()) || meta.file_type().is_symlink() {
+    if !devices.contains(&identity.volume()) {
       continue;
     }
     if meta.is_dir() {
@@ -240,7 +245,7 @@ pub fn inode_index(devices: &HashSet<u64, impl BuildHasher>, roots: &[PathBuf]) 
       continue;
     }
     if meta.is_file() {
-      index.entry((meta.dev(), meta.ino())).or_default().push(root.clone());
+      index.entry(identity).or_default().push(root.clone());
     }
   }
   while let Some(dir) = pending.pop() {
@@ -249,76 +254,40 @@ pub fn inode_index(devices: &HashSet<u64, impl BuildHasher>, roots: &[PathBuf]) 
     };
     for entry in entries.flatten() {
       let path = entry.path();
-      let Ok(meta) = std::fs::symlink_metadata(&path) else {
+      let Some((identity, meta)) = FileIdentity::walk_entry(&path)? else {
         continue;
       };
-      if !devices.contains(&meta.dev()) || meta.file_type().is_symlink() {
+      if !devices.contains(&identity.volume()) {
         continue;
       }
       if meta.is_dir() {
         pending.push(path);
         continue;
       }
-      index.entry((meta.dev(), meta.ino())).or_default().push(path);
+      index.entry(identity).or_default().push(path);
     }
   }
-  index
+  Ok(index)
 }
 
-/// Paths in `index` that share `target`'s inode, excluding `target` itself.
-#[must_use]
-pub fn indexed_aliases(index: &HashMap<(u64, u64), Vec<PathBuf>, impl BuildHasher>, target: &Path) -> Vec<PathBuf> {
-  let Ok(meta) = std::fs::metadata(target) else {
-    return Vec::new();
-  };
-  index
-    .get(&(meta.dev(), meta.ino()))
-    .map_or_default(|paths| paths.iter().filter(|path| path.as_path() != target).cloned().collect())
-}
-
-/// Other paths on `start`'s walk that name the same inode as `target`.
+/// Paths in `index` that identify the same file as `target`, excluding `target` itself.
 ///
-/// Symlinks are skipped: opening one follows it onto the overlaid target.
-/// Directories on another device are not entered.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn inode_aliases(start: &Path, target: &Path) -> Vec<PathBuf> {
-  let Ok(target_meta) = std::fs::symlink_metadata(target) else {
-    return Vec::new();
+/// # Errors
+/// Returns an error when an existing Windows target cannot be identified.
+pub fn indexed_aliases(index: &HashMap<FileIdentity, Vec<PathBuf>, impl BuildHasher>, target: &Path) -> Result<Vec<PathBuf>, Error> {
+  let Some(identity) = FileIdentity::probe(target)? else {
+    return Ok(Vec::new());
   };
-  let dev = target_meta.dev();
-  let ino = target_meta.ino();
-  let mut found = Vec::new();
-  let mut pending = vec![start.to_path_buf()];
-  while let Some(dir) = pending.pop() {
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-      continue;
-    };
-    for entry in entries.flatten() {
-      let path = entry.path();
-      let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        continue;
-      };
-      if meta.dev() != dev || meta.file_type().is_symlink() {
-        continue;
-      }
-      if meta.ino() == ino {
-        if path != target {
-          found.push(path);
-        }
-        continue;
-      }
-      if meta.is_dir() {
-        pending.push(path);
-      }
-    }
-  }
-  found
+  let Some(paths) = index.get(&identity) else {
+    return Ok(Vec::new());
+  };
+  Ok(paths.iter().filter(|path| path.as_path() != target).cloned().collect())
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::{symlink_dir, symlink_file};
 
   #[test]
   fn a_hard_link_is_an_alias_and_a_symlink_is_not() {
@@ -328,18 +297,21 @@ mod tests {
     let hard = root.path().join("hard.toml");
     std::fs::hard_link(&real, &hard).unwrap();
     let link = root.path().join("link.toml");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
-    let aliases = inode_aliases(root.path(), &real);
-    assert!(aliases.contains(&hard));
-    assert!(!aliases.iter().any(|path| path == &link));
+    symlink_file(&real, &link).unwrap();
     let outside = tempfile::tempdir().unwrap();
     let outside_hard = outside.path().join("hard.toml");
     std::fs::hard_link(&real, &outside_hard).unwrap();
-    let meta = std::fs::metadata(&real).unwrap();
-    let index = inode_index(&HashSet::from([meta.dev()]), &[root.path().to_path_buf()]);
-    let names = index.get(&(meta.dev(), meta.ino())).unwrap();
+    let outside_dir_link = root.path().join("outside");
+    symlink_dir(outside.path(), &outside_dir_link).unwrap();
+    let identity = FileIdentity::at(&real).unwrap();
+    let index = inode_index(&HashSet::from([identity.volume()]), &[root.path().to_path_buf()]).unwrap();
+    let names = index.get(&identity).unwrap();
     assert!(names.contains(&real) && names.contains(&hard), "{names:?}");
+    let aliases = indexed_aliases(&index, &real).unwrap();
+    assert!(aliases.contains(&hard));
+    assert!(!aliases.contains(&link));
     assert!(!names.iter().any(|path| path.starts_with(outside.path())), "{names:?}");
+    assert!(!names.iter().any(|path| path.starts_with(&outside_dir_link)), "{names:?}");
     let forged = forged_bytes(&real);
     assert!(
       !forged
@@ -355,11 +327,8 @@ mod tests {
     std::fs::create_dir(root.path().join("keys")).unwrap();
     let age = root.path().join("keys").join("age.txt");
     std::fs::write(&age, "AGE-SECRET-KEY-REAL\n").unwrap();
-    std::fs::write(
-      root.path().join("fnox.toml"),
-      format!("import = [\"keys/missing.toml\"]\nage_key_file = \"{}\"\n", age.display()),
-    )
-    .unwrap();
+    let key = toml::to_string(&HashMap::from([("age_key_file", &age)])).unwrap();
+    std::fs::write(root.path().join("fnox.toml"), format!("import = [\"keys/missing.toml\"]\n{key}")).unwrap();
     let files = projection_files(root.path()).unwrap();
     assert!(files.iter().any(|path| path.ends_with(".fnox.local.toml")));
     assert!(files.iter().any(|path| path.ends_with("fnox.toml")));
@@ -375,7 +344,7 @@ mod tests {
     let real = vault.join("real.toml");
     std::fs::write(&real, "# REAL_SECRET_VALUE\n").unwrap();
     let link = base.as_path().join("fnox.toml");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    symlink_file(&real, &link).unwrap();
     let hard = vault.join("alias.toml");
     std::fs::hard_link(&real, &hard).unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -383,10 +352,9 @@ mod tests {
     let files = projection_files(base.as_path()).unwrap();
     assert!(files.iter().any(|path| path == &link), "{files:?}");
     assert!(files.iter().any(|path| path == &real), "{files:?}");
-    let mut devices = HashSet::new();
-    devices.insert(std::fs::metadata(&real).unwrap().dev());
-    let index = inode_index(&devices, &scan_roots(base.as_path(), &files));
-    let aliases = indexed_aliases(&index, &link);
+    let devices = HashSet::from([FileIdentity::at(&real).unwrap().volume()]);
+    let index = inode_index(&devices, &scan_roots(base.as_path(), &files)).unwrap();
+    let aliases = indexed_aliases(&index, &link).unwrap();
     assert!(aliases.iter().any(|path| path == &hard), "{aliases:?}");
     assert!(aliases.iter().all(|path| path.starts_with(base.as_path())), "{aliases:?}");
   }
@@ -400,11 +368,11 @@ mod tests {
     let real_import = outside.join("real-import.toml");
     std::fs::write(&real_import, "# IMPORT_SECRET_VALUE\n").unwrap();
     let import_link = base.join("import-link.toml");
-    std::os::unix::fs::symlink(&real_import, &import_link).unwrap();
+    symlink_file(&real_import, &import_link).unwrap();
     let real_age = outside.join("real.age");
     std::fs::write(&real_age, "AGE-SECRET-KEY-REAL\n").unwrap();
     let age_link = base.join("age-link");
-    std::os::unix::fs::symlink(&real_age, &age_link).unwrap();
+    symlink_file(&real_age, &age_link).unwrap();
     std::fs::write(
       base.join("fnox.toml"),
       "import = [\"import-link.toml\"]\nage_key_file = \"age-link\"\n",
@@ -432,7 +400,7 @@ mod tests {
     std::fs::write(outside.join("fnox.toml"), "secret = true\n").unwrap();
     std::fs::create_dir(outside.join("deeper")).unwrap();
     std::fs::write(outside.join("deeper").join(".fnox.toml"), "deeper = true\n").unwrap();
-    std::os::unix::fs::symlink(outside.join("fnox.toml"), project.join("fnox.toml")).unwrap();
+    symlink_file(outside.join("fnox.toml"), project.join("fnox.toml")).unwrap();
     let files = projection_files(&project).unwrap();
     assert!(files.iter().any(|path| path == &nested), "{files:?}");
     assert!(files.iter().any(|path| path == &outside.join("fnox.toml")), "{files:?}");

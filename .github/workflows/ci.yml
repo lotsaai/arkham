@@ -5,6 +5,9 @@ on:
   push:
     branches: [main, master]
 
+permissions:
+  contents: read
+
 # mise reads `mise.<env>.toml` alongside `mise.toml`, so this is what selects
 # mise.ci.toml. Workflow-level so mise-action's `mise install --locked` and
 # every `run:` step see the same environment.
@@ -79,6 +82,20 @@ jobs:
       - name: Lint
         run: mise check
 
+      # Install once before parallel simulations try to extract the same archive.
+      - name: Quint evaluator
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUINT_TARGET: ${{ matrix.target }}
+        run: |-
+          set -euo pipefail
+          quint_pkg="$(mise where npm:@informalsystems/quint)/node_modules/@informalsystems/quint"
+          version="$(node -p 'require(process.argv[1]).QUINT_EVALUATOR_VERSION' "$quint_pkg/dist/src/rust/binaryManager.js")"
+          dir="$HOME/.quint/rust-evaluator-$version"
+          mkdir -p "$dir"
+          gh release download "evaluator/$version" --repo quint-co/quint --pattern "quint_evaluator-${QUINT_TARGET}.tar.gz" --output - | tar -xz -C "$dir"
+          test -x "$dir/quint_evaluator"
+
       - name: Buld & Test
         run: |-
           set -euxo pipefail
@@ -130,9 +147,8 @@ jobs:
 
   # macOS has no compose stack, no capture backends and no integration
   # services, so this job checks that the workspace builds, lints clean and
-  # passes the Rust tests there. Lint (hk) runs on Linux only; the platform
-  # specific part it would add here is clippy. arkham-ebpf is a Linux
-  # dependency of the binary, so it is excluded here.
+  # passes the Rust tests there. Clippy covers platform-specific Rust lints.
+  # arkham-ebpf is a Linux dependency of the binary, so it is excluded here.
   macos:
     runs-on: macos-latest
     env:
@@ -152,7 +168,7 @@ jobs:
         uses: jdx/mr-boxington-action@v1
 
       - name: Clippy
-        run: cargo clippy --locked --workspace --exclude arkham-ebpf-programs --exclude arkham-ebpf --all-targets -- -D warnings
+        run: bash .mise/cargo-workspace.sh clippy --locked --all-targets -- -D warnings
 
       # Linux routes all of 127.0.0.0/8 to loopback; macOS answers on
       # 127.0.0.1 only. The dial and model replay tests bind .2 and .3 too.
@@ -181,4 +197,147 @@ jobs:
         run: |-
           set -euo pipefail
           mise run build:plugins
-          ARKHAM_PLUGIN_FIXTURES="$PWD/target/plugins" cargo nextest run --locked --cargo-quiet --workspace --exclude arkham-ebpf-programs --exclude arkham-ebpf --status-level=slow
+          ARKHAM_PLUGIN_FIXTURES="$PWD/target/plugins" bash .mise/cargo-workspace.sh nextest run --locked --cargo-quiet --status-level=slow
+
+  windows:
+    name: Windows x64 (MSVC)
+    runs-on: windows-2025
+    env:
+      MISE_ENV: ""
+      # Keep backtrace line numbers without the disk and memory cost of full PDBs.
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git for the Windows checkout
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      # The runner has MSVC, Ninja, LLVM and native Perl. BoringSSL and
+      # vendored OpenSSL also need NASM, which the runner does not ship.
+      - name: Set up native build tools
+        run: |
+          $nasm = Join-Path $env:RUNNER_TEMP 'nasm-3.02-win64.zip'
+          Invoke-WebRequest -Uri 'https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip' -OutFile $nasm
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $nasm).Hash -ne '161D0BFAFF53C2F9E9F3E69FD0672323EBABAFD1268976A5CEC11BE92A19AEE7') {
+            throw 'NASM archive checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $nasm -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP 'nasm-3.02' | Add-Content -LiteralPath $env:GITHUB_PATH
+          "LIBCLANG_PATH=$(Join-Path $env:ProgramFiles 'LLVM\bin')" | Add-Content -LiteralPath $env:GITHUB_ENV
+
+      # mise-action extracts the Windows release with unzip.exe.
+      - name: Install the Mise Action archive prerequisite
+        run: choco install unzip --yes --no-progress
+
+      - uses: jdx/mise-action@v4
+        with:
+          experimental: true
+          install: true
+          cache: true
+
+      - name: Start the Linux engine for integration fixtures
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'podman-amd64.msi'
+          Invoke-WebRequest -Uri 'https://github.com/podman-container-tools/podman/releases/download/v6.2.1/podman-installer-windows-amd64.msi' -OutFile $installer
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash -ne 'F53A29FCCB6FF1AE999C293C20F340BDC13F7DFB1E6359FE7E67E7D2DA5FA23C') {
+            throw 'Podman installer checksum mismatch'
+          }
+          $install = Start-Process msiexec.exe -ArgumentList "/i `"$installer`" /quiet /norestart MSIINSTALLPERUSER=1" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Podman installer exited $($install.ExitCode)" }
+
+          $podman = Join-Path $env:LOCALAPPDATA 'Programs/Podman/podman.exe'
+          & $podman machine init --provider wsl --rootful
+          if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the Linux fixture engine.' }
+          & $podman machine start --update-connection
+          if ($LASTEXITCODE -ne 0) { throw 'Could not start the Linux fixture engine.' }
+          # Use the machine-specific local pipe, not the runner's Windows Docker engine.
+          $env:DOCKER_HOST = 'npipe:////./pipe/podman-machine-default'
+          $server = docker.exe version --format '{{.Server.Os}}'
+          if ($LASTEXITCODE -ne 0 -or $server -cne 'linux') { throw 'The native Docker CLI could not reach the Linux fixture engine.' }
+          "DOCKER_HOST=$env:DOCKER_HOST" | Add-Content -LiteralPath $env:GITHUB_ENV
+
+      - name: Install the Windows SDK and WDK on the runner
+        run: |
+          if (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+            Install-Module -Name Microsoft.WinGet.Client -Scope CurrentUser -Repository PSGallery -Force
+            Repair-WinGetPackageManager
+            $env:PATH += ";$env:LOCALAPPDATA\Microsoft\WindowsApps"
+          }
+          $currentStatuses = @(0, 0x8A15002B, 0x8A150061) # Installed, no applicable update, or already present.
+          foreach ($kit in 'SDK', 'WDK') {
+            $id = "Microsoft.Windows${kit}.10.0.28000"
+            # Setup appends component names to the log path; WinGet's default can exceed MAX_PATH.
+            $log = Join-Path $env:RUNNER_TEMP "$kit.log"
+            winget.exe install --id $id --exact --source winget --silent --disable-interactivity `
+              --log $log --accept-package-agreements --accept-source-agreements
+            if ($LASTEXITCODE -notin $currentStatuses) {
+              if (Test-Path -LiteralPath $log -PathType Leaf) {
+                Get-Content -LiteralPath $log -Tail 30
+              }
+              throw "WinGet failed to install $id (exit $LASTEXITCODE)"
+            }
+          }
+          exit 0
+
+      # Use the release pinned by Quint without hitting the shared runner IP's
+      # anonymous GitHub API quota.
+      - name: Set up the native Quint evaluator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $quint = Join-Path (mise where npm:@informalsystems/quint) 'node_modules/@informalsystems/quint/dist/src/rust/binaryManager.js'
+          $version = mise exec node -- node.exe -e 'process.stdout.write(require(process.argv[1]).QUINT_EVALUATOR_VERSION)' $quint
+          $asset = 'quint_evaluator-x86_64-pc-windows-msvc.zip'
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $dir = Join-Path $HOME ".quint/rust-evaluator-$version"
+          gh release download "evaluator/$version" --repo quint-co/quint --pattern $asset --output $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath $dir
+          if (!(Test-Path -LiteralPath (Join-Path $dir 'quint_evaluator.exe') -PathType Leaf)) {
+            throw 'The Quint release did not contain the native Windows evaluator.'
+          }
+
+      # The hosted image already boots with TESTSIGNING enabled. Use only a
+      # per-run test certificate and the driver built from this checkout.
+      - name: Install the current test-signed Windows driver package
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'arkham-driver-test'
+          mise run verify:windows-test-package $package
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $certificate = [Security.Cryptography.X509Certificates.X509CertificateLoader]::LoadCertificateFromFile(
+            (Join-Path $package 'arkham-driver-test.cer'))
+          try {
+            mise run verify:windows-test-install $package $certificate.Thumbprint
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { $certificate.Dispose() }
+          "ARKHAM_VERIFY_DRIVER_PACKAGE=$package" | Add-Content -LiteralPath $env:GITHUB_ENV
+
+      - name: Run full Windows verification with live WFP and Linux fixtures
+        run: mise run verify
+
+      - name: Build the native Windows release
+        run: mise run build
+
+      - name: Collect Windows verification evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-verification
+          path: |
+            .agents/skills/verify-arkham/artifacts/agent-windows-*/SUMMARY.txt
+            .agents/skills/verify-arkham/artifacts/agent-windows-*/failure.txt
+            .agents/skills/verify-arkham/artifacts/agent-windows-*/staged-build.json
+            .agents/skills/verify-arkham/artifacts/agent-windows-*/loaded-driver.json
+            .agents/skills/verify-arkham/artifacts/agent-windows-*/windows-events.txt
+            .agents/skills/verify-arkham/artifacts/agent-windows-*/*-exit.txt
+          include-hidden-files: true
+
+      - name: Report Windows runner storage on failure
+        if: failure()
+        run: Get-Volume | Where-Object DriveLetter | Format-Table DriveLetter, FileSystem, SizeRemaining, Size

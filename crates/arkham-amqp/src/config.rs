@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use arkham_config::{ConnectionRule, GuestTlsMode, RootCert, TlsRow, apply_guest_tls};
+use arkham_config::{ConnectionRule, GuestTlsMode, Material, MaterialAccess, RootCert, TlsRow, apply_guest_tls};
 use percent_encoding::percent_decode_str;
 use secrecy::{ExposeSecret as _, SecretString};
 use url::{Host, Url};
@@ -49,9 +49,9 @@ pub(crate) struct AmqpScope {
   /// Trust anchor for upstream verification, when the real string names one.
   pub(crate) root_cert: Option<RootCert>,
   /// PEM client certificate for upstream mTLS, when the real string names one.
-  pub(crate) client_cert: Option<PathBuf>,
+  pub(crate) client_cert: Option<Material>,
   /// PEM client key for upstream mTLS, when the real string names one.
-  pub(crate) client_key: Option<PathBuf>,
+  pub(crate) client_key: Option<Material>,
   /// How the guest leg treats client certificates (rule table, not the URL).
   pub(crate) guest_tls: GuestTlsMode,
 }
@@ -127,13 +127,13 @@ impl AmqpUri {
   }
 }
 
-struct AmqpTls {
-  root_cert: Option<RootCert>,
-  client_cert: Option<PathBuf>,
-  client_key: Option<PathBuf>,
+struct AmqpTls<'a> {
+  root_cert: Option<&'a str>,
+  client_cert: Option<&'a str>,
+  client_key: Option<&'a str>,
 }
 
-fn amqp_tls(uri: &AmqpUri) -> Result<AmqpTls> {
+fn amqp_tls(uri: &AmqpUri) -> Result<AmqpTls<'_>> {
   let mut root_cert = None;
   let mut client_cert = None;
   let mut client_key = None;
@@ -144,21 +144,14 @@ fn amqp_tls(uri: &AmqpUri) -> Result<AmqpTls> {
       } else if value.is_empty() {
         Err(Error::EmptyMaterial { key })
       } else {
-        Ok(PathBuf::from(value))
+        Ok(value.as_str())
       }
     };
     match key.as_str() {
       "sslmode" | "ssl" | "sslnegotiation" => {
         return Err(Error::TransportQuery { key: key.clone() });
       }
-      "sslrootcert" => {
-        let path = material("sslrootcert")?;
-        root_cert = Some(if value == "system" {
-          RootCert::System
-        } else {
-          RootCert::Path(path)
-        });
-      }
+      "sslrootcert" => root_cert = Some(material("sslrootcert")?),
       "sslcert" => client_cert = Some(material("sslcert")?),
       "sslkey" => client_key = Some(material("sslkey")?),
       _ => return Err(Error::UnknownQuery { key: key.clone() }),
@@ -181,7 +174,16 @@ impl AmqpScope {
   ///
   /// Either string is not an `amqp://` or `amqps://` connection string,
   /// or its query breaks the amqp law above.
+  #[cfg(test)]
   pub(crate) fn from_strings(fake: &str, real: &str) -> Result<Self> {
+    Self::from_strings_with(fake, real, |path, _| Ok(Material::File(path)))
+  }
+
+  fn from_strings_with(
+    fake: &str,
+    real: &str,
+    upstream_material: impl Fn(PathBuf, MaterialAccess) -> Result<Material, Box<arkham_config::Error>>,
+  ) -> Result<Self> {
     let downstream = fake.parse::<AmqpUri>()?;
     let upstream = real.parse::<AmqpUri>()?;
     amqp_tls(&downstream)?;
@@ -190,6 +192,16 @@ impl AmqpScope {
       client_cert,
       client_key,
     } = amqp_tls(&upstream)?;
+    let certificate = |path: &str| upstream_material(PathBuf::from(path), MaterialAccess::Public);
+    let root_cert = match root_cert {
+      None => None,
+      Some("system") => Some(RootCert::System),
+      Some(path) => Some(RootCert::Source(certificate(path)?)),
+    };
+    let client_cert = client_cert.map(certificate).transpose()?;
+    let client_key = client_key
+      .map(|path| upstream_material(PathBuf::from(path), MaterialAccess::Private))
+      .transpose()?;
     Ok(Self {
       is_downstream_tls: downstream.tls,
       downstream: downstream.leg(),
@@ -221,7 +233,9 @@ impl AmqpRoute {
   /// Returns an error when either string fails the law above, or when a
   /// `tls` row states what only the real string may state.
   pub(crate) fn parse(rule: &ConnectionRule) -> Result<Self> {
-    let mut scope = AmqpScope::from_strings(rule.fake(), rule.real().expose_secret())?;
+    let mut scope = AmqpScope::from_strings_with(rule.fake(), rule.real().expose_secret(), |path, access| {
+      rule.upstream_material(path, access)
+    })?;
     scope.guest_tls = apply_guest_tls(rule.rule()).map_err(|row| match row {
       TlsRow::Mismatch { key, env } => Error::TlsEnvMismatch { key, env },
       TlsRow::Identity => Error::Identity,
@@ -239,7 +253,7 @@ mod tests {
   use std::collections::BTreeMap;
   use std::path::PathBuf;
 
-  use arkham_config::{AppConfig, GuestTlsMode, HostTlsCfg, RootCert, SandboxDecoys, resolve};
+  use arkham_config::{AppConfig, GuestTlsMode, HostTlsCfg, Material, RootCert, SandboxDecoys, resolve};
   use arkham_transport::{Protocol as _, Route as _};
   use pretty_assertions::assert_eq;
 
@@ -313,7 +327,7 @@ mod tests {
     let scope = route(&cfg).unwrap().scope;
     assert_eq!(scope.guest_tls, GuestTlsMode::Mtls);
     assert!(scope.is_downstream_tls);
-    assert_eq!(scope.root_cert, Some(RootCert::Path(PathBuf::from("/ca.pem"))));
+    assert_eq!(scope.root_cert, Some(RootCert::Source(Material::File(PathBuf::from("/ca.pem")))));
   }
 
   #[test]

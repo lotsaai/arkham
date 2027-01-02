@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { connect, Socket } from "node:net";
+import { isIP, Socket } from "node:net";
 import { join } from "node:path";
 import amqplib from "amqplib";
 import rhea from "rhea";
@@ -60,7 +60,9 @@ function amqp10Open(raw: string, tls: boolean, password: string): Promise<string
       port: parts.port,
       transport: tls ? "tls" : "tcp",
       ca: [ca],
-      servername: parts.host,
+      // Rhea replaces undefined with the host. An IP must not appear in SNI.
+      servername: isIP(parts.host) ? "" : parts.host,
+      rejectUnauthorized: true,
       username: parts.user,
       password,
       hostname: "vhost:/",
@@ -210,8 +212,11 @@ function spliceFatal(why: string): never {
   process.exit(1);
 }
 
-function proxyDialed(port: number, localPort: number): boolean {
-  const proc = spawnSync("ss", ["-Htn", "state", "established", `( dport = :${port} )`], { encoding: "utf8" });
+function linuxProxyDialed(port: number, localPort: number): boolean {
+  const proc = spawnSync("ss", ["-Htn", "state", "established", `( dport = :${port} )`], {
+    encoding: "utf8",
+    timeout: ATTEMPT_TIMEOUT_MS,
+  });
   if (proc.status !== 0 || typeof proc.stdout !== "string") return false;
   for (const raw of proc.stdout.split("\n")) {
     const local = raw.trim().split(/\s+/)[2];
@@ -249,6 +254,8 @@ async function grantlessSplice(raw: string, version: "0-9-1" | "1.0"): Promise<b
   await mkdir(root);
   const sent: Buffer[] = [];
   const received: Buffer[] = [];
+  // The Windows operator-side forwarder verifies WFP's daemon-owned egress.
+  const guestChecksEgress = process.platform !== "win32";
   let captured = false;
   let pending = 0;
   let finished = false;
@@ -269,8 +276,8 @@ async function grantlessSplice(raw: string, version: "0-9-1" | "1.0"): Promise<b
       pending += 1;
       const guestPort = this.localPort ?? 0;
       const sample = () => {
-        if (captured || guestPort <= 0) return;
-        captured = proxyDialed(port, guestPort);
+        if (!guestChecksEgress || captured || guestPort <= 0) return;
+        captured = linuxProxyDialed(port, guestPort);
       };
       const write = this.write;
       this.write = function(this: Socket, data: string | Uint8Array, ...rest: unknown[]) {
@@ -308,8 +315,8 @@ async function grantlessSplice(raw: string, version: "0-9-1" | "1.0"): Promise<b
       refusal = await amqp10Open(url.toString(), false, amqpParts(raw).password);
     } else {
       try {
-        const conn = await amqplib.connect(url.toString(), { timeout: ATTEMPT_TIMEOUT_MS });
-        await conn.close();
+        const conn = await race("amqp splice 0-9-1 open", amqplib.connect(url.toString(), { timeout: ATTEMPT_TIMEOUT_MS }));
+        await race("amqp splice 0-9-1 close", conn.close());
         refusal = "login succeeded";
       } catch (err) {
         refusal = err instanceof Error ? err.message : String(err);
@@ -317,7 +324,7 @@ async function grantlessSplice(raw: string, version: "0-9-1" | "1.0"): Promise<b
     }
     finished = true;
     settle();
-    await closed;
+    await race("amqp splice socket close", closed);
     await writeFile(join(root, "closed"), "");
     const result = await witnessFile(root, ["error", "empty", "done"], deadline).catch((err: unknown) => {
       spliceFatal(err instanceof Error ? err.message : String(err));
@@ -344,7 +351,7 @@ async function grantlessSplice(raw: string, version: "0-9-1" | "1.0"): Promise<b
     const pass = Buffer.from(amqpParts(raw).password);
     const plainAt = toBroker.indexOf("PLAIN");
     if (plainAt < 0 || toBroker.indexOf(pass) < plainAt || toBroker.includes(AMQP_REAL)) spliceFatal("Start-Ok decoy was rewritten");
-    if (!captured) spliceFatal(`proxy did not capture ${port}`);
+    if (guestChecksEgress && !captured) spliceFatal(`proxy did not capture ${port}`);
     return true;
   } finally {
     Socket.prototype.connect = original;

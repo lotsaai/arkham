@@ -95,6 +95,9 @@ pub enum Error {
     /// Query key with the empty value.
     key: &'static str,
   },
+  /// A TLS file named in the real string could not be resolved.
+  #[error("real connection string: {0}")]
+  UpstreamMaterial(#[source] Box<arkham_config::Error>),
   /// The real string carries a query key libpq does not know here.
   #[error("real connection string: unknown query `{key}`")]
   UnknownQuery {

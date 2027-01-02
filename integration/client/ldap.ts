@@ -1,5 +1,6 @@
 // ldap scenarios through arkham's transparent capture. The client holds only decoys.
 import { readFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { Client } from "ldapts";
 import { CERT_DIR, stage, retry, ca, finish } from "./lib.ts";
 
@@ -7,6 +8,7 @@ const LDAP_URL = process.env.LDAP_URL ?? "";
 const LDAP_TLS_URL = process.env.LDAP_TLS_URL ?? "";
 const LDAP_UPSTREAM_TLS_URL = process.env.LDAP_UPSTREAM_TLS_URL ?? "";
 const LDAP_MTLS_URL = process.env.LDAP_MTLS_URL ?? "";
+const tlsOptions = (host: string) => ({ ca, host, rejectUnauthorized: true, servername: isIP(host) ? undefined : host });
 function ldapCode(err: unknown): number | undefined {
   if (err && typeof err === "object" && "code" in err && typeof err.code === "number") {
     return err.code;
@@ -39,7 +41,7 @@ function ldapTls(raw: string) {
     url: `ldaps://${parts.host}:${parts.port}`,
     timeout: 4000,
     connectTimeout: 4000,
-    tlsOptions: { ca, rejectUnauthorized: true, servername: parts.host },
+    tlsOptions: tlsOptions(parts.host),
   });
 }
 
@@ -74,7 +76,7 @@ if (LDAP_URL) {
   await retry("ldap", "ldap starttls simple bind swaps the decoy password", async () => {
     const client = ldapPlain(LDAP_URL);
     try {
-      await client.startTLS({ ca, rejectUnauthorized: true, servername: parts.host });
+      await client.startTLS(tlsOptions(parts.host));
       await client.bind(parts.dn, parts.password);
       return true;
     } finally {
@@ -97,7 +99,7 @@ if (LDAP_URL) {
           return false;
         }
       }
-      await client.startTLS({ ca, rejectUnauthorized: true, servername: parts.host });
+      await client.startTLS(tlsOptions(parts.host));
       await client.bind(parts.dn, parts.password);
       return true;
     } finally {
@@ -111,7 +113,7 @@ if (LDAP_URL) {
     const client = ldapPlain(LDAP_URL);
     try {
       await client.search("", { scope: "base", filter: "(objectClass=*)" });
-      await client.startTLS({ ca, rejectUnauthorized: true, servername: parts.host });
+      await client.startTLS(tlsOptions(parts.host));
       await client.bind(parts.dn, parts.password);
       return true;
     } catch (err) {
@@ -127,10 +129,10 @@ if (LDAP_URL) {
   await retry("ldap", "ldap second starttls on a tls session is operations error", async () => {
     const client = ldapPlain(LDAP_URL);
     try {
-      await client.startTLS({ ca, rejectUnauthorized: true, servername: parts.host });
+      await client.startTLS(tlsOptions(parts.host));
       await client.bind(parts.dn, parts.password);
       try {
-        await client.startTLS({ ca, rejectUnauthorized: true, servername: parts.host });
+        await client.startTLS(tlsOptions(parts.host));
         return false;
       } catch (err) {
         const text = String(err);
@@ -152,7 +154,7 @@ if (LDAP_URL) {
   await retry("ldap", "ldap starttls non-decoy password is not swapped", async () => {
     const client = ldapPlain(LDAP_URL);
     try {
-      await client.startTLS({ ca, rejectUnauthorized: true, servername: parts.host });
+      await client.startTLS(tlsOptions(parts.host));
       await client.bind(parts.dn, "not-the-ldap-decoy");
       return false;
     } catch (err) {
@@ -204,7 +206,7 @@ if (LDAP_UPSTREAM_TLS_URL) {
     const client = ldapPlain(LDAP_UPSTREAM_TLS_URL);
     try {
       await client.bind(parts.dn, parts.password);
-      await client.startTLS({ ca, rejectUnauthorized: true, servername: parts.host });
+      await client.startTLS(tlsOptions(parts.host));
       await client.bind(parts.dn, parts.password);
       return true;
     } catch (err) {
@@ -220,9 +222,9 @@ if (LDAP_UPSTREAM_TLS_URL) {
 
 if (LDAP_MTLS_URL) {
   const parts = ldapParts(LDAP_MTLS_URL);
-  const guestCert = await readFile(`${CERT_DIR}/ldap-guest.crt`);
-  const guestKey = await readFile(`${CERT_DIR}/ldap-guest.key`);
-  const protectedTls = { ca, rejectUnauthorized: true, servername: parts.host, cert: guestCert, key: guestKey };
+  const guestCert = await readFile(process.env.PROTOCOL_LDAP_GUEST_CERT ?? `${CERT_DIR}/ldap-guest.crt`);
+  const guestKey = await readFile(process.env.PROTOCOL_LDAP_GUEST_KEY ?? `${CERT_DIR}/ldap-guest.key`);
+  const protectedTls = { ...tlsOptions(parts.host), cert: guestCert, key: guestKey };
   await retry("ldap", "ldap bind then starttls with a client certificate swaps the decoy", async () => {
     const client = ldapPlain(LDAP_MTLS_URL);
     try {
@@ -262,7 +264,7 @@ if (LDAP_MTLS_URL) {
       // A required client certificate can close the socket after `startTLS`
       // has already resolved. The refusal is a failed protected bind.
       try {
-        await client.startTLS({ ca, rejectUnauthorized: true, servername: parts.host });
+        await client.startTLS(tlsOptions(parts.host));
       } catch (err) {
         stage(`ldap mtls certless handshake error: ${String(err)}`);
         return true;

@@ -18,10 +18,8 @@ pre-release-commit-message = "chore: Release {{crate_name}} version {{version}}"
 [workspace]
 members = ["crates/*"]
 exclude = ["examples/plugins"]
-# `arkham-ebpf-programs` is a member (so `aya-build` can resolve it with
-# `cargo build --package`) but never part of a host build: it only compiles for
-# the `bpf` target with nightly and `-Z build-std`, so every workspace-wide
-# command excludes it — see `hk.pkl` and `.mise/tasks/test/rust`.
+# Kernel crates are members for dependency resolution, not host compilation.
+# The Mise Cargo wrappers exclude both kernels and the WDK bindings from host builds.
 resolver = "3"
 
 [workspace.lints.rust]
@@ -98,6 +96,8 @@ arkham-tool-jj = { path = "crates/arkham-tool-jj" }
 arkham-tool-kube = { path = "crates/arkham-tool-kube" }
 arkham-tool-talos = { path = "crates/arkham-tool-talos" }
 arkham-transport = { path = "crates/arkham-transport" }
+arkham-wdk-sys = { path = "crates/arkham-wfp-driver/wdk-sys" }
+arkham-wfp = { path = "crates/arkham-wfp" }
 arkham-workspace = { path = "crates/arkham-workspace" }
 
 # One declaration per external dependency so versions cannot drift between
@@ -113,6 +113,7 @@ aya-build = "0.2.1"
 aya-obj = "0.6"
 base62 = "2.0"
 base64 = "0.23"
+bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 code-workspace = "0.2.1"
@@ -120,8 +121,9 @@ confique = { version = "0.5", features = ["toml"] }
 curve25519-dalek = { version = "5.1.0", features = ["precomputed-tables"] }
 dashmap = "6"
 dirs = "7"
+dunce = "1.0.5"
 etcetera = "0.11"
-etherparse = "0.21"
+etherparse = "0.21.2"
 eyre = "0.6"
 fe2o3-amqp = { version = "0.18.4", default-features = false, features = ["acceptor"] }
 fe2o3-amqp-types = "0.18.0"
@@ -192,8 +194,10 @@ url = "2"
 validator = { version = "0.21", features = ["derive"] }
 wasmtime = { version = "51", default-features = false, features = ["async", "component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
 wasmtime-wasi = "51"
+windows-service = "0.8.0"
+windows-sys = "0.61.2"
 xpanda = "0.2"
-zbus = { version = "6", default-features = false, features = ["proxy", "tokio"] }
+zbus = { version = "6.12.0", default-features = false, features = ["proxy", "tokio"] }
 
 [dependencies]
 arkham-agent = { workspace = true }
@@ -220,8 +224,6 @@ dirs = { workspace = true }
 eyre = { workspace = true }
 libc = { workspace = true }
 mimalloc = { workspace = true }
-notify = { workspace = true }
-rustix = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -229,6 +231,30 @@ tracing-subscriber = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arkham-ebpf = { workspace = true }
+notify = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+arkham-wfp = { workspace = true }
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
+windows-service = { workspace = true }
+windows-sys = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Services",
+    "Win32_System_SystemServices",
+] }
 
 [dev-dependencies]
 amq-protocol = { workspace = true }
@@ -263,3 +289,7 @@ workspace = true
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+[profile.wfp-driver]
+inherits = "release"
+panic = "abort"

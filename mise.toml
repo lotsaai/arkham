@@ -49,7 +49,5 @@ components = "llvm-tools,rustfmt,rust-src"
 [secrets.fnox]
 
 [env]
-# BoringSSL's build script does not read CXXSTDLIB.
-BORING_BSSL_RUST_CPPLIB = "{% if os() == 'linux' %}{{ get_env(name='CXXSTDLIB', default='stdc++') }}{% else %}{{ get_env(name='CXXSTDLIB', default='c++') }}{% endif %}"
 CARGO_TERM_COLOR = "always"
 RUSTUP_TOOLCHAIN = "stable"

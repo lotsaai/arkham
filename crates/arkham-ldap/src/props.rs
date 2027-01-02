@@ -257,7 +257,7 @@ proptest! {
     }
   }
 
-  /// Fragmented StartTLS reply, password-prefix diagnostic, and wide message ids.
+  /// Fragmented `StartTLS` reply, password-prefix diagnostic, and wide message ids.
   #[test]
   fn prop_ldap_wide_id_starttls_and_password_prefix(
     shape in prop_oneof![Just(0u8), Just(1u8), Just(2u8)],

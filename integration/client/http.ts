@@ -1,12 +1,16 @@
 // http scenarios through arkham's transparent capture. The client holds only decoys.
-import { connect, Socket } from "node:net";
+import { connect } from "node:net";
 import { FAKE, OIDC_FAKE_SECRET, race, stage, tlsTo, exchange, retry, ca, finish } from "./lib.ts";
+const httpsApi = process.env.PROTOCOL_HTTPS_API ?? "https://api:8443";
+const httpApi = process.env.PROTOCOL_HTTP_API ?? "http://api:8000";
+const tcpApi = new URL(process.env.PROTOCOL_TCP_API ?? "tcp://api:9000");
+const spliceApi = new URL(process.env.PROTOCOL_SPLICE_API ?? "tls://api:9444");
 // 1. https:// grant, HTTP over MITM TLS: server must see the real bearer;
 //    the redacted body comes back carrying the fake.
 await retry("https", "https mitm substitutes request and redacts response", async () => {
   const resp = await race(
     "https echo",
-    fetch("https://api:8443/echo", {
+    fetch(`${httpsApi}/echo`, {
       headers: { authorization: `Bearer ${FAKE}` },
       tls: { ca },
     }),
@@ -21,7 +25,7 @@ await retry("https", "https mitm substitutes request and redacts response", asyn
 await retry("http", "http mitm substitutes request and redacts response", async () => {
   const resp = await race(
     "http echo",
-    fetch("http://api:8000/echo", {
+    fetch(`${httpApi}/echo`, {
       headers: { authorization: `Bearer ${FAKE}` },
     }),
   );
@@ -33,22 +37,20 @@ await retry("http", "http mitm substitutes request and redacts response", async 
 // 3. tcp:// grant, cleartext raw stream: opaque substitution toward the server.
 //    Scenarios 3 and 5 stay on raw sockets. They speak the demo's own AUTH <token> line protocol from integration/api/server.ts, which has no client library.
 await retry("tcp", "tcp raw substitutes the request", async () => {
-  stage("tcp api:9000 connecting");
-  const sock = await race("tcp api:9000 connect", new Promise<Socket>((resolve, reject) => {
-    const s = connect(9000, "api");
-    s.once("connect", () => resolve(s));
-    s.once("error", reject);
-  }));
-  stage("tcp api:9000 connected");
+  stage(`tcp ${tcpApi.host} connecting`);
+  const sock = connect(Number(tcpApi.port), tcpApi.hostname);
+  const ready = Promise.withResolvers<void>();
+  sock.once("connect", ready.resolve);
+  sock.once("error", ready.reject);
+  await race("tcp connect", ready.promise);
+  stage(`tcp ${tcpApi.host} connected`);
   return (await exchange(sock, `AUTH ${FAKE}\n`)) === "OK\n";
 });
 
-// 5. No grant: arkham never terminates the TLS, the handshake passes through
-//    to the api server (its own CA-signed leaf verifies), and the fake
-//    arrives untouched, so the server rejects it. Empty scheme: this splice
-//    covers no `Scheme`.
-await retry("", "grantless tls splices untouched", async () => {
-  const tls = await tlsTo("api", 9444, ca);
+// 5. No grant: the guest trusts Arkham's TLS leg, but the credential is
+//    not substituted. The upstream rejects and echoes the unmodified decoy.
+await retry("", "grantless tls keeps the credential unchanged", async () => {
+  const tls = await tlsTo(spliceApi.hostname, Number(spliceApi.port), ca);
   return (await exchange(tls, `AUTH ${FAKE}\n`)) === `ERR ${FAKE}\n`;
 });
 
@@ -57,11 +59,14 @@ await retry("", "grantless tls splices untouched", async () => {
 //    obtained by fnox with the real client secret, and that decoy swaps
 //    back to the real access token on the API call to the issuer host.
 //    Garbage tokens stay unauthorized.
-await retry("https", "oauth2 lease answers with a decoy that substitutes", async () => {
+const issuer = process.env.PROTOCOL_ISSUER ?? httpsApi;
+const issuerHost = process.env.PROTOCOL_ISSUER_HOST;
+const issuerHeaders = issuerHost ? { host: issuerHost } : {};
+await retry(new URL(issuer).protocol.slice(0, -1), "oauth2 lease answers with a decoy that substitutes", async () => {
   const basic = Buffer.from(`demo-client:${OIDC_FAKE_SECRET}`).toString("base64");
-  const tokenResp = await fetch("https://api:8443/token", {
+  const tokenResp = await fetch(`${issuer}/token`, {
     method: "POST",
-    headers: { authorization: `Basic ${basic}`, "content-type": "application/x-www-form-urlencoded" },
+    headers: { ...issuerHeaders, authorization: `Basic ${basic}`, "content-type": "application/x-www-form-urlencoded" },
     body: "grant_type=client_credentials",
     tls: { ca },
     protocol: "http1.1",
@@ -78,16 +83,16 @@ await retry("https", "oauth2 lease answers with a decoy that substitutes", async
   if (!/^[0-9a-f]+$/.test(minted) || tokenType !== "Bearer" || minted === OIDC_FAKE_SECRET) {
     return false;
   }
-  const apiResp = await fetch("https://api:8443/api", {
-    headers: { authorization: `Bearer ${minted}` },
+  const apiResp = await fetch(`${issuer}/api`, {
+    headers: { ...issuerHeaders, authorization: `Bearer ${minted}` },
     tls: { ca },
     protocol: "http1.1",
   });
   if (apiResp.status !== 200 || (await apiResp.text()) !== "ok\n") {
     return false;
   }
-  const badResp = await fetch("https://api:8443/api", {
-    headers: { authorization: "Bearer not-a-token" },
+  const badResp = await fetch(`${issuer}/api`, {
+    headers: { ...issuerHeaders, authorization: "Bearer not-a-token" },
     tls: { ca },
     protocol: "http1.1",
   });

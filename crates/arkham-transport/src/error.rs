@@ -2,7 +2,6 @@
 
 use std::error::Error as StdError;
 use std::io::Error as IoError;
-use std::path::PathBuf;
 use std::result::Result as StdResult;
 use std::time::Duration;
 
@@ -237,20 +236,20 @@ pub enum Error {
     #[source]
     source: RustlsError,
   },
-  /// An `sslrootcert` file fails.
-  #[error("sslrootcert {path}: {source}", path = path.display())]
+  /// An `sslrootcert` source fails.
+  #[error("sslrootcert {material}: {source}")]
   SslRootCert {
-    /// Root file that failed.
-    path: PathBuf,
+    /// Root material that failed.
+    material: Material,
     /// Underlying failure.
     #[source]
     source: Box<dyn StdError + Send + Sync>,
   },
-  /// An `sslrootcert` file holds no certificate.
-  #[error("sslrootcert {path}: no certificate in file", path = path.display())]
+  /// An `sslrootcert` source holds no certificate.
+  #[error("sslrootcert {material}: no certificate in file")]
   EmptyRootCert {
-    /// Root file that holds nothing.
-    path: PathBuf,
+    /// Root material that holds no certificate.
+    material: Material,
   },
   /// The system trust store reports an error.
   #[error("sslrootcert system store: {source}")]

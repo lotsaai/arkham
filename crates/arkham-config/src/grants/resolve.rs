@@ -1,7 +1,14 @@
+use std::path::PathBuf;
+#[cfg(any(windows, test))]
+use std::{fmt, io, path::Path, sync::Arc};
+
 use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::config::{AppConfig, DEFAULT_PATTERN, ProxyCfg, RuleCfg};
 use crate::error::Error;
+#[cfg(any(windows, test))]
+use crate::material::Held;
+use crate::material::{Material, MaterialAccess};
 use crate::plugins::{ResolvedPlugin, resolve_plugins};
 use crate::registry::OAuthFlow;
 use crate::sandboxes::SandboxDecoys;
@@ -26,7 +33,7 @@ pub enum Grant {
   /// One SSH identity mapping: the guest presents the decoy key, arkham
   /// presents the real key upstream. No wire substitution, so no credential.
   Ssh {
-    /// Parsed ssh entries, each carrying its key material paths.
+    /// Parsed ssh entries, each carrying its key material.
     allow: Vec<SshScope>,
   },
 }
@@ -141,11 +148,48 @@ pub struct ResolvedConfig {
 /// through unparsed; the claiming crate parses it into its own config.
 #[derive(Debug, Clone)]
 pub struct ConnectionRule {
-  label: String,
-  scheme: &'static str,
-  fake: SecretString,
-  real: SecretString,
-  rule: RuleCfg,
+  pub(super) label: String,
+  pub(super) scheme: &'static str,
+  pub(super) fake: SecretString,
+  pub(super) real: SecretString,
+  pub(super) rule: RuleCfg,
+  pub(super) materials: ConnectionMaterials,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum ConnectionMaterials {
+  Local,
+  #[cfg(any(windows, test))]
+  Operator(OperatorMaterialReader),
+}
+
+/// A connection-rule material reader backed by the authenticated builder.
+///
+/// The daemon gives it paths chosen by the owning protocol's parser. The
+/// operator must open them with its own access rights and return held bytes
+/// under names unique across live proxy project snapshots, protecting files
+/// the protocol identifies as private.
+#[cfg(any(windows, test))]
+#[derive(Clone)]
+pub struct OperatorMaterialReader(Arc<ReadOperatorMaterial>);
+
+#[cfg(any(windows, test))]
+type ReadOperatorMaterial = dyn Fn(&Path, MaterialAccess) -> io::Result<Held> + Send + Sync;
+
+#[cfg(any(windows, test))]
+impl fmt::Debug for OperatorMaterialReader {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("OperatorMaterialReader").finish_non_exhaustive()
+  }
+}
+
+#[cfg(any(windows, test))]
+impl OperatorMaterialReader {
+  /// Bind file reads to this session's authenticated operator.
+  #[must_use]
+  pub fn new(read: impl Fn(&Path, MaterialAccess) -> io::Result<Held> + Send + Sync + 'static) -> Self {
+    Self(Arc::new(read))
+  }
 }
 
 impl ConnectionRule {
@@ -171,6 +215,24 @@ impl ConnectionRule {
   #[must_use]
   pub fn real(&self) -> &SecretString {
     &self.real
+  }
+
+  /// Resolve a TLS material path identified by the protocol parser.
+  ///
+  /// A local proxy keeps its usual file reference. A Windows daemon receiving
+  /// a builder snapshot can only use bytes returned by that operator.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the operator cannot open or read the referenced file.
+  pub fn upstream_material(&self, path: PathBuf, access: MaterialAccess) -> Result<Material, Box<Error>> {
+    match (&self.materials, access) {
+      (ConnectionMaterials::Local, _) => Ok(Material::File(path)),
+      #[cfg(any(windows, test))]
+      (ConnectionMaterials::Operator(reader), access) => (reader.0)(&path, access)
+        .map(Material::Held)
+        .map_err(|source| Box::new(Error::ReadFile { path, source })),
+    }
   }
 
   /// The rule, for its env name and `tls` table.
@@ -274,6 +336,7 @@ impl GrantCollector<'_> {
       fake: fake.clone(),
       real,
       rule: rule.clone(),
+      materials: ConnectionMaterials::Local,
     });
     Ok(())
   }

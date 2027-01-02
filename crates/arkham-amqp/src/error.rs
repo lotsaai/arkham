@@ -51,6 +51,9 @@ pub enum Error {
     /// `sslrootcert`, `sslcert`, or `sslkey`.
     key: &'static str,
   },
+  /// The operator could not supply upstream TLS material.
+  #[error("bad connection string: {0}")]
+  UpstreamMaterial(#[from] Box<arkham_config::Error>),
   /// A path query was empty.
   #[error("bad connection string: {key} needs a path")]
   EmptyMaterial {

@@ -90,6 +90,9 @@ pub enum Error {
     /// `sslrootcert`, `sslcert`, or `sslkey`.
     key: &'static str,
   },
+  /// The operator could not provide material named by the real string.
+  #[error(transparent)]
+  UpstreamMaterial(#[from] Box<arkham_config::Error>),
   /// The query key is not one a NATS string accepts.
   #[error("unknown query `{key}`")]
   UnknownQuery {

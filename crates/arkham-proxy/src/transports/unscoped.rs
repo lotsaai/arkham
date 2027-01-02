@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use arkham_transport::{dial_marked, relay_guarded};
+use arkham_transport::relay_guarded;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, copy_bidirectional};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
@@ -31,7 +31,7 @@ impl Transport for UnscopedTransport {
     G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
   {
     let state = params.state;
-    let upstream = dial_marked(params.dial_host, params.port, state.fwmark, &params.snapshot.proxy.resolve).await?;
+    let upstream = params.dial.connect(params.dial_host, params.port).await?;
     let mut opening = params.initial.to_vec();
     if opening.is_empty() {
       let mut chunk = [0u8; 4096];

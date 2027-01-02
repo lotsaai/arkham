@@ -13,11 +13,13 @@ mod mint;
 mod protocol;
 mod relay;
 mod tls;
+#[cfg(windows)]
+mod wfp;
 
 #[cfg(test)]
 mod requirement_gaps;
 
-pub use connection::{Prefixed, client_identity, dial_marked, guest_tls_opening, splice};
+pub use connection::{Dial, OwnedDial, Prefixed, client_identity, guest_tls_opening};
 pub use engine::{
   CloseNeedles, CloseWindow, CredentialPair, Direction, Hit, LocalUpgrade, Location, MAX_MINT_BODY, MintPlan, PeerFact, Raw, Rewritten,
   UpgradeNote, Window, Wire, eligible_pairs, find_crossing, granted_labels, max_tail_size, mint_plan_for, minted_pairs, redaction_pairs,
@@ -31,3 +33,5 @@ pub use mint::{LeaseRenewal, LeaseSource, MintBucket, MintSource, MintStore, Min
 pub use protocol::{BoxFuture, Conn, GuestStream, Protocol, Rejected, Route, RuleError, parse_each};
 pub use relay::{RelayEnd, RelayUpgrade, log_hits, relay_guarded, relay_stop};
 pub use tls::cached_roots;
+#[cfg(windows)]
+pub use wfp::RedirectRecords;

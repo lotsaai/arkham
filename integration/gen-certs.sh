@@ -6,6 +6,12 @@
 set -euo pipefail
 
 dir=${1:-/certs}
+# A Windows fixture advertises the published listeners on its local-only WFP
+# test address. The same upstream leaves still serve the container DNS names.
+host_san=""
+if [[ -n ${ARKHAM_FIXTURE_IP:-} ]]; then
+  host_san=",IP:${ARKHAM_FIXTURE_IP}"
+fi
 
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/ca.key"
 openssl req -new -x509 -key "$dir/ca.key" -out "$dir/ca.crt" -days 2 \
@@ -15,7 +21,7 @@ openssl req -new -x509 -key "$dir/ca.key" -out "$dir/ca.crt" -days 2 \
 
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/api.key"
 openssl req -new -key "$dir/api.key" -out "$dir/api.csr" -subj "/CN=api"
-printf "subjectAltName=DNS:api\n" >"$dir/api.ext"
+printf "subjectAltName=DNS:api%s\n" "$host_san" >"$dir/api.ext"
 openssl x509 -req -in "$dir/api.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
   -CAcreateserial -out "$dir/api.crt" -days 2 -extfile "$dir/api.ext"
 
@@ -24,14 +30,14 @@ openssl x509 -req -in "$dir/api.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
 # by address and the client dials the IP literal.
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/pg.key"
 openssl req -new -key "$dir/pg.key" -out "$dir/pg.csr" -subj "/CN=db"
-printf "subjectAltName=IP:10.202.0.30,DNS:db\n" >"$dir/pg.ext"
+printf "subjectAltName=IP:10.202.0.30,DNS:db%s\n" "$host_san" >"$dir/pg.ext"
 openssl x509 -req -in "$dir/pg.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
   -CAcreateserial -out "$dir/pg.crt" -days 2 -extfile "$dir/pg.ext"
 
 # Redis TLS: the same pattern, SAN carries both the static IP and hostname.
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/redis.key"
 openssl req -new -key "$dir/redis.key" -out "$dir/redis.csr" -subj "/CN=redis"
-printf "subjectAltName=IP:10.202.0.50,DNS:redis\n" >"$dir/redis.ext"
+printf "subjectAltName=IP:10.202.0.50,DNS:redis%s\n" "$host_san" >"$dir/redis.ext"
 openssl x509 -req -in "$dir/redis.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
   -CAcreateserial -out "$dir/redis.crt" -days 2 -extfile "$dir/redis.ext"
 
@@ -39,7 +45,7 @@ openssl x509 -req -in "$dir/redis.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
 # and implicit TLS (465). The proxy verifies the name `mail`.
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/mail.key"
 openssl req -new -key "$dir/mail.key" -out "$dir/mail.csr" -subj "/CN=mail.demo.test"
-printf "subjectAltName=IP:10.202.0.60,DNS:mail,DNS:mail.demo.test\n" >"$dir/mail.ext"
+printf "subjectAltName=IP:10.202.0.60,DNS:mail,DNS:mail.demo.test%s\n" "$host_san" >"$dir/mail.ext"
 openssl x509 -req -in "$dir/mail.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
   -CAcreateserial -out "$dir/mail.crt" -days 2 -extfile "$dir/mail.ext"
 # The mail image reads the key as a non-root service after it copies the
@@ -50,7 +56,7 @@ chmod 644 "$dir/mail.key" "$dir/mail.crt"
 # the connection strings dial and the static address on the server net.
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/ldap.key"
 openssl req -new -key "$dir/ldap.key" -out "$dir/ldap.csr" -subj "/CN=ldap"
-printf "subjectAltName=IP:10.202.0.80,DNS:ldap\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\n" >"$dir/ldap.ext"
+printf "subjectAltName=IP:10.202.0.80,DNS:ldap%s\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\n" "$host_san" >"$dir/ldap.ext"
 openssl x509 -req -in "$dir/ldap.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
   -CAcreateserial -out "$dir/ldap.crt" -days 2 -extfile "$dir/ldap.ext"
 
@@ -68,7 +74,7 @@ chmod 644 "$dir/ldap-guest.key" "$dir/ldap-guest.crt"
 # SAN carries the hostname the connection strings dial and the static address.
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/nats.key"
 openssl req -new -key "$dir/nats.key" -out "$dir/nats.csr" -subj "/CN=nats"
-printf "subjectAltName=IP:10.202.0.90,IP:10.202.0.91,DNS:nats,DNS:nats-jwt\n" >"$dir/nats.ext"
+printf "subjectAltName=IP:10.202.0.90,IP:10.202.0.91,DNS:nats,DNS:nats-jwt%s\n" "$host_san" >"$dir/nats.ext"
 openssl x509 -req -in "$dir/nats.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
   -CAcreateserial -out "$dir/nats.crt" -days 2 -extfile "$dir/nats.ext"
 # The nats image reads this leaf as its service user. Match mail.key.
@@ -76,7 +82,7 @@ chmod 644 "$dir/nats.key" "$dir/nats.crt"
 
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/amqp.key"
 openssl req -new -key "$dir/amqp.key" -out "$dir/amqp.csr" -subj "/CN=amqp"
-printf "subjectAltName=IP:10.202.0.100,DNS:amqp\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\n" >"$dir/amqp.ext"
+printf "subjectAltName=IP:10.202.0.100,DNS:amqp%s\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\n" "$host_san" >"$dir/amqp.ext"
 openssl x509 -req -in "$dir/amqp.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
   -CAcreateserial -out "$dir/amqp.crt" -days 2 -extfile "$dir/amqp.ext"
 

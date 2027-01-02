@@ -71,40 +71,99 @@ fn plugin_entry(name: &str, port: u16, fixture: std::path::PathBuf) -> ResolvedP
   }
 }
 
+fn register_held_plugin_project(
+  ca: &CertAuthority,
+  dir: &std::path::Path,
+  config: ResolvedConfig,
+  assets: crate::ProjectAssets,
+) -> (ProxyState, arkham_config::ProjectEntry) {
+  let state = ProxyState::new(
+    ResolvedConfig {
+      proxy: arkham_config::ProxyCfg {
+        state_dir: Some(dir.join("state")),
+        ..super::vocab::proxy_cfg()
+      },
+      grants: Vec::new(),
+      connections: Vec::new(),
+      plugins: Vec::new(),
+    },
+    ca,
+    &[],
+  )
+  .unwrap();
+  let sandbox = state.store().sandbox(7);
+  sandbox.create().unwrap();
+  let project = sandbox.project(11);
+  project.create().unwrap();
+  state.register_held_project(&project, config, assets, None, ca).unwrap();
+  (state, project)
+}
+
 #[tokio::test]
-async fn plugin_e2e_request_head_chunk_and_trailers() {
+async fn plugin_e2e_published_request_head_chunk_and_trailers_after_source_files_are_removed() {
+  use super::vocab::proxy_cfg;
+  use crate::{ProjectAssets, serve_captured_stream};
+
   const FAKE: &str = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const VALUE: &str = "ghp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
   let Some(fixture) = plugin_fixture("marker-request") else {
     println!("skip: ARKHAM_PLUGIN_FIXTURES missing marker-request.wasm");
     return;
   };
-  let fx = mitm_fixture_with_plugins(
-    |port| localhost_grant(port, FAKE, VALUE),
-    |port| vec![plugin_entry("marker-request", port, fixture.clone())],
-  )
-  .await;
-  let MitmFixture {
-    proxy_addr,
-    proxy,
-    stub,
-    stub_port,
-    stub_acceptor,
-    connector,
-  } = fx;
+  install_crypto_provider();
+  let ca = CertAuthority::generate().unwrap();
+  let upstream_ca = CertAuthority::generate().unwrap();
+  let dir = tempfile::tempdir().unwrap();
+  let root_bundle = dir.path().join("upstream.pem");
+  let component = dir.path().join("marker-request.wasm");
+  std::fs::write(&root_bundle, upstream_ca.cert_pem()).unwrap();
+  std::fs::copy(fixture, &component).unwrap();
+
+  let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port = local_addr(&stub).port();
+  let cert = upstream_ca.generate_domain_cert("localhost").unwrap();
+  let acceptor = TlsAcceptor::from(Arc::new(stub_server_config(&cert.server_config, Alpn::Http1)));
+  let mut project_config = ResolvedConfig {
+    proxy: arkham_config::ProxyCfg {
+      root_certs: vec![root_bundle.clone()],
+      resolve: [("localhost".into(), vec![IpAddr::from([127, 0, 0, 1])])].into(),
+      ..proxy_cfg()
+    },
+    grants: localhost_grant(port, FAKE, VALUE),
+    connections: Vec::new(),
+    plugins: vec![plugin_entry("marker-request", port, component.clone())],
+  };
+  let assets = ProjectAssets::read(&project_config).unwrap();
+  std::fs::remove_file(&root_bundle).unwrap();
+  std::fs::remove_file(&component).unwrap();
+  #[cfg(windows)]
+  let assets = ProjectAssets::decode(&assets.encode().unwrap()).unwrap();
+  project_config.proxy.root_certs.clear();
+  project_config.plugins.clear();
+
+  let (state, project) = register_held_plugin_project(&ca, dir.path(), project_config, assets);
+  let plugins = state.plugins_for(project.id());
+  assert!(
+    plugins
+      .select(Scheme::Https, "other.invalid", port, arkham_plugin::Direction::Request)
+      .is_none(),
+    "a held plugin must still respect its endpoint grant"
+  );
+
+  let mut roots = rustls::RootCertStore::empty();
+  roots.add(ca.cert_der().clone()).unwrap();
+  let connector = TlsConnector::from(guest_client_config(roots, Alpn::Http1));
+  let (guest, client) = tokio::io::duplex(64 * 1024);
+  let proxy = tokio::spawn(async move { serve_captured_stream(guest, &state, project.id(), "127.0.0.1", port, "127.0.0.1").await });
   let stub_task = tokio::spawn(async move {
-    let (conn, _) = stub.accept().await.unwrap();
-    let mut tls = stub_acceptor.accept(conn).await.unwrap();
-    let head = read_head_from(&mut tls).await;
-    let head_str = String::from_utf8(head).unwrap();
-    assert!(head_str.contains(&format!("Authorization: Bearer {VALUE}\r\n")), "{head_str}");
-    assert!(!head_str.contains(FAKE), "{head_str}");
-    // Stage 1 plugin head effect.
-    assert!(head_str.contains("x-arkham-plugin: marker\r\n"), "{head_str}");
-    // Chunked rest: the head read may have swallowed the whole message
-    // (client sent it in one block); only read more when the chunked
-    // terminator is not in hand yet.
-    let mut message = head_str;
+    let (tcp, _) = stub.accept().await.unwrap();
+    let mut tls = acceptor.accept(tcp).await.unwrap();
+    let head = String::from_utf8(read_head_from(&mut tls).await).unwrap();
+    assert!(head.contains(&format!("Authorization: Bearer {VALUE}\r\n")), "{head}");
+    assert!(!head.contains(FAKE), "{head}");
+    assert!(head.contains("x-arkham-plugin: marker\r\n"), "{head}");
+    // The head read may already contain part of the chunked body and trailers.
+    let mut message = head;
     while !message.contains("x-trailer-plugin: marker\r\n\r\n") {
       let mut chunk = [0u8; 4096];
       let n = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut chunk))
@@ -120,7 +179,13 @@ async fn plugin_e2e_request_head_chunk_and_trailers() {
     tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi").await.unwrap();
     tls.shutdown().await.unwrap();
   });
-  let mut tls = mitm_client_tls(proxy_addr, stub_port, &connector).await;
+  let mut tls = tokio::time::timeout(
+    Duration::from_secs(5),
+    connector.connect(ServerName::try_from("localhost").unwrap(), client),
+  )
+  .await
+  .unwrap()
+  .unwrap();
   tls
     .write_all(
       format!(

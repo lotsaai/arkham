@@ -111,3 +111,12 @@ value = "$ARKHAM_AMQP_TLS_REAL"
 EOF
 chmod -R a+rX "$dir"
 echo "fnox config ready in $dir"
+
+# The Windows engine cannot bind an administrators-only host directory.
+# Its fixture configs arrive as bytes and stay on the engine's certs volume.
+if [[ -n ${ARKHAM_NATS_SERVER_CONFIG:-} ]]; then
+  mkdir -p /certs/nats
+  printf '%s' "$ARKHAM_NATS_SERVER_CONFIG" | base64 -d >/certs/nats/server.conf
+  printf '%s' "${ARKHAM_NATS_JWT_CONFIG:?}" | base64 -d >/certs/nats/jwt.conf
+  printf '%s' "${ARKHAM_NATS_OPERATOR_JWT:?}" | base64 -d >/certs/nats/operator.jwt
+fi
