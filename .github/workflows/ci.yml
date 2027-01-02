@@ -190,6 +190,10 @@ jobs:
     runs-on: windows-2025
     env:
       MISE_ENV: ""
+      # Keep backtrace line numbers without the disk and memory cost of full PDBs.
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
     defaults:
       run:
         shell: pwsh
@@ -291,6 +295,10 @@ jobs:
 
       - name: Check formal models on Windows
         run: mise run test:specs
+
+      - name: Report Windows runner storage on failure
+        if: failure()
+        run: Get-Volume | Where-Object DriveLetter | Format-Table DriveLetter, FileSystem, SizeRemaining, Size
 
       # Live WFP and the Linux container suites still run in `mise run verify`
       # on a Windows VM with a trusted driver and Linux container engine.
