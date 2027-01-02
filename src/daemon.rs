@@ -93,10 +93,10 @@ impl CliCommand for DaemonArgs {
   }
 
   #[cfg(not(any(target_os = "linux", windows)))]
-  async fn run(self, _cli: &Cli, arkham_version: &str) -> Result<(), Self::Error> {
+  fn run(self, _cli: &Cli, arkham_version: &str) -> impl Future<Output = Result<(), Self::Error>> + Send {
     let _ = self.command;
-    Err(eyre::eyre!(
+    std::future::ready(Err(eyre::eyre!(
       "the host daemon runs on Linux and Windows, not this arkham {arkham_version} build"
-    ))
+    )))
   }
 }

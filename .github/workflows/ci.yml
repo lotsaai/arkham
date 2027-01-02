@@ -82,6 +82,20 @@ jobs:
       - name: Lint
         run: mise check
 
+      # Install once before parallel simulations try to extract the same archive.
+      - name: Quint evaluator
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUINT_TARGET: ${{ matrix.target }}
+        run: |-
+          set -euo pipefail
+          quint_pkg="$(mise where npm:@informalsystems/quint)/node_modules/@informalsystems/quint"
+          version="$(node -p 'require(process.argv[1]).QUINT_EVALUATOR_VERSION' "$quint_pkg/dist/src/rust/binaryManager.js")"
+          dir="$HOME/.quint/rust-evaluator-$version"
+          mkdir -p "$dir"
+          gh release download "evaluator/$version" --repo quint-co/quint --pattern "quint_evaluator-${QUINT_TARGET}.tar.gz" --output - | tar -xz -C "$dir"
+          test -x "$dir/quint_evaluator"
+
       - name: Buld & Test
         run: |-
           set -euxo pipefail
