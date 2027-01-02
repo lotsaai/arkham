@@ -415,8 +415,8 @@ pub fn install_crypto_provider() {
 mod tests {
   use super::*;
   use rustls::pki_types::ServerName;
-  use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection, StreamOwned};
-  use std::io::Read as _;
+  use rustls::{CertificateError, ClientConfig, ClientConnection, RootCertStore, ServerConnection, StreamOwned};
+  use std::io::{self, Read as _};
   use std::net::{TcpListener, TcpStream};
   use tempfile::tempdir;
 
@@ -523,41 +523,51 @@ mod tests {
     let leaves = [mint("127.0.0.1"), mint("localhost")];
 
     let server = thread::spawn(move || {
-      for config in leaves {
-        let Ok((stream, _)) = listener.accept() else { return };
-        let Ok(conn) = ServerConnection::new(config) else { return };
-        let mut tls = StreamOwned::new(conn, stream);
-        let _ = tls.write_all(b"ok");
-        let _ = tls.flush();
-      }
+      leaves.map(|config| {
+        let (stream, _) = listener.accept()?;
+        let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), stream);
+        // Closing with an unread request can reset the connection on Windows.
+        let mut request = [0];
+        tls.read_exact(&mut request)?;
+        assert_eq!(&request, b"x");
+        tls.write_all(b"ok")?;
+        tls.flush()
+      })
     });
 
     let mut roots = RootCertStore::empty();
     roots.add(ca.cert_der().clone()).unwrap();
-    let handshake = |label: &str| {
-      let stream = TcpStream::connect(addr).unwrap();
-      let conn = ClientConnection::new(
-        Arc::new(
-          ClientConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots.clone())
-            .with_no_client_auth(),
-        ),
-        ServerName::IpAddress(addr.ip().into()),
-      )
-      .map_err(|err| format!("{label}: connect {err}"))?;
+    let client = Arc::new(
+      ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+    let handshake = || -> io::Result<[u8; 2]> {
+      let stream = TcpStream::connect(addr)?;
+      let conn = ClientConnection::new(Arc::clone(&client), ServerName::IpAddress(addr.ip().into())).unwrap();
       let mut tls = StreamOwned::new(conn, stream);
-      tls.write_all(b"x").map_err(|err| format!("{label}: write {err}"))?;
-      let mut buf = [0u8; 2];
-      tls.read_exact(&mut buf).map_err(|err| format!("{label}: read {err}"))?;
-      Ok::<(), String>(())
+      tls.write_all(b"x")?;
+      let mut response = [0; 2];
+      tls.read_exact(&mut response)?;
+      Ok(response)
     };
 
-    let ip = handshake("the ip leaf");
-    let dns = handshake("the dns leaf");
-    server.join().unwrap();
-    assert!(ip.is_ok(), "the ip leaf failed the IP check: {ip:?}");
-    assert!(dns.is_err(), "the dns leaf passed the IP hostname check");
+    let ip = handshake();
+    let dns = handshake();
+    let [ip_peer, _] = server.join().unwrap();
+    assert_eq!(&ip.unwrap(), b"ok");
+    ip_peer.unwrap();
+    let error = dns.unwrap_err();
+    assert!(
+      matches!(
+        error.get_ref().and_then(|err| err.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::InvalidCertificate(
+          CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
+        ))
+      ),
+      "expected an IP name mismatch for the DNS leaf, got {error:?}"
+    );
   }
 }
